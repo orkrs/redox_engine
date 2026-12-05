@@ -1,6 +1,32 @@
 # Changelog
 
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Not yet versioned.
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+Every crate's `Cargo.toml` already says `version = "0.1.0"`. `v0.1.0` is a pre-release snapshot. The project is still early and still being put together; the tag does not mean the engine is finished. The entries under `[Unreleased]` below are historical notes from earlier work. They were not all re-run on 2026-12-05. The check that was actually done is the README status section.
+
+## [0.1.0] - 2026-12-05
+
+Pre-release. The project is still early and still being put together. This tag marks the snapshot, including the failures below.
+
+### Added
+- Nothing new in the engine. This note records the first time the workspace was built and tested on Linux for the README.
+
+### Verified on 2026-12-05 (Linux x86_64, Rust 1.96.0, debug, Mesa lavapipe 25.2.8)
+- `cargo build --workspace` exit 0. Warnings remain (69 in `redox_render` alone).
+- `cargo test --workspace` exit 101 (fail-fast): 43 suites, 569 passed, 2 failed, 8 ignored, stopped at `redox_editor` `viewport_integration_gpu`.
+- `cargo test --workspace --no-fail-fast` exit 101: 250 suites, 2041 passed, 24 failed, 50 ignored. `redox_render` `wave7_gpu` was SIGKILL'd and did not print a summary.
+- Headless: `ragdoll_demo` exit 0, `net_chat --selftest` exit 0, `audio_lab --selftest` exit 0 (no sound card), `skinned_demo --screenshot` wrote `docs/media/skinned_demo_f00300.png`.
+
+### CI on the documentation pull request (run 47488521921)
+
+- Linux `cargo build --workspace` passed. `cargo test --workspace` failed (exit 101) with Vulkan hidden, so GPU tests skipped. Two targets failed: `redox_editor_assets` `reimport_after_touch_keeps_settings` ("import queue did not become idle") and `redox_render` `disabling_fog_drops_its_transient_target` (`fog_transient(&with)` was still true). Summed `test result` lines, including doctests: 2078 passed, 2 failed, 51 ignored.
+- `msrv` passed. `docs`, `miri`, and `cargo deny` failed and are `continue-on-error`. On this run the Windows `clippy -D warnings` step passed; run 47487900574 failed it (72 errors, mostly missing docs), so that step stays `continue-on-error`.
+
+### Known failures (named, not fixed)
+- 24 GPU tests fail on lavapipe, plus the killed `wave7_gpu` suite. Lavapipe's fragment-stage sampled-texture limit is 16; the VG resolve layout asks for 18. Image checks for fog shafts, material graphs, SSR, refraction, SSS, golden IBL, and the "DAG off by default" case also failed. Names are in the README.
+- `cargo doc --workspace --no-deps` with `-D warnings` failed in CI on 2026-11-30 (missing docs). Not fixed.
+- Miri did not run. The Windows CI job could not install the `miri` component for Rust 1.96.0.
+- No `Cargo.lock` (gitignored). No release binary (`lto = "thin"` was not built). Windowed editor and `courier` were not launched.
 
 ## [Unreleased]
 

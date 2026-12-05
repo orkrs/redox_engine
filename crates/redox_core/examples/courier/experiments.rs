@@ -3,9 +3,7 @@
 use redox_math::{Mat4, Quat, Vec3};
 use redox_render::context::RenderContext;
 use redox_render::mesh::primitive;
-use redox_render::virtual_geometry::{
-    DagParams, VGConfig, VGInstanceHandle, build_vg_dag_asset,
-};
+use redox_render::virtual_geometry::{DagParams, VGConfig, VGInstanceHandle, build_vg_dag_asset};
 
 /// Courier CLI / env switches for the renderer experiments.
 #[derive(Clone, Debug)]
