@@ -4,105 +4,83 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE-APACHE)
 [![CI](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml/badge.svg)](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml)
 
-RedOx is a Rust workspace (30 crates, each `version` `0.1.0`) that experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer, and optional physics (rapier), audio (kira), animation, navigation, a WASM script host, a small UDP net stack, and an egui editor. It is a work in progress. It is not a Unity or Unreal replacement, and nothing has been tagged or published.
+RedOx is a Rust workspace of 30 crates (each `version` `0.1.0`) for experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer, and optional physics (rapier), audio (kira), animation, navigation, a WASM script host, a small UDP stack, and an egui editor. It is not a Unity or Unreal replacement, and nothing is tagged. Checked 2026-12-05 on Linux x86_64, Rust 1.96.0, Mesa lavapipe 25.2.8, no physical GPU. Sections below the table of contents are older design notes; this page wins when they disagree.
 
-The sections under the table of contents are design notes. Where they disagree with this page, this page is the one checked on **2026-12-05** (Linux x86_64, Rust 1.96.0, Mesa lavapipe 25.2.8, no physical GPU).
-
-## Build and run
-
-Prerequisites found on this machine:
-
-- **Rust 1.96.0**, pinned by `rust-toolchain.toml`. `Cargo.toml` declares MSRV 1.95. That MSRV was not rebuilt here. The old Windows `msrv` job (`cargo check --workspace` on 1.95) was green on 2026-11-30.
-- **A C++ compiler that can see libstdc++.** `basis-universal-sys` compiles Basis Universal. Here `/usr/bin/c++` is Clang 18 and fails with `fatal error: 'algorithm' file not found` because it looks for GCC 14 headers while only GCC 13's headers are installed. `g++` 13 compiles that file. Set `CXX=g++`.
-- **A linker that finds `libstdc++`.** `/usr/bin/cc` is also Clang, and rustc drives it with `lld`. The link of `redox_editor` and `redox_cook` failed with `rust-lld: unable to find library -lstdc++`. The unversioned library is `/usr/lib/gcc/x86_64-linux-gnu/13/libstdc++.so`, not on lld's default path. Pointing `libstdc++.so` at that file (or linking with `gcc`) fixed it. A normal Ubuntu where `cc` is `gcc` does not need this.
-- **pkg-config libraries:** `libasound2-dev` (`alsa-sys`), `libdbus-1-dev` (`libdbus-sys`), `libudev-dev` (`libudev-sys`). `pkg-config` itself.
-- **No `Cargo.lock` in git** (it is in `.gitignore`). Every build resolves crates.io again.
-- **Vulkan, only if you want pixels.** Headless frames used `mesa-vulkan-drivers` (lavapipe) and `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. No window and no `/dev/dri` device.
-
-```bash
-export CXX=g++
-export CC=gcc
-cargo build --workspace
-cargo test --workspace                  # fail-fast; stops at the first bad suite
-cargo test --workspace --no-fail-fast   # full count, still exit 101 today
-```
-
-`cargo build --workspace` **exit 0** (`Finished dev profile [optimized + debuginfo]`). It is not warning-free. The successful log reported: `redox_render` lib 69, `redox_editor_viewport` 16, `redox_editor_scene` 15, `redox_cook` bin 14, `redox_cook` lib 11, `redox_editor` bin 8, `redox_editor_assets` 7, `redox_editor_ui` 5, `redox_editor_build` 4, `redox_editor_core` 1, `redox_core` 1.
-
-`cargo test --workspace` **exit 101**. Cargo's default fail-fast stopped at `-p redox_editor --test viewport_integration_gpu`. Up to that point: **43 suites, 569 passed, 2 failed, 8 ignored**.
-
-`cargo test --workspace --no-fail-fast` **exit 101**. Suites that printed `test result`: **250 suites, 2041 passed, 24 failed, 50 ignored, 0 measured**. One more binary, `redox_render` `wave7_gpu`, was **SIGKILL**'d (signal 9) before it printed a result. Before the kill it had shown 12 passed, 1 failed (`a_mirror_floor_changes_the_frame_with_ssr`), 1 ignored. Those are not inside the 2041 / 24.
-
-Debug binaries are large because of debuginfo: `redox_editor` about 875 MB, `redox_cook` about 535 MB. A release build (`lto = "thin"`, `codegen-units = 1`) was not produced.
-
-Headless runs of the debug binaries, same day:
-
-| Command | Result |
-|---|---|
-| `target/debug/examples/ragdoll_demo` | exit 0. A 15-bone figure came to rest (`hips` at y = 0.06 m). |
-| `target/debug/examples/net_chat --selftest` | exit 0. "20 messages relayed to 2 clients" on 127.0.0.1. |
-| `target/debug/examples/audio_lab --selftest` | exit 0. ALSA logged that there is no sound card. The selftest does not play audio. |
-| `skinned_demo --screenshot docs/media --times 5 --size 1280x720` with lavapipe | exit 0. One PNG. The frame's own GPU timer reported `total 199.16 ms` (software Vulkan). |
-
-```bash
-export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-export WGPU_BACKEND=vulkan
-cargo run --example skinned_demo -p redox_core -- --screenshot docs/media --times 5 --size 1280x720
-```
-
-Windowed examples (`courier`, `dino_runner`, the editor window) were not launched. `cargo fmt`, `cargo clippy -D warnings`, `cargo doc -D warnings`, and `cargo deny` were not re-run in this pass. `cargo fmt -p redox_core -- --check` failed only in `crates/redox_core/examples/courier/experiments.rs`; that file is rustfmt'd here.
-
-## Screenshot
-
-`skinned_demo`, animation time 5 s, 1280×720, debug build, lavapipe. This is not a golden-frame comparison. `redox_render` `golden_frames` failed on the same adapter (`ibl_ktx2.png` mean error 1.659).
+`skinned_demo` at t = 5 s, 1280×720, debug build, lavapipe (frame timer 199.16 ms). Not a golden frame: `ibl_ktx2.png` mean error was 1.659 on this adapter.
 
 ![skinned_demo at t=5s on lavapipe](docs/media/skinned_demo_f00300.png)
 
+## Build and run
+
+Ubuntu packages: `build-essential`, `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, `libudev-dev`. Rust 1.96.0 comes from `rust-toolchain.toml` (MSRV declared in `Cargo.toml` is 1.95). A Vulkan driver is optional; headless frames here used `mesa-vulkan-drivers` (lavapipe). There is no `Cargo.lock` in git.
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo test --workspace --no-fail-fast
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  cargo run --example skinned_demo -p redox_core -- --screenshot docs/media --times 5 --size 1280x720
+```
+
+On this machine those four commands exited 0, 101, 101, and 0. Counts are in the status table.
+
+### Troubleshooting
+
+This VM's `/usr/bin/c++` and `/usr/bin/cc` are Clang 18. Clang looks for GCC 14's `<algorithm>` header; only GCC 13's libstdc++ headers are installed, so `basis-universal-sys` fails until `CXX=g++`. rustc then links with `lld`, which does not search `/usr/lib/gcc/x86_64-linux-gnu/13/`, and `redox_editor` / `redox_cook` fail with `unable to find library -lstdc++`. A symlink of `libstdc++.so` onto that GCC 13 library, or linking with `gcc`, fixes it. Stock Ubuntu, where `cc` is `gcc`, does not need either step. `alsa-sys` and `libdbus-sys` also need the `-dev` packages listed above.
+
 ## Status / known limitations
 
-Checked in this tree, not copied from older notes.
+| Subsystem | Bucket | One line |
+|---|---|---|
+| Build | Works (verified) | `cargo build --workspace` exit 0. Warnings: render 69, editor_viewport 16, editor_scene 15, cook bin 14, cook lib 11, editor bin 8, editor_assets 7, editor_ui 5, editor_build 4, editor_core 1, core 1. |
+| Tests | Not done or failing | Fail-fast: 43 suites, 569 passed, 2 failed, 8 ignored, exit 101. `--no-fail-fast`: 250 suites, 2041 passed, 24 failed, 50 ignored, exit 101. `wave7_gpu` SIGKILL after 12 passed, 1 failed, 1 ignored (not in the 2041 / 24). |
+| `skinned_demo` | Works (verified) | One lavapipe screenshot, command above, exit 0. |
+| Editor harness | Works (verified) | Scenario tests passed (save, undo, import, PIE isolation). The window was not opened. `--play` is a stub. |
+| Ragdoll | Works (verified) | `ragdoll_demo` exit 0, hips at y = 0.06 m. |
+| Networking | Exists but experimental | `net_chat --selftest` exit 0 (20 messages, 2 clients). UDP and loopback, no encryption, no gameplay replication. |
+| Material graphs | Exists but experimental | `Renderer::set_material_graph` is on the forward and VG paths. Colour test centre pixel was `220 220 220`, not red. |
+| Virtual geometry | Exists but experimental | GPU DAG traversal runs only when `dag_traverse` is set; the default is false. With it off, a sphere still changed 1599 pixels. `PagePool` is a CPU table; streaming is unfinished. |
+| Scripting | Exists but experimental | WASM host (`wasmi`, optional `wasmtime`) plus `redox_script_sdk`. Prototype. |
+| Audio | Exists but experimental | `audio_lab --selftest` exit 0. ALSA found no sound card; nothing was heard. |
+| Physics suites | Works (verified) | No physics suite is in the failure list below. Character platform-turn loss and other older notes were not re-measured. |
+| Golden frames | Not done or failing | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps`, mean error 1.659. References were not rewritten. |
+| Docs | Not done or failing | 2026-11-30 CI: `cargo doc -D warnings` failed (missing docs, including `redox_editor_ui`, `redox_core`, `redox_editor`). The docs job is `continue-on-error`. |
+| Miri | Not done or failing | 2026-11-30 CI: `miri` component missing for `1.96.0-x86_64-pc-windows-msvc`. The job is `continue-on-error`. Not re-run here. |
+| CI | Exists but experimental | [Run 46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) was red (fmt, docs, Miri). fmt is fixed in `experiments.rs`. Windows engine, msrv, deny, gated editor-pipeline, and manual golden-gpu stay. A Linux build+test job was added; it hides Vulkan so GPU tests skip. That skip was checked on one test. |
+| Release | Not done or failing | Versions are `0.1.0`. No tag, no GitHub release, no release binary. Debug `redox_editor` is about 875 MB. |
+| Platforms | Not done or failing | This session is Linux + lavapipe only. Windows, DX12, and Metal were not run. `forest` assets are gitignored. 50 tests are `#[ignore]` and were not run. Windowed `courier`, `dino_runner`, and the editor were not launched. Clippy `-D warnings` and `cargo deny` were not re-run here. |
 
-**What ran and passed**
-
-- The workspace debug build, after the C++ and linker fixes above.
-- CPU-side tests through the fail-fast cut, including the editor scenario harness (project and scene round-trip, undo, asset rename, PIE isolation, crash recovery). That harness saves and undoes without a window, so the editor core is past "viewer only". The windowed editor was not started. `--play` is still described in code as a headless stub.
-- `ragdoll_demo`, `net_chat --selftest`, `audio_lab --selftest`, and one `skinned_demo` offscreen frame.
-
-**In the code, not production-ready**
-
-- **Networking exists.** `redox_net` has a loopback wire and `UdpTransport`. `redox_core::NetPlugin` polls it. `net_chat` is an unencrypted relay and its selftest passed. There is no gameplay replication, no login, and ADR 0008 is still a proposal. Do not treat this as a game netcode stack.
-- **Material graphs are wired into the renderer, and the GPU checks did not pass here.** `Renderer::set_material_graph` binds a graph to a material slot; the forward path and the virtual-geometry path read that binding. The default materials are not graphs. On lavapipe, `a_graph_material_renders_the_expected_colour` expected a red centre pixel and got `220 220 220`. Other graph, world-position-offset, refraction, and SSR image tests failed too (list below).
-- **Virtual geometry GPU traversal exists and is off by default** (`VGConfig.dag_traverse` starts `false`). The frame calls `record_dag_traverse` only when the flag is on and a DAG instance exists. `PagePool` is a CPU slot table. Streaming is not a finished product. `the_dag_path_is_off_by_default` failed on lavapipe: with the flag off, a DAG sphere still changed 1599 pixels.
-- **Scripting is a prototype.** `redox_script` hosts WASM (`wasmi`, optional `wasmtime`) with fuel, a memory cap, and a small host API. `redox_script_sdk` is a separate crate. This is not a game scripting product.
-- **CI exists and the workflow on `main` is red.** Run [46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) (2026-11-30, `windows-latest`): `engine` failed `cargo fmt --check` (the same `experiments.rs` diff), `docs` failed `cargo doc -D warnings` (missing docs; `redox_editor_ui`, `redox_core`, and `redox_editor` did not document; the log shows on the order of 100 missing-docs warnings, including 69 from `redox_render`), `miri` failed because the `miri` component was not available for `1.96.0-x86_64-pc-windows-msvc`. `deny` and `msrv` succeeded. `editor-pipeline` is `if: false`. `golden-gpu` runs only on manual dispatch. This change replaces that file with a Linux `cargo build` + `cargo test --no-fail-fast` job. The job does **not** install a Vulkan driver and sets `VK_DRIVER_FILES` to a missing path so GPU tests skip. That skip was checked on one test (`matgraph_draw` `a_graph_material_renders_the_expected_colour` printed `no GPU adapter, skipping` and passed). The other 249 suites were not re-run without an adapter. The job does not cover the lavapipe failures below. `cargo doc` and Miri are not in it. The workflow has not been observed on a GitHub runner yet.
-
-**Tests that failed on lavapipe** (do not ignore these; they are why `cargo test` exits 101)
+Failed tests on lavapipe (`cargo test` exits 101 because of these):
 
 | Suite | Failed tests | What the assertion said |
 |---|---|---|
-| `redox_editor` `viewport_integration_gpu` | `a_baked_mesh_is_visible_on_the_vg_path`, `viewport_with_an_hdr_is_not_the_dummy_environment` | wgpu: `vg_resolve_pipeline_layout` wants 18 sampled textures in the fragment stage; lavapipe's limit is 16 |
+| `redox_editor` `viewport_integration_gpu` | `a_baked_mesh_is_visible_on_the_vg_path`, `viewport_with_an_hdr_is_not_the_dummy_environment` | `vg_resolve_pipeline_layout` wants 18 sampled fragment textures; lavapipe's limit is 16 |
 | `fog_froxel` | `froxel_fog_pulls_distant_pixels_towards_the_fog_colour` | far pixel was not closer to the fog colour than the near pixel |
 | `fog_shafts_gpu` | `fog_shafts_gpu`, `shafts_between_columns_are_at_least_1_5_times_brighter_than_the_shadow`, `opaque_shadows_of_the_columns_are_unchanged` | light/shadow ratio 1.020, threshold 1.5 |
 | `frame_graph_runtime` | `disabling_fog_drops_its_transient_target` | fog transient target still present |
-| `gi_reflect_gpu` | `a_glossy_floor_in_front_of_a_red_wall_reflects_red` | image check failed (the run took 291 s) |
-| `golden_frames` | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps` | mean error 1.659 against the stored frame |
+| `gi_reflect_gpu` | `a_glossy_floor_in_front_of_a_red_wall_reflects_red` | image check failed (that suite took 291 s) |
+| `golden_frames` | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps` | mean error 1.659 |
 | `mat03_tex_gpu` | `a_graph_with_a_texture_matches_the_legacy_albedo_texture` | image mismatch |
 | `mat07_gpu` | `wpo_moves_the_vertices_and_the_shadows`, `bounds_grow_by_the_declared_wpo_offset` | world-position offset checks |
 | `mat07_velocity_gpu` | `wpo_velocity_matches_the_displacement` | velocity check |
 | `mat07_vg_gpu` | `two_graph_materials_in_one_vg_frame`, `a_graph_material_on_a_vg_mesh_changes_the_colour` | VG graph colour |
-| `mat08_gpu` | `single_sided_frames_are_bitwise_unchanged`, `a_single_sided_quad_is_invisible_from_behind` | hash mismatch on the "unchanged" frame |
+| `mat08_gpu` | `single_sided_frames_are_bitwise_unchanged`, `a_single_sided_quad_is_invisible_from_behind` | hash mismatch on the frame that should have been unchanged |
 | `matgraph_draw` | `a_graph_material_renders_the_expected_colour`, `two_instances_share_one_shader_with_different_params` | centre pixel `220 220 220`, not red |
 | `post_fx` | `ssr_changes_a_mirror_pixel_when_taa_is_off` | mirror pixel did not change |
 | `refraction_gpu` | `higher_roughness_picks_a_blurrier_sample`, `static_glass_matches_the_frame_without_the_reactive_mask` | roughness variance and max channel diff |
 | `sss_gpu` | `the_blur_changes_the_frame_inside_the_sphere` | blur did not change the frame |
 | `vg_dag_frame` | `the_dag_path_is_off_by_default` | flag off still changed 1599 pixels |
-| `wave7_gpu` | `a_mirror_floor_changes_the_frame_with_ssr`, then **SIGKILL** | suite did not finish; two tests never printed a result |
+| `wave7_gpu` | `a_mirror_floor_changes_the_frame_with_ssr`, then SIGKILL | suite did not finish; two tests never printed a result |
 
-50 tests are `#[ignore]` (benchmarks, missing-GPU skips inside already-ignored cases, and cases marked as known limits). Ignored tests were not run.
+## Roadmap / next
 
-**Platforms.** This session is Linux x86_64 + lavapipe only. Windows, DX12, and Metal were not run. Older notes that say "verified on Windows + Vulkan only" describe an earlier machine, not this one.
+Plans, from [`docs/engineering/BACKLOG.md`](docs/engineering/BACKLOG.md) §7 and [`docs/PLAN_EXECUTION.md`](docs/PLAN_EXECUTION.md). They are not a claim about what the code already does.
 
-**Not claimed.** `cargo clippy -D warnings`, `cargo doc -D warnings`, Miri, `cargo deny`, golden frames, a release binary, and any windowed demo. `forest` needs `assets/forest/` glTF files, which are gitignored. There is no git tag and no GitHub release. Crate versions are already `0.1.0`; suggested notes are in `CHANGELOG.md` and the pull request. Tag `v0.1.0` only after this lands on `main`.
+1. **NET-02 / NET-03** — ECS replication, then input prediction. NET-01 (the chat selftest above) is the spike in front of them.
+2. **VG-03 steps 4–6** — GPU page requests and streaming. The CPU `PagePool` is what exists now.
+3. **GI-05** — hardware ray-tracing spike for DDGI, and only the follow-up steps if the spike says the hardware path is worth it. **GI-06** (world SDF cook and cell streaming) is behind GI-01.
+4. **NAV-05** — local avoidance at or under 1 ms for 200 agents. An older measurement in this repo put 200 agents at about 9.5 ms.
+5. **Editor as an authoring tool, and a UI backend that is not egui** — called out in the backlog as not covered by the wave-8 specs. The headless harness above is the part that was run.
 
 ---
 
@@ -415,9 +393,9 @@ The checked list is [Status / known limitations](#status--known-limitations). `A
 
 ## 20) Roadmap
 
-The day/week/month lists that used to sit here are stale. They still said networking, ragdolls, navigation, and CI were future work. Those crates and a CI file are in the tree; the 2026-12-05 run is what [Status](#status--known-limitations) records. An owner note from 2026-10-17 took Linux, macOS, and non-Vulkan backends out of the plan. This pass ran on Linux anyway, on lavapipe only.
+The short list is [Roadmap / next](#roadmap--next) at the top of this file. It is labeled as plans. Older day/week/month lists in this section were removed because they still described networking, ragdolls, and CI as future work after those crates existed. An owner note from 2026-10-17 took Linux, macOS, and non-Vulkan backends out of the plan. This pass ran on Linux anyway, on lavapipe only.
 
-Execution notes, not a promise: [`docs/PLAN_EXECUTION.md`](docs/PLAN_EXECUTION.md), [`docs/PLAN_TECH_OVERVIEW.md`](docs/PLAN_TECH_OVERVIEW.md).
+Execution notes: [`docs/PLAN_EXECUTION.md`](docs/PLAN_EXECUTION.md), [`docs/PLAN_TECH_OVERVIEW.md`](docs/PLAN_TECH_OVERVIEW.md).
 
 Details and history: [`PROGRESS.md`](PROGRESS.md), [`CHANGELOG.md`](CHANGELOG.md),
 [`docs/PLAN_TEXTURES.md`](docs/PLAN_TEXTURES.md), [`ARCHITECTURE_REALITY.md`](ARCHITECTURE_REALITY.md).
