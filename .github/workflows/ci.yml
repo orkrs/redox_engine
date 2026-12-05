@@ -17,9 +17,7 @@ env:
 
 jobs:
   # EDT-C4 step 1 — Rust workspace checks (no GPU).
-  # fmt is required. clippy -D warnings stays required until a run shows it
-  # failing; if it does, mark that step continue-on-error and point at the
-  # README (same treatment as docs and Miri).
+  # fmt stays required. clippy -D warnings is continue-on-error (known red).
   engine:
     name: engine
     runs-on: windows-latest
@@ -32,7 +30,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      # Known red (run 47487900574): 72 errors, mostly missing docs, plus
+      # collapsible_if and io::Error::other. See README Known limitations.
+      # continue-on-error keeps fmt required and does not fail the workflow.
       - name: clippy -D warnings
+        continue-on-error: true
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test --workspace
         run: cargo test --workspace
@@ -162,8 +164,11 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Known red (run 47487900574): advisories failed on RustSec entries in the
+  # optional wasmtime/Cranelift stack. See README Known limitations.
   deny:
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2

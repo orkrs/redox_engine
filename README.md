@@ -46,9 +46,11 @@ This VM's `/usr/bin/c++` and `/usr/bin/cc` are Clang 18. Clang looks for GCC 14'
 | Golden frames | Not done or failing | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps`, mean error 1.659. References were not rewritten. |
 | Docs | Not done or failing | 2026-11-30 CI: `cargo doc -D warnings` failed (missing docs, including `redox_editor_ui`, `redox_core`, `redox_editor`). The docs job is `continue-on-error`. |
 | Miri | Not done or failing | 2026-11-30 CI: `miri` component missing for `1.96.0-x86_64-pc-windows-msvc`. The job is `continue-on-error`. Not re-run here. |
-| CI | Exists but experimental | [Run 46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) was red (fmt, docs, Miri). fmt is fixed in `experiments.rs`. Windows engine, msrv, deny, gated editor-pipeline, and manual golden-gpu stay. A Linux build+test job was added; it hides Vulkan so GPU tests skip. That skip was checked on one test. |
+| CI | Exists but experimental | [Run 46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) was red (fmt, docs, Miri). fmt is fixed in `experiments.rs`. Windows engine, msrv, gated editor-pipeline, and manual golden-gpu stay. A Linux build+test job was added; it hides Vulkan so GPU tests skip. That skip was checked on one test. |
+| Clippy | Not done or failing | `clippy -D warnings` failed on the Windows engine job (run 47487900574) with 72 errors, mostly missing docs, plus `collapsible_if` and `io::Error::other`. That step is `continue-on-error`. |
+| cargo deny | Not done or failing | `cargo deny` failed on RustSec advisories in the optional wasmtime/Cranelift stack (memory corruption, spillslot wrap, and related). The job is `continue-on-error`. |
 | Release | Not done or failing | Versions are `0.1.0`. No tag, no GitHub release, no release binary. Debug `redox_editor` is about 875 MB. |
-| Platforms | Not done or failing | This session is Linux + lavapipe only. Windows, DX12, and Metal were not run. `forest` assets are gitignored. 50 tests are `#[ignore]` and were not run. Windowed `courier`, `dino_runner`, and the editor were not launched. Clippy `-D warnings` and `cargo deny` were not re-run here. |
+| Platforms | Not done or failing | This session is Linux + lavapipe only. Windows, DX12, and Metal were not run. `forest` assets are gitignored. 50 tests are `#[ignore]` and were not run. Windowed `courier`, `dino_runner`, and the editor were not launched. |
 
 Failed tests on lavapipe (`cargo test` exits 101 because of these):
 
