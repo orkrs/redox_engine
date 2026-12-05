@@ -2,42 +2,107 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE-MIT)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE-APACHE)
+[![CI](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml/badge.svg)](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml)
 
-RedOx Engine is a **modular**, **data‑oriented** game engine written in Rust. It combines modern GPU‑driven rendering techniques with a lightweight, explicit CPU architecture built around a custom archetype ECS. The engine is designed as a Cargo workspace with focused, loosely coupled crates that have clear one‑way dependencies – this keeps compilation times reasonable, ownership boundaries explicit, and systems testable in isolation.
+RedOx is a Rust workspace (30 crates, each `version` `0.1.0`) that experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer, and optional physics (rapier), audio (kira), animation, navigation, a WASM script host, a small UDP net stack, and an egui editor. It is a work in progress. It is not a Unity or Unreal replacement, and nothing has been tagged or published.
 
-This README documents the **current state** of the engine and serves as a starting point for contributors and curious developers.
+The sections under the table of contents are design notes. Where they disagree with this page, this page is the one checked on **2026-12-05** (Linux x86_64, Rust 1.96.0, Mesa lavapipe 25.2.8, no physical GPU).
 
----
+## Build and run
 
-## Status at a glance (2026-10-29)
+Prerequisites found on this machine:
 
-RedOx is a **work in progress**: a solid, tested core with a modern renderer, and an editor that is
-still a viewer rather than a production tool. Everything below is what the code does today, no more.
+- **Rust 1.96.0**, pinned by `rust-toolchain.toml`. `Cargo.toml` declares MSRV 1.95. That MSRV was not rebuilt here. The old Windows `msrv` job (`cargo check --workspace` on 1.95) was green on 2026-11-30.
+- **A C++ compiler that can see libstdc++.** `basis-universal-sys` compiles Basis Universal. Here `/usr/bin/c++` is Clang 18 and fails with `fatal error: 'algorithm' file not found` because it looks for GCC 14 headers while only GCC 13's headers are installed. `g++` 13 compiles that file. Set `CXX=g++`.
+- **A linker that finds `libstdc++`.** `/usr/bin/cc` is also Clang, and rustc drives it with `lld`. The link of `redox_editor` and `redox_cook` failed with `rust-lld: unable to find library -lstdc++`. The unversioned library is `/usr/lib/gcc/x86_64-linux-gnu/13/libstdc++.so`, not on lld's default path. Pointing `libstdc++.so` at that file (or linking with `gcc`) fixed it. A normal Ubuntu where `cc` is `gcc` does not need this.
+- **pkg-config libraries:** `libasound2-dev` (`alsa-sys`), `libdbus-1-dev` (`libdbus-sys`), `libudev-dev` (`libudev-sys`). `pkg-config` itself.
+- **No `Cargo.lock` in git** (it is in `.gitignore`). Every build resolves crates.io again.
+- **Vulkan, only if you want pixels.** Headless frames used `mesa-vulkan-drivers` (lavapipe) and `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`. No window and no `/dev/dri` device.
 
-| Area | State |
+```bash
+export CXX=g++
+export CC=gcc
+cargo build --workspace
+cargo test --workspace                  # fail-fast; stops at the first bad suite
+cargo test --workspace --no-fail-fast   # full count, still exit 101 today
+```
+
+`cargo build --workspace` **exit 0** (`Finished dev profile [optimized + debuginfo]`). It is not warning-free. The successful log reported: `redox_render` lib 69, `redox_editor_viewport` 16, `redox_editor_scene` 15, `redox_cook` bin 14, `redox_cook` lib 11, `redox_editor` bin 8, `redox_editor_assets` 7, `redox_editor_ui` 5, `redox_editor_build` 4, `redox_editor_core` 1, `redox_core` 1.
+
+`cargo test --workspace` **exit 101**. Cargo's default fail-fast stopped at `-p redox_editor --test viewport_integration_gpu`. Up to that point: **43 suites, 569 passed, 2 failed, 8 ignored**.
+
+`cargo test --workspace --no-fail-fast` **exit 101**. Suites that printed `test result`: **250 suites, 2041 passed, 24 failed, 50 ignored, 0 measured**. One more binary, `redox_render` `wave7_gpu`, was **SIGKILL**'d (signal 9) before it printed a result. Before the kill it had shown 12 passed, 1 failed (`a_mirror_floor_changes_the_frame_with_ssr`), 1 ignored. Those are not inside the 2041 / 24.
+
+Debug binaries are large because of debuginfo: `redox_editor` about 875 MB, `redox_cook` about 535 MB. A release build (`lto = "thin"`, `codegen-units = 1`) was not produced.
+
+Headless runs of the debug binaries, same day:
+
+| Command | Result |
 |---|---|
-| ECS, scheduler, app states, hooks | **Working**, tested, Miri-audited `unsafe` |
-| Renderer (wgpu 30) | **Working**: clustered forward, virtual shadow maps, GTAO, TAA, bloom, SMAA, virtual geometry, DDGI-lite, IBL |
-| Textures | **Working**: KTX2 with Zstd and Basis Universal (UASTC, ETC1S), BC7/RGBA8 targets, cube maps, arrays, baked IBL, priority streaming with a memory budget |
-| Assets | **Working**: GUIDs, `.pak` v2 (LZ4, range reads), ref counting, dependencies, priority queue with workers, `redox_cook` tool |
-| Physics, audio, input | **Working**: rapier 0.36 (layers from a file, shape casts, contact events, joints), kira 0.12 (sound cues with priorities), gamepads, key rebinding, text/IME input (gamepad and IME not checked on live hardware) |
-| Scripting | **Prototype**: WebAssembly (`wasmi`, optional `wasmtime`) with fuel, memory cap and permissions; small host API (named values, events), modules from folders or `.pak` ([ADR 0006](docs/adr/0006-wasm-runtime.md)) |
-| World and saves | **Working**: partitioned world, binary `world.bin`, save manager |
-| Animation | **Working**: clips, CPU and GPU skinning, morph targets, two-bone IK, animation graph (state machines, blend trees, masked layers, root motion) |
-| Navigation | **New**: `redox_nav` - tiled navmesh bake (`redox_cook bake-navmesh`), paths, off-mesh links, blockers, ORCA avoidance. 200 agents cost ~9.5 ms per update (target 1 ms) |
-| Materials | **In progress**: `material_surface`, clear coat, anisotropy, wrap SSS, additive; graph core in `redox_matgraph` (not yet wired into the renderer) |
-| Virtual geometry | Flat meshlet LODs work; cluster DAG, page plan/pool and HLOD proxies exist as CPU code, the GPU traversal and streaming are not done |
-| Editor | **Early**: docking UI, outliner, inspector, asset browser, viewport; not a full authoring tool yet |
-| Platforms | Verified on Windows + Vulkan only. DX12 and Metal paths exist but were not exercised |
+| `target/debug/examples/ragdoll_demo` | exit 0. A 15-bone figure came to rest (`hips` at y = 0.06 m). |
+| `target/debug/examples/net_chat --selftest` | exit 0. "20 messages relayed to 2 clients" on 127.0.0.1. |
+| `target/debug/examples/audio_lab --selftest` | exit 0. ALSA logged that there is no sound card. The selftest does not play audio. |
+| `skinned_demo --screenshot docs/media --times 5 --size 1280x720` with lavapipe | exit 0. One PNG. The frame's own GPU timer reported `total 199.16 ms` (software Vulkan). |
 
-Quality gates that pass on `main`: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, `cargo doc` with warnings denied, `cargo deny`, golden-frame regression for
-`skinned_demo`. There is no CI yet (the files in `.github/` are a draft); run the checks locally.
+```bash
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+export WGPU_BACKEND=vulkan
+cargo run --example skinned_demo -p redox_core -- --screenshot docs/media --times 5 --size 1280x720
+```
 
-**Not done, honestly:** no networking, scripting only as a prototype (no world queries, no SDK), GPU skinning is
-slower than CPU on small meshes, ray-traced DDGI,
-a full Substrate material graph, hot reload of the VG compute passes and IBL, and nobody has judged the
-rendered look on more than one machine. See the [roadmap](#roadmap) and [`PROGRESS.md`](PROGRESS.md).
+Windowed examples (`courier`, `dino_runner`, the editor window) were not launched. `cargo fmt`, `cargo clippy -D warnings`, `cargo doc -D warnings`, and `cargo deny` were not re-run in this pass. `cargo fmt -p redox_core -- --check` failed only in `crates/redox_core/examples/courier/experiments.rs`; that file is rustfmt'd here.
+
+## Screenshot
+
+`skinned_demo`, animation time 5 s, 1280×720, debug build, lavapipe. This is not a golden-frame comparison. `redox_render` `golden_frames` failed on the same adapter (`ibl_ktx2.png` mean error 1.659).
+
+![skinned_demo at t=5s on lavapipe](docs/media/skinned_demo_f00300.png)
+
+## Status / known limitations
+
+Checked in this tree, not copied from older notes.
+
+**What ran and passed**
+
+- The workspace debug build, after the C++ and linker fixes above.
+- CPU-side tests through the fail-fast cut, including the editor scenario harness (project and scene round-trip, undo, asset rename, PIE isolation, crash recovery). That harness saves and undoes without a window, so the editor core is past "viewer only". The windowed editor was not started. `--play` is still described in code as a headless stub.
+- `ragdoll_demo`, `net_chat --selftest`, `audio_lab --selftest`, and one `skinned_demo` offscreen frame.
+
+**In the code, not production-ready**
+
+- **Networking exists.** `redox_net` has a loopback wire and `UdpTransport`. `redox_core::NetPlugin` polls it. `net_chat` is an unencrypted relay and its selftest passed. There is no gameplay replication, no login, and ADR 0008 is still a proposal. Do not treat this as a game netcode stack.
+- **Material graphs are wired into the renderer, and the GPU checks did not pass here.** `Renderer::set_material_graph` binds a graph to a material slot; the forward path and the virtual-geometry path read that binding. The default materials are not graphs. On lavapipe, `a_graph_material_renders_the_expected_colour` expected a red centre pixel and got `220 220 220`. Other graph, world-position-offset, refraction, and SSR image tests failed too (list below).
+- **Virtual geometry GPU traversal exists and is off by default** (`VGConfig.dag_traverse` starts `false`). The frame calls `record_dag_traverse` only when the flag is on and a DAG instance exists. `PagePool` is a CPU slot table. Streaming is not a finished product. `the_dag_path_is_off_by_default` failed on lavapipe: with the flag off, a DAG sphere still changed 1599 pixels.
+- **Scripting is a prototype.** `redox_script` hosts WASM (`wasmi`, optional `wasmtime`) with fuel, a memory cap, and a small host API. `redox_script_sdk` is a separate crate. This is not a game scripting product.
+- **CI exists and the workflow on `main` is red.** Run [46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) (2026-11-30, `windows-latest`): `engine` failed `cargo fmt --check` (the same `experiments.rs` diff), `docs` failed `cargo doc -D warnings` (missing docs; `redox_editor_ui`, `redox_core`, and `redox_editor` did not document; the log shows on the order of 100 missing-docs warnings, including 69 from `redox_render`), `miri` failed because the `miri` component was not available for `1.96.0-x86_64-pc-windows-msvc`. `deny` and `msrv` succeeded. `editor-pipeline` is `if: false`. `golden-gpu` runs only on manual dispatch. This change replaces that file with a Linux `cargo build` + `cargo test --no-fail-fast` job. The job does **not** install a Vulkan driver and sets `VK_DRIVER_FILES` to a missing path so GPU tests skip. That skip was checked on one test (`matgraph_draw` `a_graph_material_renders_the_expected_colour` printed `no GPU adapter, skipping` and passed). The other 249 suites were not re-run without an adapter. The job does not cover the lavapipe failures below. `cargo doc` and Miri are not in it. The workflow has not been observed on a GitHub runner yet.
+
+**Tests that failed on lavapipe** (do not ignore these; they are why `cargo test` exits 101)
+
+| Suite | Failed tests | What the assertion said |
+|---|---|---|
+| `redox_editor` `viewport_integration_gpu` | `a_baked_mesh_is_visible_on_the_vg_path`, `viewport_with_an_hdr_is_not_the_dummy_environment` | wgpu: `vg_resolve_pipeline_layout` wants 18 sampled textures in the fragment stage; lavapipe's limit is 16 |
+| `fog_froxel` | `froxel_fog_pulls_distant_pixels_towards_the_fog_colour` | far pixel was not closer to the fog colour than the near pixel |
+| `fog_shafts_gpu` | `fog_shafts_gpu`, `shafts_between_columns_are_at_least_1_5_times_brighter_than_the_shadow`, `opaque_shadows_of_the_columns_are_unchanged` | light/shadow ratio 1.020, threshold 1.5 |
+| `frame_graph_runtime` | `disabling_fog_drops_its_transient_target` | fog transient target still present |
+| `gi_reflect_gpu` | `a_glossy_floor_in_front_of_a_red_wall_reflects_red` | image check failed (the run took 291 s) |
+| `golden_frames` | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps` | mean error 1.659 against the stored frame |
+| `mat03_tex_gpu` | `a_graph_with_a_texture_matches_the_legacy_albedo_texture` | image mismatch |
+| `mat07_gpu` | `wpo_moves_the_vertices_and_the_shadows`, `bounds_grow_by_the_declared_wpo_offset` | world-position offset checks |
+| `mat07_velocity_gpu` | `wpo_velocity_matches_the_displacement` | velocity check |
+| `mat07_vg_gpu` | `two_graph_materials_in_one_vg_frame`, `a_graph_material_on_a_vg_mesh_changes_the_colour` | VG graph colour |
+| `mat08_gpu` | `single_sided_frames_are_bitwise_unchanged`, `a_single_sided_quad_is_invisible_from_behind` | hash mismatch on the "unchanged" frame |
+| `matgraph_draw` | `a_graph_material_renders_the_expected_colour`, `two_instances_share_one_shader_with_different_params` | centre pixel `220 220 220`, not red |
+| `post_fx` | `ssr_changes_a_mirror_pixel_when_taa_is_off` | mirror pixel did not change |
+| `refraction_gpu` | `higher_roughness_picks_a_blurrier_sample`, `static_glass_matches_the_frame_without_the_reactive_mask` | roughness variance and max channel diff |
+| `sss_gpu` | `the_blur_changes_the_frame_inside_the_sphere` | blur did not change the frame |
+| `vg_dag_frame` | `the_dag_path_is_off_by_default` | flag off still changed 1599 pixels |
+| `wave7_gpu` | `a_mirror_floor_changes_the_frame_with_ssr`, then **SIGKILL** | suite did not finish; two tests never printed a result |
+
+50 tests are `#[ignore]` (benchmarks, missing-GPU skips inside already-ignored cases, and cases marked as known limits). Ignored tests were not run.
+
+**Platforms.** This session is Linux x86_64 + lavapipe only. Windows, DX12, and Metal were not run. Older notes that say "verified on Windows + Vulkan only" describe an earlier machine, not this one.
+
+**Not claimed.** `cargo clippy -D warnings`, `cargo doc -D warnings`, Miri, `cargo deny`, golden frames, a release binary, and any windowed demo. `forest` needs `assets/forest/` glTF files, which are gitignored. There is no git tag and no GitHub release. Crate versions are already `0.1.0`; suggested notes are in `CHANGELOG.md` and the pull request. Tag `v0.1.0` only after this lands on `main`.
 
 ---
 
@@ -90,14 +155,9 @@ RedOx is **not** a full editor‑first production engine (yet).
 It does **not** ship a complete asset pipeline with hot‑reload for every asset type (shaders reload; textures and meshes do not).  
 It does **not** try to be a Unity or Unreal replacement.  
 It does **not** hide GPU concepts behind heavy abstraction.  
-It does **not** currently include:  
+Older copies of this list said the tree had no networking, no animation graph, and no scripting. That is no longer true: those crates exist and are described under [Status / known limitations](#status--known-limitations). What is still absent is a production netcode stack, a finished scripting product, and an audio authoring toolchain.
 
-- Networking gameplay systems  
-- An animation graph / state machine for characters (clips, skinning and IK exist)  
-- A scripting language layer  
-- An audio authoring toolchain  
-
-RedOx is **deliberately small, explicit, and engineer‑friendly** – it is meant to be read, modified, and evolved.
+RedOx is meant to be read, modified, and evolved.
 
 ---
 
@@ -306,55 +366,33 @@ The renderer includes an experimental **Virtual Geometry** pipeline:
 
 ## 16) Examples
 
-Four examples are kept; older demos were removed (they remain in git history).
+The full list, including ones not in the table, is [`crates/redox_core/examples/README.md`](crates/redox_core/examples/README.md). The commands in that file were not all re-run. The runs that were are in [Build and run](#build-and-run).
 
 | Example | What it is |
 |---|---|
-| `courier` | Third-person prototype: animation graph, game UI (EN/RU), pak-loaded level, streamed textures |
-| `skinned_demo` | Skinned rigs, IK, TAA/GTAO/VSM. Also the visual regression test (`--golden`, `--screenshot`) |
-| `dino_runner` | 3D endless runner on the full plugin stack (jump `Space`/`Up`/`W`, restart `R`) |
-| `dino_game` | Legacy raw-winit loop kept for comparison |
-
-```bash
-cargo run --release --example courier -p redox_core
-cargo run --release --example skinned_demo -p redox_core
-cargo run --release --example dino_runner -p redox_core
-cargo run --release -p redox_editor
-```
+| `courier` | Third-person prototype: animation graph, game UI (EN/RU), pak-loaded level, streamed textures. Not launched in the 2026-12-05 pass. |
+| `skinned_demo` | Skinned rigs, IK, TAA/GTAO/VSM. `--screenshot` was run headless on lavapipe. `--golden` was not. |
+| `dino_runner` | 3D endless runner (jump `Space`/`Up`/`W`, restart `R`). Not launched. |
+| `dino_game` | Legacy raw-winit loop. Not launched. |
+| `ragdoll_demo` | Headless ragdoll. Ran, exit 0. |
+| `net_chat` | UDP chat. `--selftest` ran, exit 0. |
+| `audio_lab` | Cue selftest. Ran, exit 0, no sound card. |
 
 ---
 
 ## 17) Build and run
 
-Requires a stable Rust toolchain and a GPU with Vulkan, DX12 or Metal.
-
-```bash
-cargo check --workspace
-cargo test -p redox_ecs -p redox_audio -p redox_render -p redox_anim
-cargo run --example dino_runner -p redox_core
-cargo run --example skinned_demo -p redox_core --release  # skeletal animation + IK
-```
-
-`skinned_demo --screenshot <dir>` renders the scene offscreen (no window) and writes PNG frames.
-
-Generate a procedural world with the PCG CLI:
+Use the commands at the top of this file. They are the ones that were actually run. `target/debug/pcg` linked as part of `cargo build --workspace`. This invocation was not run:
 
 ```bash
 cargo run -p redox_scene --bin pcg -- --out worlds/arena --kind arena --width 6 --height 6 --cell-size 16 --seed 42
 ```
 
-With the `shader-hot-reload` feature (`redox_render`, or `redox_editor` which forwards it) WGSL is
-read from disk at startup, so editing a shader needs only an app restart, not `cargo build`. The editor
-also polls `shaders/` and logs compile errors when a file is saved; pipelines are not swapped live.
+The `shader-hot-reload` feature (`redox_render`, forwarded by `redox_editor`) is described as reading WGSL from disk at startup. It was not exercised in this pass.
 
-## 18) Status and known limitations
+## 18) Older limitation notes
 
-See `ARCHITECTURE_REALITY.md` and `PROGRESS.md` for the current state of each system.
-Known gaps: DDGI is a GPU probe fill against scene AABBs with an analytic sky/sun model (no
-light bounce from surfaces), shader hot-reload does not swap pipelines live, directional VSM
-shadows cache pages and do not follow in-place mesh deformation (point-light shadows do), skinning
-runs on the CPU, and normal maps are not skinned. `redox_editor --bake` runs the meshlet/SDF
-bakes headlessly.
+The checked list is [Status / known limitations](#status--known-limitations). `ARCHITECTURE_REALITY.md` and `PROGRESS.md` are older and disagree with the code in places (they still say there is no CI, and they understate the material-graph and DAG paths). `redox_editor --bake` is a headless CLI in `crates/redox_editor/src/cli.rs`; it was not run.
 
 ## 19) Rendering diagnostics and quality tools
 
@@ -377,23 +415,9 @@ bakes headlessly.
 
 ## 20) Roadmap
 
-**Done recently:** KTX2 with Zstd and Basis, cube maps, IBL from KTX2, texture streaming with a memory budget;
-animation graph; game UI toolkit with localisation; the `courier` prototype that uses them together.
+The day/week/month lists that used to sit here are stale. They still said networking, ragdolls, navigation, and CI were future work. Those crates and a CI file are in the tree; the 2026-12-05 run is what [Status](#status--known-limitations) records. An owner note from 2026-10-17 took Linux, macOS, and non-Vulkan backends out of the plan. This pass ran on Linux anyway, on lavapipe only.
 
-**Next (days):** `courier` has the loop now (best time saved, sound, gamepad); it still needs a settings screen
-and a live check of sound and gamepad; glTF skeletons and clips into the animation graph; import PNG→KTX2 and streaming state in the editor;
-coverage for render and editor code.
-
-**Soon (weeks):** the script host API (world queries, input, SDK; [ADR 0005](docs/adr/0005-scripting-wasm.md)); 2D blend spaces,
-additive layers and clip events; batched GPU skinning; character controller 2.0; an editor that can save scenes, undo and import assets; hot reload
-of VG compute and IBL; frame-graph dependency inference and transient memory aliasing.
-
-**Later (months):** ray-traced DDGI, a full Substrate material graph, text input and IME in the game UI,
-navigation, ragdolls, networking; release hygiene (versions, publishing, CI).
-
-Cross-platform work (Linux, macOS, other GPUs, DX12/Metal) is out of the plan for now (owner decision).
-
-Execution order and time boxes: [`docs/PLAN_EXECUTION.md`](docs/PLAN_EXECUTION.md). Detailed per-area plans: [`docs/PLAN_TECH_OVERVIEW.md`](docs/PLAN_TECH_OVERVIEW.md).
+Execution notes, not a promise: [`docs/PLAN_EXECUTION.md`](docs/PLAN_EXECUTION.md), [`docs/PLAN_TECH_OVERVIEW.md`](docs/PLAN_TECH_OVERVIEW.md).
 
 Details and history: [`PROGRESS.md`](PROGRESS.md), [`CHANGELOG.md`](CHANGELOG.md),
 [`docs/PLAN_TEXTURES.md`](docs/PLAN_TEXTURES.md), [`ARCHITECTURE_REALITY.md`](ARCHITECTURE_REALITY.md).

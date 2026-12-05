@@ -1,6 +1,27 @@
 # Changelog
 
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Not yet versioned.
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+Every crate's `Cargo.toml` already says `version = "0.1.0"`. There is no git tag and no GitHub release. Do not tag `v0.1.0` until the documentation pull request is on `main`. The entries under `[Unreleased]` below are historical notes from earlier work. They were not all re-run on 2026-12-05. The check that was actually done is the README status section.
+
+## [0.1.0] - not tagged
+
+Suggested release notes. Not a release.
+
+### Added
+- Nothing new in the engine. This note records the first time the workspace was built and tested on Linux for the README.
+
+### Verified on 2026-12-05 (Linux x86_64, Rust 1.96.0, debug, Mesa lavapipe 25.2.8)
+- `cargo build --workspace` exit 0. Warnings remain (69 in `redox_render` alone).
+- `cargo test --workspace` exit 101 (fail-fast): 43 suites, 569 passed, 2 failed, 8 ignored, stopped at `redox_editor` `viewport_integration_gpu`.
+- `cargo test --workspace --no-fail-fast` exit 101: 250 suites, 2041 passed, 24 failed, 50 ignored. `redox_render` `wave7_gpu` was SIGKILL'd and did not print a summary.
+- Headless: `ragdoll_demo` exit 0, `net_chat --selftest` exit 0, `audio_lab --selftest` exit 0 (no sound card), `skinned_demo --screenshot` wrote `docs/media/skinned_demo_f00300.png`.
+
+### Known failures (do not ship over these)
+- 24 GPU tests fail on lavapipe, plus the killed `wave7_gpu` suite. Lavapipe's fragment-stage sampled-texture limit is 16; the VG resolve layout asks for 18. Image checks for fog shafts, material graphs, SSR, refraction, SSS, golden IBL, and the "DAG off by default" case also failed. Names are in the README.
+- `cargo doc --workspace --no-deps` with `-D warnings` failed in CI on 2026-11-30 (missing docs). Not fixed.
+- Miri did not run. The Windows CI job could not install the `miri` component for Rust 1.96.0.
+- No `Cargo.lock` (gitignored). No release binary (`lto = "thin"` was not built). Windowed editor and `courier` were not launched.
 
 ## [Unreleased]
 
