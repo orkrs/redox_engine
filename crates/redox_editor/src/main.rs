@@ -31,7 +31,11 @@ fn main() -> ExitCode {
         return ExitCode::from(headless::validate_project_root(root.as_ref()));
     }
     if let Some(root) = &cli.run_sample {
-        return ExitCode::from(headless::run_sample(root.as_ref(), cli.sample_frames));
+        return ExitCode::from(headless::run_sample(
+            root.as_ref(),
+            cli.sample_frames,
+            cli.screenshot.as_deref().map(std::path::Path::new),
+        ));
     }
     if cli.bake {
         if let Err(e) = run_bake(&cli.world_root) {
@@ -41,7 +45,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(project) = cli.play_project.as_deref() {
-        if let Err(e) = run_play_host(project) {
+        if let Err(e) = run_play_host(project, cli.sample_frames, cli.play_seconds) {
             eprintln!("{e}");
             std::process::exit(1);
         }

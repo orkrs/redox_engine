@@ -2,7 +2,7 @@
 
 pub(crate) const DEFAULT_WORLD_ROOT: &str = "worlds/arena";
 
-pub(crate) const HELP_TEXT: &str = "RedOx Studio Editor\n  --help                  Show this help\n  --bake                  Bake meshlets + SDF and write a report (headless, then exit)\n  --play <project>        Headless PIE host for standalone play (stub; no window)\n  --bench <project> --frames N --out FILE   Write benchmark JSON (headless)\n  --world <path>          World root (default worlds/arena)\n  --validate-project <root>  Validate project.ron, assets and start scene; exit 0 on success\n  --run-sample <root>     Validate and load the start scene (add --frames N; GPU stepping is not wired)";
+pub(crate) const HELP_TEXT: &str = "RedOx Studio Editor\n  --help                  Show this help\n  --bake                  Bake meshlets + SDF and write a report (headless, then exit)\n  --play <project> [--frames N] [--seconds S]  Standalone PIE play: windowed, or --frames N headless rendered frames (scene file is never written)\n  --bench <project> --frames N --out FILE   Write benchmark JSON (headless)\n  --world <path>          World root (default worlds/arena)\n  --validate-project <root>  Validate project.ron, assets and start scene; exit 0 on success\n  --run-sample <root> [--frames N] [--screenshot FILE]  Validate and load the start scene; --frames renders real offscreen GPU frames";
 
 /// Parsed command line. `--world <path>` selects the world root.
 #[derive(Debug)]
@@ -21,6 +21,11 @@ pub(crate) struct CliArgs {
     pub(crate) validate_project: Option<String>,
     pub(crate) run_sample: Option<String>,
     pub(crate) sample_frames: u32,
+    /// Max wall-clock seconds for a windowed `--play` session (0 = until the
+    /// window is closed).
+    pub(crate) play_seconds: f64,
+    /// PNG output for `--run-sample --screenshot`.
+    pub(crate) screenshot: Option<String>,
 }
 
 pub(crate) fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
@@ -35,6 +40,8 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
         validate_project: None,
         run_sample: None,
         sample_frames: 0,
+        play_seconds: 0.0,
+        screenshot: None,
     };
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -56,11 +63,32 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
                 );
             }
             "--frames" => {
-                cli.bench_frames = iter
+                // One shared count: --bench, --run-sample and headless
+                // --play all consume it (previously a second arm made
+                // sample_frames unreachable).
+                let text = iter
                     .next()
-                    .ok_or_else(|| "--frames requires a number".to_string())?
+                    .ok_or_else(|| "--frames requires a number".to_string())?;
+                let frames: u32 = text
                     .parse()
-                    .map_err(|_| "--frames must be an integer".to_string())?;
+                    .map_err(|_| format!("invalid --frames value: {text}"))?;
+                cli.bench_frames = frames;
+                cli.sample_frames = frames;
+            }
+            "--seconds" => {
+                let text = iter
+                    .next()
+                    .ok_or_else(|| "--seconds requires a number".to_string())?;
+                cli.play_seconds = text
+                    .parse()
+                    .map_err(|_| format!("invalid --seconds value: {text}"))?;
+            }
+            "--screenshot" => {
+                cli.screenshot = Some(
+                    iter.next()
+                        .ok_or_else(|| "--screenshot requires a path".to_string())?
+                        .clone(),
+                );
             }
             "--out" => {
                 cli.bench_out = Some(
@@ -88,14 +116,6 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
                         .ok_or_else(|| "--run-sample requires a path".to_string())?
                         .clone(),
                 );
-            }
-            "--frames" => {
-                let text = iter
-                    .next()
-                    .ok_or_else(|| "--frames requires a number".to_string())?;
-                cli.sample_frames = text
-                    .parse()
-                    .map_err(|_| format!("invalid --frames value: {text}"))?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -128,7 +148,293 @@ pub(crate) fn run_bake(world_root: &str) -> Result<(), String> {
     }
 }
 
-/// Headless PIE host stub for standalone play (no game binary in-tree).
+/// Standalone PIE player (F5-01): loads the project's start scene into a
+/// PIE sandbox, renders frames (windowed, or `--frames N` headless
+/// offscreen), then stops PIE. The scene file on disk is never written —
+/// PIE snapshot/restore keeps the in-memory world isolated (same machinery
+/// as in-editor PIE).
+///
+/// Honest scope: the tick advances StateTree agents (the editor has no
+/// general gameplay dispatcher); rendering is the full engine path.
+pub(crate) fn run_play_host(project: &str, frames: u32, seconds: f64) -> Result<(), String> {
+    use redox_editor_core::pie_settings::PieSettings;
+    use redox_editor_core::project::ProjectContext;
+    use redox_editor_debugger::{PieSceneLoad, PieSession, prepare_pie_world};
+    use redox_reflect::TypeRegistry;
+    use std::path::Path;
+
+    let root = Path::new(project);
+    if !root.is_dir() {
+        return Err(format!("{} is not a project directory", root.display()));
+    }
+    let project_ctx =
+        ProjectContext::open(root).map_err(|e| format!("project open failed: {e}"))?;
+    let assets_root = root.join(project_ctx.manifest().assets_root.as_str());
+
+    let mut registry = TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let mut world = redox_ecs::World::new();
+
+    let mut settings = PieSettings::load_project_overrides(root);
+    if settings.start_scene.is_none()
+        && let Some(scene_path) = project_ctx.start_scene_path()
+    {
+        settings.start_scene = scene_path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| rel.display().to_string());
+    }
+    let (_args, load) = prepare_pie_world(&settings, Some(root), &registry, &mut world);
+    match load {
+        PieSceneLoad::Loaded => {}
+        PieSceneLoad::Skipped => {
+            return Err("project has no start scene to play".to_string());
+        }
+        PieSceneLoad::Failed(message) => {
+            return Err(format!("start scene load failed: {message}"));
+        }
+    }
+
+    let mut pie = PieSession::new();
+    pie.start(&world, &registry);
+    let result = if frames > 0 {
+        play_headless_frames(&mut pie, &mut world, &registry, &assets_root, root, frames)
+    } else {
+        let (returned_pie, returned_world, returned_registry, windowed) =
+            play_windowed(pie, world, registry, &assets_root, root, seconds);
+        pie = returned_pie;
+        world = returned_world;
+        registry = returned_registry;
+        windowed
+    };
+    let played = pie.frame_count;
+    pie.stop(&mut world, &registry);
+    result?;
+    println!(
+        "[play] finished {} after {} PIE frames (scene file untouched)",
+        root.display(),
+        played
+    );
+    Ok(())
+}
+
+/// One PIE tick: advance every StateTree agent by a fixed 1/60 step.
+fn tick_gameplay(world: &mut redox_ecs::World, _registry: &redox_reflect::TypeRegistry) {
+    let agents: Vec<redox_ecs::Entity> = world
+        .query::<(redox_ecs::Entity, &redox_gameplay::StateTreeComponent)>()
+        .iter(world)
+        .map(|(e, _)| e)
+        .collect();
+    for agent in agents {
+        if let Some(component) =
+            world.get_component_mut::<redox_gameplay::StateTreeComponent>(agent)
+        {
+            component.tick_with_distance(0.0, 1.0 / 60.0);
+        }
+    }
+}
+
+/// Camera framing the loaded scene's transforms for standalone play.
+pub(crate) fn play_camera(world: &redox_ecs::World) -> redox_editor_viewport::EditorCamera {
+    let mut camera = redox_editor_viewport::EditorCamera::default();
+    let points: Vec<redox_math::Vec3> = world
+        .query::<&redox_math::Transform>()
+        .iter(world)
+        .map(|t| t.translation)
+        .collect();
+    if !points.is_empty() {
+        let mut min = points[0];
+        let mut max = points[0];
+        for p in &points {
+            min = min.min(*p);
+            max = max.max(*p);
+        }
+        let center = (min + max) * 0.5;
+        let size = (max - min).length().max(2.0);
+        camera.focus_on(redox_math::Aabb::from_center_size(
+            center,
+            redox_math::Vec3::splat(size),
+        ));
+    }
+    camera
+}
+
+/// Headless `--play --frames N`: offscreen adapter (no display handle),
+/// N PIE steps rendered through the editor's RenderHost.
+fn play_headless_frames(
+    pie: &mut redox_editor_debugger::PieSession,
+    world: &mut redox_ecs::World,
+    registry: &redox_reflect::TypeRegistry,
+    assets_root: &std::path::Path,
+    root: &std::path::Path,
+    frames: u32,
+) -> Result<(), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| format!("headless play: no GPU adapter: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features()
+            & (wgpu::Features::PRIMITIVE_INDEX
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::TEXTURE_COMPRESSION_BC),
+        required_limits: if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            redox_render::renderer::required_device_limits(&adapter.limits())
+        } else {
+            wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .map_err(|e| format!("headless play: device request failed: {e}"))?;
+    let mut host = crate::render_host::RenderHost::new(device, queue, &adapter, 640, 360);
+    let camera = play_camera(world);
+    for _ in 0..frames {
+        pie.step(world, registry, &mut tick_gameplay);
+        let draws = crate::render_entities::collect_viewport_draws(world);
+        host.render(
+            &camera,
+            &draws,
+            None,
+            redox_editor_viewport::ViewportShading::Lit,
+            Some(assets_root),
+            Some(root),
+            Some(world),
+        );
+    }
+    let _ = host.device().poll(wgpu::PollType::wait_indefinitely());
+    Ok(())
+}
+
+/// Windowed `--play`: real window + surface present until closed or
+/// `seconds` elapse (0 = until close). Owns the PIE/world/registry for the
+/// loop (the `'static` event closure cannot borrow the caller's) and
+/// returns them untouched-in-kind for the caller's `pie.stop`.
+fn play_windowed(
+    pie: redox_editor_debugger::PieSession,
+    world: redox_ecs::World,
+    registry: redox_reflect::TypeRegistry,
+    assets_root: &std::path::Path,
+    root: &std::path::Path,
+    seconds: f64,
+) -> (
+    redox_editor_debugger::PieSession,
+    redox_ecs::World,
+    redox_reflect::TypeRegistry,
+    Result<(), String>,
+) {
+    use redox_core::window::RunClosure;
+    use std::sync::{Arc, Mutex};
+    use winit::event::{Event, WindowEvent};
+    use winit::event_loop::EventLoop;
+
+    struct PlayShared {
+        pie: Option<redox_editor_debugger::PieSession>,
+        world: Option<redox_ecs::World>,
+        registry: Option<redox_reflect::TypeRegistry>,
+    }
+    let shared = Arc::new(Mutex::new(PlayShared {
+        pie: Some(pie),
+        world: Some(world),
+        registry: Some(registry),
+    }));
+    let take_back = |shared: &Arc<Mutex<PlayShared>>| {
+        let mut guard = shared.lock().expect("play state lock");
+        (
+            guard.pie.take().expect("pie present"),
+            guard.world.take().expect("world present"),
+            guard.registry.take().expect("registry present"),
+        )
+    };
+
+    let event_loop = match EventLoop::new() {
+        Ok(loop_) => loop_,
+        Err(err) => {
+            let (pie, world, registry) = take_back(&shared);
+            return (pie, world, registry, Err(err.to_string()));
+        }
+    };
+    #[allow(deprecated)]
+    let window = match event_loop.create_window(
+        winit::window::Window::default_attributes()
+            .with_title("RedOx Play")
+            .with_inner_size(winit::dpi::LogicalSize::new(1280, 720))
+            .with_resizable(false),
+    ) {
+        Ok(window) => Arc::new(window),
+        Err(err) => {
+            let (pie, world, registry) = take_back(&shared);
+            return (pie, world, registry, Err(err.to_string()));
+        }
+    };
+    let boot = pollster::block_on(crate::render_host::SharedGpu::request(window.clone()));
+    let mut host = crate::render_host::RenderHost::new(
+        boot.device.clone(),
+        boot.queue.clone(),
+        &boot.shared.adapter,
+        1280,
+        720,
+    );
+    let camera = {
+        let guard = shared.lock().expect("play state lock");
+        play_camera(guard.world.as_ref().expect("world present"))
+    };
+    let assets_root = assets_root.to_path_buf();
+    let root = root.to_path_buf();
+    let started = std::time::Instant::now();
+    let window_for_tail = window.clone();
+    let shared_for_loop = shared.clone();
+    let _ = event_loop.run_closure(move |event, elwt| match event {
+        Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } => elwt.exit(),
+        Event::WindowEvent {
+            event: WindowEvent::RedrawRequested,
+            ..
+        } => {
+            {
+                let mut guard = shared_for_loop.lock().expect("play state lock");
+                let PlayShared {
+                    pie,
+                    world,
+                    registry,
+                } = &mut *guard;
+                let world = world.as_mut().expect("world present");
+                let registry = registry.as_ref().expect("registry present");
+                let pie = pie.as_mut().expect("pie present");
+                pie.step(world, registry, &mut tick_gameplay);
+                let draws = crate::render_entities::collect_viewport_draws(world);
+                match redox_render::acquire_surface_texture(&boot.shared.surface) {
+                    Ok(frame) => {
+                        let view = frame.texture.create_view(&Default::default());
+                        host.render_to_view(
+                            &camera,
+                            &draws,
+                            None,
+                            redox_editor_viewport::ViewportShading::Lit,
+                            Some(&assets_root),
+                            Some(&root),
+                            Some(world),
+                            &view,
+                        );
+                        boot.queue.present(frame);
+                    }
+                    Err(err) => log::warn!("play surface: {err:?}"),
+                }
+            }
+            if seconds <= 0.0 || started.elapsed().as_secs_f64() < seconds {
+                window_for_tail.request_redraw();
+            } else {
+                elwt.exit();
+            }
+        }
+        _ => {}
+    });
+
+    let (pie, world, registry) = take_back(&shared);
+    (pie, world, registry, Ok(()))
+}
+
 /// Headless benchmark: writes JSON with dummy frame samples (coordinator runs live GPU bench).
 pub(crate) fn run_bench(project: &str, frames: u32, out: &str) -> Result<(), String> {
     let path = std::path::Path::new(project);
@@ -153,18 +459,6 @@ pub(crate) fn run_bench(project: &str, frames: u32, out: &str) -> Result<(), Str
         out_path.display(),
         frames,
         report.avg_fps
-    );
-    Ok(())
-}
-
-pub(crate) fn run_play_host(project: &str) -> Result<(), String> {
-    let path = std::path::Path::new(project);
-    if !path.is_dir() {
-        return Err(format!("{} is not a project directory", path.display()));
-    }
-    println!(
-        "[play] standalone host stub: would run PIE on {} (coordinator wires real loop)",
-        path.display()
     );
     Ok(())
 }

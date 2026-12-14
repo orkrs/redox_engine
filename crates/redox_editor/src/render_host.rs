@@ -488,6 +488,37 @@ impl RenderHost {
         project_root: Option<&Path>,
         world: Option<&redox_ecs::World>,
     ) {
+        let target = self.viewport.color_view().clone();
+        self.render_to_view(
+            camera,
+            draws,
+            selected_id,
+            shading,
+            assets_root,
+            project_root,
+            world,
+            &target,
+        );
+        if let Some(renderer) = self.renderer.as_mut() {
+            clear_viewport_depth_for_overlay(renderer, &self.viewport);
+        }
+    }
+
+    /// Single-view engine frame into an arbitrary color target (F5-01
+    /// standalone play renders straight into the surface texture; the
+    /// editor path uses [`Self::render`] into the egui-sampled viewport).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view(
+        &mut self,
+        camera: &EditorCamera,
+        draws: &[ViewportDrawItem],
+        selected_id: Option<u32>,
+        shading: ViewportShading,
+        assets_root: Option<&Path>,
+        project_root: Option<&Path>,
+        world: Option<&redox_ecs::World>,
+        target: &wgpu::TextureView,
+    ) {
         #[cfg(feature = "shader-hot-reload")]
         self.poll_shader_edits();
 
@@ -533,8 +564,7 @@ impl RenderHost {
             &mut self.editor_probe_dirty,
         );
 
-        let _ = renderer.render_frame_into(&self.object_scratch, self.viewport.color_view());
-        clear_viewport_depth_for_overlay(renderer, &self.viewport);
+        let _ = renderer.render_frame_into(&self.object_scratch, target);
         self.last_stats.toggle_hints = toggle_hints
             .overlay_lines()
             .into_iter()

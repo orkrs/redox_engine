@@ -19,9 +19,12 @@ pub fn validate_project_root(root: &Path) -> u8 {
     }
 }
 
-/// Opens the start scene and optionally simulates `frames` update ticks (validate+load only;
-/// GPU frame stepping is 📌 until CI has headless wgpu).
-pub fn run_sample(root: &Path, frames: u32) -> u8 {
+/// Opens the start scene and, when `frames > 0`, renders that many real
+/// offscreen GPU frames through the editor's render host (F5-08); with
+/// `screenshot` set, the last frame is written as PNG. Without a GPU adapter
+/// the load-only result stands (with a loud note), unless
+/// `REDOX_REQUIRE_GPU` is set — then a missing adapter fails the run.
+pub fn run_sample(root: &Path, frames: u32, screenshot: Option<&Path>) -> u8 {
     if validate_project_root(root) != 0 {
         return 1;
     }
@@ -56,11 +59,65 @@ pub fn run_sample(root: &Path, frames: u32) -> u8 {
         }
     }
     if frames > 0 {
-        eprintln!(
-            "note: --run-sample --frames {frames} performs load+validate only (GPU stepping 📌)"
-        );
+        match render_sample_frames(&world, &assets, root, frames, screenshot) {
+            Ok(()) => {}
+            Err(err) => {
+                if std::env::var_os("REDOX_REQUIRE_GPU").is_some() {
+                    eprintln!("--run-sample GPU frames failed (REDOX_REQUIRE_GPU): {err}");
+                    return 1;
+                }
+                eprintln!("note: --run-sample frames skipped: {err}");
+            }
+        }
     }
     0
+}
+
+/// Renders `frames` offscreen frames of the loaded scene (640x360) through
+/// the editor render host; optionally writes the last frame as PNG.
+fn render_sample_frames(
+    world: &World,
+    assets_root: &Path,
+    project_root: &Path,
+    frames: u32,
+    screenshot: Option<&Path>,
+) -> Result<(), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features()
+            & (wgpu::Features::PRIMITIVE_INDEX
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::TEXTURE_COMPRESSION_BC),
+        required_limits: if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            redox_render::renderer::required_device_limits(&adapter.limits())
+        } else {
+            wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .map_err(|e| format!("device request failed: {e}"))?;
+    let mut host = crate::render_host::RenderHost::new(device, queue, &adapter, 640, 360);
+    let camera = crate::cli::play_camera(world);
+    for _ in 0..frames {
+        let draws = crate::render_entities::collect_viewport_draws(world);
+        host.render(
+            &camera,
+            &draws,
+            None,
+            redox_editor_viewport::ViewportShading::Lit,
+            Some(assets_root),
+            Some(project_root),
+            Some(world),
+        );
+    }
+    let _ = host.device().poll(wgpu::PollType::wait_indefinitely());
+    if let Some(path) = screenshot {
+        host.screenshot_to_png(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -77,7 +134,7 @@ mod tests {
             "Sample",
             redox_editor_core::project_template::ProjectTemplate::ThreeDStarter,
         );
-        assert_eq!(run_sample(&root, 0), 0);
+        assert_eq!(run_sample(&root, 0, None), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
