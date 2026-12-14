@@ -157,6 +157,28 @@ impl SkinnedMeshBinding {
     /// Uploads the bind pose. `bounds_margin` inflates the bind-pose bounds on every side; it
     /// must cover how far any animation can move a vertex away from the bind pose.
     pub fn new(renderer: &mut Renderer, geometry: &SkinnedGeometry, bounds_margin: f32) -> Self {
+        // F7-08: geometries without tangents get Lengyel-generated ones up
+        // front, so CPU deformation, GPU skinning and the mesh slot all see
+        // real tangent frames instead of the fixed placeholder tangent.
+        let owned_geometry;
+        let geometry = if geometry.has_tangents() {
+            geometry
+        } else {
+            owned_geometry = {
+                let mut owned = geometry.clone();
+                owned.tangents = crate::mesh::tangent::compute_tangents(
+                    &owned.positions,
+                    &owned.normals,
+                    &owned.uvs,
+                    &owned.indices,
+                )
+                .iter()
+                .map(|t| [t[0], t[1], t[2]])
+                .collect();
+                owned
+            };
+            &owned_geometry
+        };
         let vertices = bind_vertices(geometry);
         let bind_bounds = vertices
             .iter()

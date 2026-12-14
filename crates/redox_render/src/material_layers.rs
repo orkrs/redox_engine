@@ -121,7 +121,18 @@ pub fn build_material_layer_array(
     ];
 
     for (src, layer, fallback_rgba) in layers {
-        if src.texture.format() == format {
+        // Same-format copies always work; RGBA8 Unorm <-> UnormSrgb share a
+        // texel layout and copy-compatibly (F7-08: a linear normal/MR map
+        // must not be silently dropped just because the albedo is sRGB).
+        let compatible = src.texture.format() == format
+            || (matches!(
+                src.texture.format(),
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+            ) && matches!(
+                format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+            ));
+        if compatible {
             copy_layer(device, queue, &src.texture, &array, layer);
         } else if src.width == 1 && src.height == 1 {
             write_layer_1x1(queue, &array, layer, fallback_rgba);

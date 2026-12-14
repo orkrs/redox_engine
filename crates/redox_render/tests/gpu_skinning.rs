@@ -434,16 +434,36 @@ fn gpu_tangents_match_the_cpu_within_quantisation() {
 }
 
 #[test]
-fn geometry_without_tangents_keeps_the_fixed_tangent_on_the_gpu() {
+fn geometry_without_tangents_gets_generated_tangents_matching_cpu() {
+    // F7-08: the binding generates Lengyel tangents when the geometry has
+    // none; CPU and GPU paths must agree on them (no fixed-tangent fallback).
     let Some(mut r) = renderer() else { return };
     let model = demo_rig();
     assert!(!model.geometry.has_tangents());
+    let skin = poses(1)[0].clone();
+    let mut cpu = SkinnedMeshBinding::new(&mut r, &model.geometry, 2.0);
     let mut gpu = SkinnedMeshBinding::new(&mut r, &model.geometry, 2.0);
-    assert!(gpu.update_gpu(&r, &poses(1)[0]));
+    assert!(cpu.update(&r, &skin));
+    assert!(gpu.update_gpu(&r, &skin));
+    let expected = vertices(&r, cpu.mesh_slot);
+    let actual = vertices(&r, gpu.mesh_slot);
+    let mut non_default = 0;
+    for (v, (e, a)) in expected.iter().zip(&actual).enumerate() {
+        for k in 0..2 {
+            assert!(
+                (e.tangent_oct[k] as i32 - a.tangent_oct[k] as i32).abs() <= 3,
+                "vertex {v}: tangent {:?} vs {:?}",
+                e.tangent_oct,
+                a.tangent_oct
+            );
+        }
+        if e.tangent_oct != [127, 0] {
+            non_default += 1;
+        }
+    }
     assert!(
-        vertices(&r, gpu.mesh_slot)
-            .iter()
-            .all(|v| v.tangent_oct == [127, 0])
+        non_default > 0,
+        "generated tangents must differ from the fixed default"
     );
 }
 

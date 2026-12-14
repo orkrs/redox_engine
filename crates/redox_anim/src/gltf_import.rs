@@ -230,10 +230,20 @@ fn build_geometry(
     mesh: &gltf::Mesh,
 ) -> Result<SkinnedGeometry, String> {
     let mut g = SkinnedGeometry::default();
-    // Tangents are all-or-nothing: if any primitive has them, the others get a placeholder.
-    let any_tangents = mesh
-        .primitives()
-        .any(|p| p.get(&gltf::Semantic::Tangents).is_some());
+    // Tangents are all-or-nothing: if any primitive lacks them, the merged
+    // geometry carries none and the render bind generates Lengyel tangents
+    // instead of placeholder [1,0,0] frames (F7-08).
+    let all_tangents = {
+        let mut count = 0usize;
+        let mut all = true;
+        for p in mesh.primitives() {
+            count += 1;
+            if p.get(&gltf::Semantic::Tangents).is_none() {
+                all = false;
+            }
+        }
+        count > 0 && all
+    };
     // Morph targets are numbered by glTF order; every primitive of the mesh must have the same count.
     let target_count = mesh
         .primitives()
@@ -302,9 +312,9 @@ fn build_geometry(
             ];
             *flags = [flags[0] || has[0], flags[1] || has[1], flags[2] || has[2]];
         }
-        if any_tangents {
+        if all_tangents {
             g.tangents
-                .extend(tangents.unwrap_or_else(|| vec![[1.0, 0.0, 0.0]; count]));
+                .extend(tangents.expect("all primitives carry tangents"));
         }
         g.positions.extend(positions);
         g.normals.extend(normals);
