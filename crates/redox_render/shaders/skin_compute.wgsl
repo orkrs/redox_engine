@@ -1,7 +1,8 @@
 // GPU linear-blend skinning. Reproduces `SkinnedGeometry::deform_morphed_into` (morph offsets
 // are added to the bind position and normal before the blend; tangents are not morphed) /
-// `deform_tangents_into` followed by the 16-byte `CompressedVertex` quantisation of
-// `mesh/compress.rs`. Vertices without tangents keep the fixed tangent (1, 0, 0).
+// `deform_tangents_into` followed by the 20-byte `CompressedVertex` quantisation of
+// `mesh/compress.rs` (the fifth word is the white vertex colour, spec F3-02).
+// Vertices without tangents keep the fixed tangent (1, 0, 0).
 
 struct SkinVertex {
     position: vec3<f32>,
@@ -26,7 +27,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> bind_vertices: array<SkinVertex>;
 @group(0) @binding(2) var<storage, read> skin: array<mat4x4<f32>>;
-@group(0) @binding(3) var<storage, read_write> out_vertices: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> out_vertices: array<u32>;
 // Morph offsets, index [target * vertex_count + vertex]; xyz is the offset, w is unused.
 @group(0) @binding(4) var<storage, read> morph_deltas: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> morph_normals: array<vec4<f32>>;
@@ -133,5 +134,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w1 = snorm16(q.z) | (snorm16(handed) << 16u);
     // Bytes 8..12 of CompressedVertex: normal oct x, y, tangent oct x, y (little endian).
     let w2 = snorm8(o.x) | (snorm8(o.y) << 8u) | (tangent_word << 16u);
-    out_vertices[i] = vec4<u32>(w0, w1, w2, v.uv_packed);
+    // 20-byte records: five u32 words per vertex (colour word = opaque white).
+    let base = i * 5u;
+    out_vertices[base] = w0;
+    out_vertices[base + 1u] = w1;
+    out_vertices[base + 2u] = w2;
+    out_vertices[base + 3u] = v.uv_packed;
+    out_vertices[base + 4u] = 0xFFFFFFFFu;
 }

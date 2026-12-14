@@ -1,4 +1,4 @@
-//! Vertex quantization: 44-byte [`super::Vertex`] → 16-byte [`CompressedVertex`].
+//! Vertex quantization: 48-byte [`super::Vertex`] → 20-byte [`CompressedVertex`].
 
 use half::f16;
 use redox_math::{Aabb, Vec3};
