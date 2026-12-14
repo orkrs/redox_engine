@@ -200,6 +200,7 @@ mod tests {
                 })
                 .collect(),
             geometry: Default::default(),
+            ..Default::default()
         }
     }
 

@@ -1,30 +1,113 @@
 //! glTF / GLB import of skinned meshes: skeleton, bind-pose geometry and animation clips.
 //!
 //! Only nodes that have both a mesh and a skin are imported. The mesh node's own transform is
-//! ignored (vertices are taken in the skin's bind space). Cubic-spline channels are sampled at
-//! their keyframe values, step interpolation is treated as linear.
+//! rejected when non-identity (F7-02). Cubic-spline channels are densified into linear keys
+//! at import, STEP channels keep their value (both F7-02). Images are decoded to RGBA8 and
+//! carried on the model with its (single, v1) material (F7-01).
 
 use std::collections::HashMap;
 
 use redox_math::{Mat4, Quat, Vec3};
 
-use crate::{AnimationClip, Keyframe, MorphTarget, Skeleton, SkinnedGeometry, SkinnedModel};
+use crate::{
+    AnimationClip, DecodedImage, Keyframe, MorphTarget, Skeleton, SkinnedGeometry, SkinnedMaterial,
+    SkinnedModel,
+};
 
 /// Loads every skinned mesh in a `.glb` / self-contained `.gltf` byte slice.
 pub fn load_glb(bytes: &[u8]) -> Result<Vec<SkinnedModel>, String> {
-    let (document, buffers, _images) = gltf::import_slice(bytes).map_err(|e| e.to_string())?;
+    let (document, buffers, images) = gltf::import_slice(bytes).map_err(|e| e.to_string())?;
+    let images = decode_images(&images)?;
     let mut models = Vec::new();
     for node in document.nodes() {
         if let (Some(mesh), Some(skin)) = (node.mesh(), node.skin()) {
-            models.push(build_model(&document, &buffers, &mesh, &skin)?);
+            models.push(build_model(&document, &buffers, &images, &mesh, &skin)?);
         }
     }
     Ok(models)
 }
 
+/// Normalizes decoded glTF images to RGBA8. Formats beyond the 8-bit color
+/// ones are rejected loudly instead of being silently approximated.
+fn decode_images(images: &[gltf::image::Data]) -> Result<Vec<DecodedImage>, String> {
+    let mut out = Vec::with_capacity(images.len());
+    for image in images {
+        let rgba = match image.format {
+            gltf::image::Format::R8G8B8A8 => image.pixels.clone(),
+            gltf::image::Format::R8G8B8 => image
+                .pixels
+                .chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            gltf::image::Format::R8 => image.pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            other => {
+                return Err(format!(
+                    "unsupported glTF image format {other:?} for skinned import (R8/R8G8B8/R8G8B8A8 supported)"
+                ));
+            }
+        };
+        let expected = (image.width as usize)
+            .checked_mul(image.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected != Some(rgba.len()) {
+            return Err("decoded image size does not match its dimensions".to_string());
+        }
+        out.push(DecodedImage {
+            width: image.width,
+            height: image.height,
+            rgba,
+        });
+    }
+    Ok(out)
+}
+
+/// The mesh's single material (v1): primitives disagreeing on the material
+/// are an import error rather than a silent first-wins. Primitives without
+/// a material (glTF default) ride along with the one real material, if any.
+fn build_materials(mesh: &gltf::Mesh) -> Result<Vec<SkinnedMaterial>, String> {
+    fn image_index(info: Option<gltf::texture::Info>) -> Option<usize> {
+        info.map(|t| t.texture().source().index())
+    }
+    let mut found: Option<(usize, SkinnedMaterial)> = None;
+    for primitive in mesh.primitives() {
+        let material = primitive.material();
+        let Some(index) = material.index() else {
+            continue;
+        };
+        match &found {
+            Some((existing, _)) if *existing == index => continue,
+            Some(_) => {
+                return Err(
+                    "skinned mesh primitives carry multiple materials; v1 supports one material per model"
+                        .to_string(),
+                );
+            }
+            None => {
+                let pbr = material.pbr_metallic_roughness();
+                found = Some((
+                    index,
+                    SkinnedMaterial {
+                        name: material.name().unwrap_or_default().to_string(),
+                        base_color: pbr.base_color_factor(),
+                        metallic: pbr.metallic_factor(),
+                        roughness: pbr.roughness_factor(),
+                        base_color_image: image_index(pbr.base_color_texture()),
+                        normal_image: material
+                            .normal_texture()
+                            .map(|t| t.texture().source().index()),
+                        metallic_roughness_image: image_index(pbr.metallic_roughness_texture()),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(found.map(|(_, m)| m).into_iter().collect())
+}
+
 fn build_model(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    images: &[DecodedImage],
     mesh: &gltf::Mesh,
     skin: &gltf::Skin,
 ) -> Result<SkinnedModel, String> {
@@ -55,6 +138,8 @@ fn build_model(
         skeleton,
         clips,
         geometry,
+        materials: build_materials(mesh)?,
+        images: images.to_vec(),
     })
 }
 

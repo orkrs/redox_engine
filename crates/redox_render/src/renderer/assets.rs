@@ -346,6 +346,42 @@ impl Renderer {
         Ok(self.registry.push_legacy_texture(tex, bg))
     }
 
+    /// Uploads decoded RGBA8 pixels (e.g. skinned glTF images, F7-01) and
+    /// returns their legacy texture index. `srgb` picks the sRGB view for
+    /// colour maps; normal/MR maps upload linear. A label containing
+    /// "normal" additionally gets the Toksvig derivative smoothing.
+    pub fn upload_texture_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        label: &str,
+        srgb: bool,
+    ) -> Result<usize, image::ImageError> {
+        let img = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
+            image::ImageError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rgba size does not match width*height*4",
+            ))
+        })?;
+        let format = if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let tex = Texture::from_image(
+            &self.device,
+            &self.queue,
+            &image::DynamicImage::ImageRgba8(img),
+            label,
+            format,
+        )?;
+        let bg = self
+            .shared_layouts
+            .create_texture_bind_group(&self.device, &tex);
+        Ok(self.registry.push_legacy_texture(tex, bg))
+    }
+
     // ----- Asset-handle–based upload (for redox_asset integration) -----
 
     /// Mesh slot of a mesh asset handle.

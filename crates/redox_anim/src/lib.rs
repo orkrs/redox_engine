@@ -15,7 +15,7 @@ pub mod procedural;
 pub mod skeleton;
 pub mod skinning;
 
-pub use animator::{Animator, SkinnedModel};
+pub use animator::{Animator, DecodedImage, SkinnedMaterial, SkinnedModel};
 pub use graph::{
     AnimGraph, Compare, Condition, GraphOutput, GraphPlayer, LayerDef, Motion, Params, RootMotion,
     StateDef, TransitionDef,

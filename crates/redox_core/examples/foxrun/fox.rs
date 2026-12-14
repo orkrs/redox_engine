@@ -16,8 +16,6 @@ pub const MODEL_SCALE: f32 = 0.012;
 /// The fox model and its texture.
 pub struct FoxAssets {
     pub model: SkinnedModel,
-    /// PNG bytes of the base-colour texture.
-    pub texture_png: Vec<u8>,
     idle: usize,
     walk: usize,
     run: usize,
@@ -31,29 +29,7 @@ fn clip_index(model: &SkinnedModel, name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("the fox has no clip named {name:?}"))
 }
 
-/// Re-encodes the first image of the file as PNG (the renderer decodes encoded images).
-fn texture_png(glb: &[u8]) -> Result<Vec<u8>, String> {
-    let (_, _, images) = gltf::import_slice(glb).map_err(|e| e.to_string())?;
-    let image = images.first().ok_or("the fox file has no texture")?;
-    let rgba: Vec<u8> = match image.format {
-        gltf::image::Format::R8G8B8 => image
-            .pixels
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
-        gltf::image::Format::R8G8B8A8 => image.pixels.clone(),
-        other => return Err(format!("unsupported texture format {other:?}")),
-    };
-    let buffer = image::RgbaImage::from_raw(image.width, image.height, rgba)
-        .ok_or("texture pixels do not match its size")?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    buffer
-        .write_to(&mut out, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(out.into_inner())
-}
-
-/// Parses `Fox.glb`.
+/// Parses `Fox.glb` (the texture rides on the model since F7-01).
 pub fn load(glb: &[u8]) -> Result<FoxAssets, String> {
     let model = gltf_import::load_glb(glb)?
         .into_iter()
@@ -63,7 +39,6 @@ pub fn load(glb: &[u8]) -> Result<FoxAssets, String> {
     let walk = clip_index(&model, "Walk")?;
     let run = clip_index(&model, "Run")?;
     Ok(FoxAssets {
-        texture_png: texture_png(glb)?,
         model,
         idle,
         walk,
@@ -138,9 +113,12 @@ mod tests {
             .geometry
             .validate(fox.model.skeleton.len())
             .unwrap();
-        assert_eq!(&fox.texture_png[1..4], b"PNG");
-        let image = image::load_from_memory(&fox.texture_png).unwrap();
-        assert_eq!((image.width(), image.height()), (1024, 1024));
+        // F7-01: the texture rides on the model (decoded RGBA + material slot).
+        assert_eq!(fox.model.materials.len(), 1);
+        let material = &fox.model.materials[0];
+        let image = &fox.model.images[material.base_color_image.expect("fox has a base texture")];
+        assert_eq!((image.width, image.height), (1024, 1024));
+        assert_eq!(image.rgba.len(), 1024 * 1024 * 4);
     }
 
     #[test]

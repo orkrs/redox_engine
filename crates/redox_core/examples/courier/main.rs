@@ -167,9 +167,14 @@ impl Scene {
         gold.roughness = 0.25;
         gold.emissive = Vec3::new(1.2, 0.8, 0.15);
         let coin_material = r.add_material(gold);
-        let mut skin = Material::solid(Vec3::new(0.95, 0.45, 0.2));
-        skin.roughness = 0.5;
-        let hero_material = r.add_material(skin);
+        let hero_material = match redox_render::systems::register_skinned_material(r, hero) {
+            Some(slot) => slot,
+            None => {
+                let mut skin = Material::solid(Vec3::new(0.95, 0.45, 0.2));
+                skin.roughness = 0.5;
+                r.add_material(skin)
+            }
+        };
         let bind = hero
             .geometry
             .positions

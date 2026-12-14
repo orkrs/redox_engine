@@ -2,6 +2,37 @@
 
 use crate::{AnimationClip, LocalPose, Skeleton, SkinnedGeometry};
 
+/// A decoded image from a glTF file, normalized to RGBA8 (F7-01).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecodedImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// RGBA8 pixels, row-major, exactly `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Material parameters of a skinned mesh (F7-01), mirroring glTF
+/// metallic-roughness. Texture slots index [`SkinnedModel::images`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinnedMaterial {
+    /// Material name (glTF material name, empty when anonymous).
+    pub name: String,
+    /// Base colour factor (linear RGBA multiplier).
+    pub base_color: [f32; 4],
+    /// Metallic factor (0..1).
+    pub metallic: f32,
+    /// Roughness factor (0..1).
+    pub roughness: f32,
+    /// Index into `SkinnedModel::images` of the base-colour texture, if any.
+    pub base_color_image: Option<usize>,
+    /// Index of the normal map image, if any.
+    pub normal_image: Option<usize>,
+    /// Index of the metallic-roughness map image, if any.
+    pub metallic_roughness_image: Option<usize>,
+}
+
 /// Everything needed to animate and draw one rigged model.
 #[derive(Clone, Debug, Default)]
 pub struct SkinnedModel {
@@ -11,6 +42,11 @@ pub struct SkinnedModel {
     pub clips: Vec<AnimationClip>,
     /// Bind-pose mesh deformed by the skeleton.
     pub geometry: SkinnedGeometry,
+    /// Material(s) of the mesh: at most one in v1 (the first primitive's
+    /// material; importing a mesh whose primitives disagree is an error).
+    pub materials: Vec<SkinnedMaterial>,
+    /// Decoded images referenced by `materials` texture slots.
+    pub images: Vec<DecodedImage>,
 }
 
 /// Plays one clip of a [`SkinnedModel`].

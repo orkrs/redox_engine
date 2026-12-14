@@ -293,6 +293,7 @@ pub fn humanoid() -> SkinnedModel {
         skeleton,
         clips,
         geometry,
+        ..Default::default()
     }
 }
 

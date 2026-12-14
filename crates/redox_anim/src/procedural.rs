@@ -66,6 +66,7 @@ pub fn chain_model(segments: usize, segment_len: f32, radius: f32, sides: usize)
         skeleton,
         clips,
         geometry,
+        ..Default::default()
     }
 }
 

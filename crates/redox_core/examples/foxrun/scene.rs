@@ -184,10 +184,8 @@ impl Scene {
             Vec3::new(0.9, 0.15, 1.6),
         ));
 
-        let texture = r
-            .upload_texture(&fox.texture_png, "fox")
-            .map_err(|e| e.to_string())?;
-        let fox_material = r.add_material(Material::textured(Vec3::ONE, texture).roughness(0.75));
+        let fox_material = redox_render::systems::register_skinned_material(r, &fox.model)
+            .ok_or_else(|| "the fox model carries no material".to_string())?;
         let bind = fox
             .model
             .geometry

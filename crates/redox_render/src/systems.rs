@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use redox_asset::{AssetId, Handle};
 use redox_ecs::{Entity, World};
-use redox_math::{GlobalTransform, Mat4};
+use redox_math::{GlobalTransform, Mat4, Vec3};
 use redox_reflect::{Reflect, ReflectError, ReflectValue};
 
 use crate::asset_types::{MaterialData, MeshData};
@@ -598,4 +598,43 @@ pub fn sync_ktx2_textures_to_render(
 /// Register on `redox_core::Stage::RenderPrep` before extracting render objects.
 pub fn prepare_vg_frame(world: &mut redox_ecs::World, render_ctx: &mut RenderContext) {
     render_ctx.prepare_vg_frame(world);
+}
+
+/// Registers a skinned model's material (F7-01) on the renderer and returns
+/// its material slot, for use in [`RenderObject::material_index`].
+///
+/// Uploads the model's referenced images (base colour as sRGB, normal/MR
+/// linear) and builds one material from the model's single v1 material
+/// (factors + textures). Returns `None` when the model carries no material;
+/// callers fall back to a solid material. Uploads are not cached: calling
+/// this once per model at setup is the intended use.
+pub fn register_skinned_material(
+    renderer: &mut Renderer,
+    model: &redox_anim::SkinnedModel,
+) -> Option<usize> {
+    let material = model.materials.first()?;
+    let mut upload = |index: Option<usize>, srgb: bool, label: &str| -> Option<usize> {
+        let image = index.and_then(|i| model.images.get(i))?;
+        renderer
+            .upload_texture_rgba(&image.rgba, image.width, image.height, label, srgb)
+            .ok()
+    };
+    let base_color = Vec3::new(
+        material.base_color[0],
+        material.base_color[1],
+        material.base_color[2],
+    );
+    let mut mat = match upload(material.base_color_image, true, "skin_albedo") {
+        Some(tex) => crate::material::Material::textured(base_color, tex),
+        None => crate::material::Material::solid(base_color),
+    };
+    mat.roughness = material.roughness;
+    mat.metallic = material.metallic;
+    if let Some(tex) = upload(material.normal_image, false, "skin_normal") {
+        mat = mat.with_normal(tex);
+    }
+    if let Some(tex) = upload(material.metallic_roughness_image, false, "skin_mr") {
+        mat = mat.with_mr(tex);
+    }
+    Some(renderer.add_material(mat))
 }
