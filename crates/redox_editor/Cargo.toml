@@ -14,7 +14,6 @@ path = "src/main.rs"
 
 [features]
 editor-git = ["redox_editor_scene/editor-git"]
-editor-native-plugins = ["redox_editor_plugins/editor-native-plugins"]
 # Read WGSL from disk at startup and report shader compile errors on save.
 shader-hot-reload = ["redox_render/shader-hot-reload"]
 

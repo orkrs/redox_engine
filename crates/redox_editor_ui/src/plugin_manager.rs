@@ -4,7 +4,7 @@ use egui;
 use redox_editor_core::project::ProjectContext;
 use redox_editor_core::settings::PluginEditorSettings;
 use redox_editor_core::{CommandRegistry, EditorContext};
-use redox_editor_plugins::{PluginHost, load_native_plugin};
+use redox_editor_plugins::PluginHost;
 
 /// Window for managing project plugins.
 #[derive(Debug, Default)]
@@ -12,7 +12,6 @@ pub struct PluginManagerWindow {
     open: bool,
     draft_plugins: Vec<String>,
     draft_safe_mode: bool,
-    native_warning_shown: bool,
 }
 
 impl PluginManagerWindow {
@@ -21,7 +20,6 @@ impl PluginManagerWindow {
         self.draft_plugins = project.manifest().plugins.clone();
         self.draft_safe_mode = safe_mode.isolate_plugin_panics;
         self.open = true;
-        self.native_warning_shown = false;
     }
 
     /// Whether the window is visible.
@@ -71,24 +69,9 @@ impl PluginManagerWindow {
             .resizable(true)
             .open(&mut self.open)
             .show(ctx, |ui| {
-                ui.label("Built-in plugins (in-process). Native .dll loading is off by default.");
-                if ui.button("Check native loader stub").clicked() {
-                    match load_native_plugin(std::path::Path::new("plugin.dll")) {
-                        Ok(_) => editor
-                            .log
-                            .info("[plugins] native stub returned Ok".to_string()),
-                        Err(err) => {
-                            editor.log.warn(format!("[plugins] native: {err}"));
-                            self.native_warning_shown = true;
-                        }
-                    }
-                }
-                if self.native_warning_shown {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "Native plugins are unsupported / may crash — use built-ins only.",
-                    );
-                }
+                ui.label(
+                    "Built-in plugins only (in-process). Native plugin loading is not supported.",
+                );
                 ui.separator();
                 ui.checkbox(
                     &mut self.draft_safe_mode,

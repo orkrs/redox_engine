@@ -13,8 +13,6 @@ path = "src/lib.rs"
 
 [features]
 default = []
-# Native cdylib loading (ABI stub; dlopen not enabled by default — see `native.rs`).
-editor-native-plugins = []
 
 [dependencies]
 redox_editor_core = { path = "../redox_editor_core" }

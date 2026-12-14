@@ -370,7 +370,7 @@ async fn run() {
                 }
 
                 let mut render_objects = Vec::new();
-                extract_cache.extract(&world, &render_ctx, &mut render_objects);
+                extract_cache.extract(&world, &mut render_ctx, &mut render_objects);
                 render_ctx.update_model_buffer(&render_objects);
 
                 // The renderer draws shadows, the scene and tone mapping; the HUD goes on top.

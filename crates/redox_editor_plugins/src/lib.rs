@@ -5,7 +5,6 @@
 mod builtin;
 mod host;
 mod manifest;
-mod native;
 mod plugin;
 mod registry;
 mod validation;
@@ -15,7 +14,6 @@ pub use builtin::{
 };
 pub use host::{PluginHost, PluginLoadError};
 pub use manifest::{PLUGIN_API_VERSION, PluginManifest};
-pub use native::{NATIVE_PLUGIN_ENTRY, NativePluginError, NativePluginHandle, load_native_plugin};
 pub use plugin::{BUILTIN_PLUGIN_NAMES, EditorPlugin};
 pub use registry::{PanelRegistration, PluginRegistry};
 pub use validation::{EditorValidationRule, ValidationIssue, ValidationSeverity};
