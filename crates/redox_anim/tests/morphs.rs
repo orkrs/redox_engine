@@ -255,3 +255,52 @@ fn an_imported_clip_animates_the_morph_weights() {
     let w = clip.sample_morph_weights(0.5, false, 1);
     assert!((w[0] - 0.5).abs() < 1e-5, "{w:?}");
 }
+
+fn geometry_with_tangents(targets: Vec<MorphTarget>) -> SkinnedGeometry {
+    let mut g = geometry_with_targets(targets);
+    g.tangents = vec![[1.0, 0.0, 0.0]; 3];
+    g
+}
+
+#[test]
+fn morph_all_moves_tangents_and_renormalizes() {
+    let mut target = lift(0.0);
+    target.name = "bend".into();
+    target.tangents = vec![[0.0, 1.0, 0.0]; 3];
+    let g = geometry_with_tangents(vec![target]);
+
+    let (mut p, mut n, mut t) = (Vec::new(), Vec::new(), Vec::new());
+    g.morph_all_into(&[1.0], &mut p, &mut n, &mut t);
+    // Bind (1,0,0) + delta (0,1,0), renormalized.
+    let inv = std::f32::consts::FRAC_1_SQRT_2;
+    assert!((t[0][0] - inv).abs() < 1e-6, "{t:?}");
+    assert!((t[0][1] - inv).abs() < 1e-6, "{t:?}");
+    assert!(t[0][2].abs() < 1e-6, "{t:?}");
+
+    // Zero weight keeps bind tangents untouched.
+    g.morph_all_into(&[0.0], &mut p, &mut n, &mut t);
+    assert_eq!(t, vec![[1.0, 0.0, 0.0]; 3]);
+}
+
+#[test]
+fn deform_morphed_all_applies_morph_tangents_through_skinning() {
+    let mut target = lift(0.0);
+    target.tangents = vec![[0.0, 1.0, 0.0]; 3];
+    let g = geometry_with_tangents(vec![target]);
+    let skin = [Mat4::IDENTITY];
+
+    let (mut p, mut n, mut t) = (Vec::new(), Vec::new(), Vec::new());
+    g.deform_morphed_all_into(&skin, &[1.0], &mut p, &mut n, &mut t);
+    let inv = std::f32::consts::FRAC_1_SQRT_2;
+    assert!(
+        (t[1][0] - inv).abs() < 1e-6,
+        "identity skin keeps morphed tangent: {t:?}"
+    );
+    assert!((t[1][1] - inv).abs() < 1e-6, "{t:?}");
+
+    // Without morph targets, deform_morphed_all equals deform + tangent deform.
+    let plain = geometry_with_tangents(Vec::new());
+    let (mut p2, mut n2, mut t2) = (Vec::new(), Vec::new(), Vec::new());
+    plain.deform_morphed_all_into(&skin, &[], &mut p2, &mut n2, &mut t2);
+    assert_eq!(t2, vec![[1.0, 0.0, 0.0]; 3]);
+}

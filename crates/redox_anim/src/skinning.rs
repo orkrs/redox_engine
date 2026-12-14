@@ -12,8 +12,10 @@ pub struct MorphTarget {
     pub positions: Vec<[f32; 3]>,
     /// Normal offsets per vertex. Empty keeps the bind normals.
     pub normals: Vec<[f32; 3]>,
-    /// Tangent offsets per vertex. Imported and validated, but not applied by
-    /// [`SkinnedGeometry::morph_into`] (morphing only moves positions and normals).
+    /// Tangent offsets per vertex. Applied by
+    /// [`SkinnedGeometry::morph_all_into`] /
+    /// [`SkinnedGeometry::deform_morphed_all_into`] (F7-02); the simpler
+    /// [`SkinnedGeometry::morph_into`] still moves only positions and normals.
     pub tangents: Vec<[f32; 3]>,
 }
 
@@ -98,11 +100,17 @@ impl SkinnedGeometry {
     /// Deforms the tangents by the same blended matrices as `deform_into`.
     /// Output is cleared and refilled; without tangents it stays empty.
     pub fn deform_tangents_into(&self, skin: &[Mat4], out: &mut Vec<[f32; 3]>) {
+        self.blend_tangents_into(skin, &self.tangents, out);
+    }
+
+    /// Blends the given per-vertex tangents by the same matrices as
+    /// `deform_into` (used for morphed tangents). Empty input stays empty.
+    fn blend_tangents_into(&self, skin: &[Mat4], tangents: &[[f32; 3]], out: &mut Vec<[f32; 3]>) {
         out.clear();
-        if !self.has_tangents() {
+        if tangents.is_empty() {
             return;
         }
-        for (v, tangent) in self.tangents.iter().enumerate() {
+        for (v, tangent) in tangents.iter().enumerate() {
             let blended = blend_matrix(skin, &self.joints[v], &self.weights[v]);
             let t = blended
                 .transform_vector3(Vec3::from(*tangent))
@@ -179,6 +187,60 @@ impl SkinnedGeometry {
         let (mut positions, mut normals) = (Vec::new(), Vec::new());
         self.morph_into(weights, &mut positions, &mut normals);
         self.blend_into(skin, &positions, &normals, out_positions, out_normals);
+    }
+
+    /// Like [`Self::morph_into`] but also morphs the tangents (F7-02):
+    /// tangent offsets are added and the result renormalized when any
+    /// target is active. Without bind tangents the tangent output stays empty.
+    pub fn morph_all_into(
+        &self,
+        weights: &[f32],
+        out_positions: &mut Vec<[f32; 3]>,
+        out_normals: &mut Vec<[f32; 3]>,
+        out_tangents: &mut Vec<[f32; 3]>,
+    ) {
+        self.morph_into(weights, out_positions, out_normals);
+        out_tangents.clear();
+        if !self.has_tangents() {
+            return;
+        }
+        out_tangents.extend_from_slice(&self.tangents);
+        let mut any_active = false;
+        for (t, target) in self.morph_targets.iter().enumerate() {
+            let w = sanitize_weight(weights.get(t).copied().unwrap_or(0.0));
+            if w == 0.0 {
+                continue;
+            }
+            any_active = true;
+            add_scaled(out_tangents, &target.tangents, w);
+        }
+        if any_active {
+            for tangent in out_tangents.iter_mut() {
+                *tangent = Vec3::from(*tangent).normalize_or_zero().to_array();
+            }
+        }
+    }
+
+    /// [`Self::deform_morphed_into`] plus morphed tangents (F7-02): morph
+    /// positions, normals and tangents first, then blend all three.
+    /// Without morph targets this is `deform_into` + `deform_tangents_into`.
+    pub fn deform_morphed_all_into(
+        &self,
+        skin: &[Mat4],
+        weights: &[f32],
+        out_positions: &mut Vec<[f32; 3]>,
+        out_normals: &mut Vec<[f32; 3]>,
+        out_tangents: &mut Vec<[f32; 3]>,
+    ) {
+        if self.morph_targets.is_empty() {
+            self.deform_into(skin, out_positions, out_normals);
+            self.deform_tangents_into(skin, out_tangents);
+            return;
+        }
+        let (mut positions, mut normals, mut tangents) = (Vec::new(), Vec::new(), Vec::new());
+        self.morph_all_into(weights, &mut positions, &mut normals, &mut tangents);
+        self.blend_into(skin, &positions, &normals, out_positions, out_normals);
+        self.blend_tangents_into(skin, &tangents, out_tangents);
     }
 
     /// Shared skinning loop: blends the bone matrices per vertex and transforms the given

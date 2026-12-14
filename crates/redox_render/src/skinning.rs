@@ -329,14 +329,13 @@ impl SkinnedMeshBinding {
             hash_weights(&self.morph_weights),
         );
         self.previous_bounds = (!self.positions.is_empty()).then(|| self.deformed_bounds());
-        self.geometry.deform_morphed_into(
+        self.geometry.deform_morphed_all_into(
             skin_matrices,
             &self.morph_weights,
             &mut self.positions,
             &mut self.normals,
+            &mut self.tangents,
         );
-        self.geometry
-            .deform_tangents_into(skin_matrices, &mut self.tangents);
         for (index, ((vertex, position), normal)) in self
             .vertices
             .iter_mut()

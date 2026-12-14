@@ -1,5 +1,5 @@
-// GPU linear-blend skinning. Reproduces `SkinnedGeometry::deform_morphed_into` (morph offsets
-// are added to the bind position and normal before the blend; tangents are not morphed) /
+// GPU linear-blend skinning. Reproduces `SkinnedGeometry::deform_morphed_all_into` (morph offsets
+// are added to the bind position, normal and tangent before the blend) plus
 // `deform_tangents_into` followed by the 20-byte `CompressedVertex` quantisation of
 // `mesh/compress.rs` (the fifth word is the white vertex colour, spec F3-02).
 // Vertices without tangents keep the fixed tangent (1, 0, 0).
@@ -33,6 +33,8 @@ struct Params {
 @group(0) @binding(5) var<storage, read> morph_normals: array<vec4<f32>>;
 // One weight per target. Non-finite weights are sanitised on the CPU before upload.
 @group(0) @binding(6) var<storage, read> morph_weights: array<f32>;
+// Morph tangent offsets, same indexing as morph_deltas (F7-02).
+@group(0) @binding(7) var<storage, read> morph_tangents: array<vec4<f32>>;
 
 // Tangent (1, 0, 0) octahedral-encoded as snorm8 pair: x = 127 (low byte), y = 0 (high byte).
 const FIXED_TANGENT_BITS: u32 = 0x007Fu;
@@ -93,12 +95,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Morph first: weighted offsets are added to the bind pose before the blend.
     var bind_p = v.position;
     var bind_n = v.normal;
+    var bind_t = v.tangent;
     for (var t = 0u; t < params.morph_count; t++) {
         let w = morph_weights[t];
         if (w != 0.0) {
             let k = t * params.vertex_count + i;
             bind_p += w * morph_deltas[k].xyz;
             bind_n += w * morph_normals[k].xyz;
+            bind_t += w * morph_tangents[k].xyz;
         }
     }
     let p = (m * vec4<f32>(bind_p, 1.0)).xyz;
@@ -118,7 +122,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var tangent_word = FIXED_TANGENT_BITS;
     if (v.has_tangent != 0u) {
-        var t = (m * vec4<f32>(v.tangent, 0.0)).xyz;
+        var t = (m * vec4<f32>(bind_t, 0.0)).xyz;
         let tlen = length(t);
         if (tlen > 0.0) {
             t = t / tlen;

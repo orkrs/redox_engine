@@ -1,9 +1,8 @@
 //! GPU side of [`crate::SkinnedMeshBinding::update_gpu`]: the compute pipeline and the per-binding
 //! buffers (static bind-pose vertices, skin matrices, quantisation parameters, morph targets).
 //!
-//! Morph targets are applied on the GPU before the matrix blend, as in
-//! `SkinnedGeometry::deform_morphed_into`. Morph tangents are not applied (the CPU
-//! `morph_into` does not morph them either); the bind-pose tangent is blended as before.
+//! Morph targets (positions, normals and tangents, F7-02) are applied on the GPU before the
+//! matrix blend, as in `SkinnedGeometry::deform_morphed_all_into`.
 
 use half::f16;
 use redox_anim::{MorphTarget, SkinnedGeometry};
@@ -93,6 +92,7 @@ impl SkinPipeline {
                 storage_entry(4, true),
                 storage_entry(5, true),
                 storage_entry(6, true),
+                storage_entry(7, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -235,6 +235,13 @@ impl GpuSkin {
             })),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let morph_tangents = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin_morph_tangents"),
+            contents: bytemuck::cast_slice(&morph_vectors(geometry, count, |t| {
+                t.tangents.as_slice()
+            })),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let initial_weights: Vec<f32> = (0..morph_count.max(1))
             .map(|t| {
                 geometry
@@ -280,6 +287,10 @@ impl GpuSkin {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: morph_weights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: morph_tangents.as_entire_binding(),
                 },
             ],
         });

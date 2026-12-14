@@ -1,8 +1,9 @@
 //! glTF / GLB import of skinned meshes: skeleton, bind-pose geometry and animation clips.
 //!
-//! Only nodes that have both a mesh and a skin are imported. The mesh node's own transform is
-//! rejected when non-identity (F7-02). Cubic-spline channels are densified into linear keys
-//! at import, STEP channels keep their value (both F7-02). Images are decoded to RGBA8 and
+//! Only nodes that have both a mesh and a skin are imported. A mesh node with a
+//! non-identity local transform is rejected (F7-02): the skinned bind space does not
+//! include it, and silently dropping it would misplace the mesh. Cubic-spline and STEP
+//! channels are densified into linear keys at import (F7-02). Images are decoded to RGBA8 and
 //! carried on the model with its (single, v1) material (F7-01).
 
 use std::collections::HashMap;
@@ -21,10 +22,24 @@ pub fn load_glb(bytes: &[u8]) -> Result<Vec<SkinnedModel>, String> {
     let mut models = Vec::new();
     for node in document.nodes() {
         if let (Some(mesh), Some(skin)) = (node.mesh(), node.skin()) {
+            let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+            if !mat4_is_identity(local) {
+                return Err(format!(
+                    "mesh node {} has a non-identity transform; v1 skinned import requires identity mesh-node transforms",
+                    node.index()
+                ));
+            }
             models.push(build_model(&document, &buffers, &images, &mesh, &skin)?);
         }
     }
     Ok(models)
+}
+
+fn mat4_is_identity(m: Mat4) -> bool {
+    m.to_cols_array()
+        .iter()
+        .zip(Mat4::IDENTITY.to_cols_array())
+        .all(|(a, b)| (a - b).abs() <= 1e-6)
 }
 
 /// Normalizes decoded glTF images to RGBA8. Formats beyond the 8-bit color
@@ -167,7 +182,27 @@ fn build_skeleton(document: &gltf::Document, skin: &gltf::Skin, joint_nodes: &[u
                 used.insert(name.clone());
             }
             let parent = nearest_joint_ancestor(node.index(), &parent_of, &joint_of);
-            let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+            // Accumulate any non-joint ancestors between this joint and its
+            // nearest joint ancestor: their transforms are part of the
+            // bone's local bind transform (F7-02).
+            let mut acc = Mat4::IDENTITY;
+            let mut cur = node.index();
+            while let Some(&p) = parent_of.get(&cur) {
+                if joint_of.contains_key(&p) {
+                    break;
+                }
+                let parent_local = Mat4::from_cols_array_2d(
+                    &document
+                        .nodes()
+                        .nth(p)
+                        .expect("parent node exists")
+                        .transform()
+                        .matrix(),
+                );
+                acc = parent_local * acc;
+                cur = p;
+            }
+            let local = acc * Mat4::from_cols_array_2d(&node.transform().matrix());
             (name, parent, local)
         })
         .collect();
@@ -313,11 +348,208 @@ fn append_deltas(
     }
 }
 
+/// One cubic-spline key (glTF CUBICSPLINE triple: in-tangent, value,
+/// out-tangent) at `time`.
+#[derive(Clone, Copy)]
+struct CubicKey<T> {
+    time: f32,
+    in_tangent: T,
+    value: T,
+    out_tangent: T,
+}
+
+/// A bone channel as authored: linear pairs, held (STEP) pairs, or cubic
+/// keys. Cubic and STEP channels are densified into linear pairs at import
+/// (F7-02), so the runtime sampler stays purely linear/slerp.
+enum Channel<T> {
+    Linear(Vec<(f32, T)>),
+    Step(Vec<(f32, T)>),
+    Cubic(Vec<CubicKey<T>>),
+}
+
+impl<T> Default for Channel<T> {
+    fn default() -> Self {
+        Channel::Linear(Vec::new())
+    }
+}
+
 #[derive(Default)]
 struct BoneChannels {
-    translation: Vec<(f32, Vec3)>,
-    rotation: Vec<(f32, Quat)>,
-    scale: Vec<(f32, Vec3)>,
+    translation: Channel<Vec3>,
+    rotation: Channel<Quat>,
+    scale: Channel<Vec3>,
+}
+
+/// Interpolation kind of a glTF sampler, lifted out of the match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interp {
+    Linear,
+    Step,
+    Cubic,
+}
+
+fn interp_of(channel: &gltf::animation::Channel<'_>) -> Interp {
+    match channel.sampler().interpolation() {
+        gltf::animation::Interpolation::CubicSpline => Interp::Cubic,
+        gltf::animation::Interpolation::Step => Interp::Step,
+        gltf::animation::Interpolation::Linear => Interp::Linear,
+    }
+}
+
+/// Hermite basis weights at `u` for (value0, out_tangent0, value1,
+/// in_tangent1) with segment span `dt` (tangents are per-second derivatives).
+fn hermite_basis(u: f32) -> (f32, f32, f32, f32) {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    (
+        2.0 * u3 - 3.0 * u2 + 1.0,
+        u3 - 2.0 * u2 + u,
+        -2.0 * u3 + 3.0 * u2,
+        u3 - u2,
+    )
+}
+
+fn hermite_vec3(a: &CubicKey<Vec3>, b: &CubicKey<Vec3>, u: f32) -> Vec3 {
+    let dt = b.time - a.time;
+    let (h00, h10, h01, h11) = hermite_basis(u);
+    a.value * h00 + a.out_tangent * (h10 * dt) + b.value * h01 + b.in_tangent * (h11 * dt)
+}
+
+fn hermite_quat(a: &CubicKey<Quat>, b: &CubicKey<Quat>, u: f32) -> Quat {
+    // Component-wise Hermite in R4, then normalize (documented F7-02
+    // semantics; exact for fixed-axis spins, approximate for general arcs).
+    let dt = b.time - a.time;
+    let (h00, h10, h01, h11) = hermite_basis(u);
+    let q = a.value * h00 + a.out_tangent * (h10 * dt) + b.value * h01 + b.in_tangent * (h11 * dt);
+    q.normalize()
+}
+
+fn hermite_weights(a: &CubicKey<Vec<f32>>, b: &CubicKey<Vec<f32>>, u: f32) -> Vec<f32> {
+    let dt = b.time - a.time;
+    let (h00, h10, h01, h11) = hermite_basis(u);
+    a.value
+        .iter()
+        .zip(&a.out_tangent)
+        .zip(&b.value)
+        .zip(&b.in_tangent)
+        .map(|(((v0, m0), v1), m1)| v0 * h00 + m0 * (h10 * dt) + v1 * h01 + m1 * (h11 * dt))
+        .collect()
+}
+
+/// Adaptive cubic densification: doubles the per-segment subdivision until
+/// the Hermite curve stays within `tolerance` of the linear chord at every
+/// interior sample (cap 64 subdivisions per segment). Deterministic.
+fn densify_cubic<T: Clone>(
+    keys: &[CubicKey<T>],
+    eval_cubic: &(dyn Fn(&CubicKey<T>, &CubicKey<T>, f32) -> T + '_),
+    eval_linear: &(dyn Fn(&T, &T, f32) -> T + '_),
+    deviation: &(dyn Fn(&T, &T) -> f32 + '_),
+    tolerance: f32,
+) -> Vec<(f32, T)> {
+    if keys.len() < 2 {
+        return keys.iter().map(|k| (k.time, k.value.clone())).collect();
+    }
+    let mut out = vec![(keys[0].time, keys[0].value.clone())];
+    for pair in keys.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        // Start at 2 subdivisions so the midpoint deviation is always measured.
+        let mut n = 2usize;
+        loop {
+            let mut max_dev = 0.0f32;
+            for i in 1..n {
+                let u = i as f32 / n as f32;
+                let cubic = eval_cubic(a, b, u);
+                let linear = eval_linear(&a.value, &b.value, u);
+                max_dev = max_dev.max(deviation(&cubic, &linear));
+            }
+            if max_dev <= tolerance || n >= 64 {
+                for i in 1..=n {
+                    if i == n {
+                        out.push((b.time, b.value.clone()));
+                    } else {
+                        let u = i as f32 / n as f32;
+                        out.push((a.time + (b.time - a.time) * u, eval_cubic(a, b, u)));
+                    }
+                }
+                break;
+            }
+            n *= 2;
+        }
+    }
+    out
+}
+
+/// STEP densification: hold each value until just before the next key, so
+/// plain linear sampling reproduces the step within a sub-frame epsilon
+/// sliver at each jump.
+fn densify_step<T: Clone>(keys: &[(f32, T)]) -> Vec<(f32, T)> {
+    let mut out = Vec::with_capacity(keys.len() * 2);
+    for (i, &(time, ref value)) in keys.iter().enumerate() {
+        out.push((time, value.clone()));
+        if let Some(&(next_time, _)) = keys.get(i + 1) {
+            let span = next_time - time;
+            let eps = (span * 0.001).min(1e-4);
+            if eps > 0.0 && eps < span {
+                out.push((next_time - eps, value.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn densify_vec3(channel: &Channel<Vec3>) -> Vec<(f32, Vec3)> {
+    match channel {
+        Channel::Linear(pairs) => pairs.clone(),
+        Channel::Step(pairs) => densify_step(pairs),
+        Channel::Cubic(keys) => densify_cubic(
+            keys,
+            &|a, b, u| hermite_vec3(a, b, u),
+            &|a, b, u| a.lerp(*b, u),
+            &|a, b| (*a - *b).length(),
+            1e-4,
+        ),
+    }
+}
+
+fn densify_quat(channel: &Channel<Quat>) -> Vec<(f32, Quat)> {
+    match channel {
+        Channel::Linear(pairs) => pairs.clone(),
+        Channel::Step(pairs) => densify_step(pairs),
+        Channel::Cubic(keys) => densify_cubic(
+            keys,
+            &|a, b, u| hermite_quat(a, b, u),
+            &|a, b, u| a.slerp(*b, u),
+            &|a, b| {
+                let dot = a.dot(*b).abs().clamp(-1.0, 1.0);
+                2.0 * dot.acos()
+            },
+            1e-3,
+        ),
+    }
+}
+
+fn densify_weights(channel: &Channel<Vec<f32>>) -> Vec<(f32, Vec<f32>)> {
+    match channel {
+        Channel::Linear(pairs) => pairs.clone(),
+        Channel::Step(pairs) => densify_step(pairs),
+        Channel::Cubic(keys) => densify_cubic(
+            keys,
+            &|a, b, u| hermite_weights(a, b, u),
+            &|a, b, u| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| x + (y - x) * u)
+                    .collect()
+            },
+            &|a, b| {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            },
+            1e-4,
+        ),
+    }
 }
 
 /// `mesh` is the mesh index of the imported node and its morph target count.
@@ -347,22 +579,21 @@ fn build_clips(
             };
             let times: Vec<f32> = times.collect();
             duration = duration.max(times.last().copied().unwrap_or(0.0));
-            let cubic =
-                channel.sampler().interpolation() == gltf::animation::Interpolation::CubicSpline;
+            let interp = interp_of(&channel);
             let bone = channels.entry(joint).or_default();
             match outputs {
                 gltf::animation::util::ReadOutputs::Translations(v) => {
-                    bone.translation = pair(&times, pick(v.map(Vec3::from).collect(), cubic));
+                    bone.translation = channel_vec3(&times, v.map(Vec3::from).collect(), interp);
                 }
                 gltf::animation::util::ReadOutputs::Rotations(r) => {
-                    let q = r
-                        .into_f32()
-                        .map(|q| Quat::from_array(q).normalize())
-                        .collect();
-                    bone.rotation = pair(&times, pick(q, cubic));
+                    bone.rotation = channel_quat(
+                        &times,
+                        r.into_f32().map(|q| Quat::from_array(q)).collect(),
+                        interp,
+                    );
                 }
                 gltf::animation::util::ReadOutputs::Scales(v) => {
-                    bone.scale = pair(&times, pick(v.map(Vec3::from).collect(), cubic));
+                    bone.scale = channel_vec3(&times, v.map(Vec3::from).collect(), interp);
                 }
                 gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
             }
@@ -412,39 +643,102 @@ fn morph_frames(
         };
         let times: Vec<f32> = times.collect();
         let values: Vec<f32> = weights.into_f32().collect();
-        // Cubic splines store (in-tangents, values, out-tangents) blocks per key; keep the values.
-        let cubic =
-            channel.sampler().interpolation() == gltf::animation::Interpolation::CubicSpline;
-        let stride = if cubic {
-            3 * target_count
-        } else {
-            target_count
+        let interp = interp_of(&channel);
+        let channel_data = match interp {
+            Interp::Cubic => {
+                let stride = 3 * target_count;
+                if values.len() != times.len() * stride {
+                    continue;
+                }
+                let keys = times
+                    .iter()
+                    .copied()
+                    .zip(values.chunks_exact(stride))
+                    .map(|(time, block)| CubicKey {
+                        time,
+                        in_tangent: block[..target_count].to_vec(),
+                        value: block[target_count..2 * target_count].to_vec(),
+                        out_tangent: block[2 * target_count..].to_vec(),
+                    })
+                    .collect();
+                Channel::Cubic(keys)
+            }
+            Interp::Step => {
+                if values.len() != times.len() * target_count {
+                    continue;
+                }
+                Channel::Step(
+                    times
+                        .iter()
+                        .copied()
+                        .zip(values.chunks_exact(target_count))
+                        .map(|(time, block)| (time, block.to_vec()))
+                        .collect(),
+                )
+            }
+            Interp::Linear => {
+                if values.len() != times.len() * target_count {
+                    continue;
+                }
+                Channel::Linear(
+                    times
+                        .iter()
+                        .copied()
+                        .zip(values.chunks_exact(target_count))
+                        .map(|(time, block)| (time, block.to_vec()))
+                        .collect(),
+                )
+            }
         };
-        if values.len() != times.len() * stride {
-            continue;
-        }
-        let value_offset = if cubic { target_count } else { 0 };
-        let frames = times
-            .iter()
-            .copied()
-            .zip(values.chunks_exact(stride))
-            .map(|(time, block)| {
-                let start = value_offset;
-                (time, block[start..start + target_count].to_vec())
-            })
-            .collect();
-        return (frames, times.last().copied().unwrap_or(0.0));
+        return (
+            densify_weights(&channel_data),
+            times.last().copied().unwrap_or(0.0),
+        );
     }
     (Vec::new(), 0.0)
 }
 
-/// Cubic-spline outputs come as (in-tangent, value, out-tangent) triples: keep the value.
-fn pick<T: Copy>(values: Vec<T>, cubic: bool) -> Vec<T> {
-    if cubic {
-        values.chunks_exact(3).map(|c| c[1]).collect()
-    } else {
-        values
+fn channel_vec3(times: &[f32], values: Vec<Vec3>, interp: Interp) -> Channel<Vec3> {
+    match interp {
+        Interp::Linear => Channel::Linear(pair(times, values)),
+        Interp::Step => Channel::Step(pair(times, values)),
+        Interp::Cubic => Channel::Cubic(cubic_keys(times, values)),
     }
+}
+
+fn channel_quat(times: &[f32], raw: Vec<Quat>, interp: Interp) -> Channel<Quat> {
+    match interp {
+        Interp::Cubic => Channel::Cubic(
+            times
+                .iter()
+                .copied()
+                .zip(raw.chunks_exact(3))
+                .map(|(time, c)| CubicKey {
+                    time,
+                    in_tangent: c[0],
+                    value: c[1].normalize(),
+                    out_tangent: c[2],
+                })
+                .collect(),
+        ),
+        Interp::Step => Channel::Step(pair(times, raw.iter().map(|q| q.normalize()).collect())),
+        Interp::Linear => Channel::Linear(pair(times, raw.iter().map(|q| q.normalize()).collect())),
+    }
+}
+
+/// Cubic-spline outputs come as (in-tangent, value, out-tangent) triples.
+fn cubic_keys<T: Copy>(times: &[f32], values: Vec<T>) -> Vec<CubicKey<T>> {
+    times
+        .iter()
+        .copied()
+        .zip(values.chunks_exact(3))
+        .map(|(time, c)| CubicKey {
+            time,
+            in_tangent: c[0],
+            value: c[1],
+            out_tangent: c[2],
+        })
+        .collect()
 }
 
 fn pair<T>(times: &[f32], values: Vec<T>) -> Vec<(f32, T)> {
@@ -453,12 +747,16 @@ fn pair<T>(times: &[f32], values: Vec<T>) -> Vec<(f32, T)> {
 
 fn keyframes(skeleton: &Skeleton, joint: usize, data: &BoneChannels) -> Vec<Keyframe> {
     let bind = crate::BoneTransform::from_mat4(skeleton.bones[joint].bind_pose);
-    let mut times: Vec<f32> = data
-        .translation
+    // Cubic/STEP channels densify to linear pairs first (F7-02), then the
+    // usual merged-time sampling runs over the dense keys.
+    let translation = densify_vec3(&data.translation);
+    let rotation = densify_quat(&data.rotation);
+    let scale = densify_vec3(&data.scale);
+    let mut times: Vec<f32> = translation
         .iter()
         .map(|k| k.0)
-        .chain(data.rotation.iter().map(|k| k.0))
-        .chain(data.scale.iter().map(|k| k.0))
+        .chain(rotation.iter().map(|k| k.0))
+        .chain(scale.iter().map(|k| k.0))
         .collect();
     times.sort_by(f32::total_cmp);
     times.dedup();
@@ -466,9 +764,9 @@ fn keyframes(skeleton: &Skeleton, joint: usize, data: &BoneChannels) -> Vec<Keyf
         .into_iter()
         .map(|time| Keyframe {
             time,
-            translation: sample(&data.translation, time, bind.translation, Vec3::lerp),
-            rotation: sample(&data.rotation, time, bind.rotation, |a, b, t| a.slerp(b, t)),
-            scale: sample(&data.scale, time, bind.scale, Vec3::lerp),
+            translation: sample(&translation, time, bind.translation, Vec3::lerp),
+            rotation: sample(&rotation, time, bind.rotation, |a, b, t| a.slerp(b, t)),
+            scale: sample(&scale, time, bind.scale, Vec3::lerp),
         })
         .collect()
 }
@@ -677,5 +975,197 @@ mod tests {
     fn the_gltf_import_without_a_tangent_accessor_has_none() {
         let model = load_glb(&sample_glb()).expect("valid GLB").remove(0);
         assert!(!model.geometry.has_tangents());
+    }
+
+    /// Builds a GLB like `sample_glb_with` but with a custom animation
+    /// channel (interpolation/path/times/outputs) and custom `nodes` JSON.
+    fn animated_glb(
+        nodes_json: &str,
+        target: usize,
+        skin_tip: usize,
+        interp: &str,
+        path: &str,
+        times: &[f32],
+        outputs: &[f32],
+    ) -> Vec<u8> {
+        let mut bin = Vec::new();
+        bin.extend(bytes_f32(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.2, 0.5, 0.0]));
+        bin.extend(bytes_f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+        bin.extend([0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0]);
+        bin.extend(bytes_f32(&[
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0,
+        ]));
+        bin.extend([0u8, 0, 1, 0, 2, 0, 0, 0]);
+        bin.extend(bytes_f32(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0,
+        ]));
+        let times_off = bin.len();
+        bin.extend(bytes_f32(times));
+        let out_off = bin.len();
+        bin.extend(bytes_f32(outputs));
+        let out_count = match path {
+            "rotation" => outputs.len() / 4,
+            _ => outputs.len() / 3,
+        };
+        let out_type = if path == "rotation" { "VEC4" } else { "VEC3" };
+        let template = r#"{
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0, 1]}],
+          "nodes": __NODES__,
+          "meshes": [{"primitives": [{"attributes":
+            {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3}, "indices": 4}]}],
+          "skins": [{"joints": [1, __TIP2__], "inverseBindMatrices": 5}],
+          "animations": [{"name": "anim",
+            "samplers": [{"input": 6, "output": 7, "interpolation": "__INTERP__"}],
+            "channels": [{"sampler": 0, "target": {"node": __TARGET__, "path": "__PATH__"}}]}],
+          "buffers": [{"byteLength": __BIN_LEN__}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 72, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 84, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 132, "byteLength": 6},
+            {"buffer": 0, "byteOffset": 140, "byteLength": 128},
+            {"buffer": 0, "byteOffset": __TIMES_OFF__, "byteLength": __TIMES_LEN__},
+            {"buffer": 0, "byteOffset": __OUT_OFF__, "byteLength": __OUT_LEN__}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+             "min": [0, 0, 0], "max": [0.2, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR"},
+            {"bufferView": 5, "componentType": 5126, "count": 2, "type": "MAT4"},
+            {"bufferView": 6, "componentType": 5126, "count": __NTIMES__, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 7, "componentType": 5126, "count": __OUT_COUNT__, "type": "__OUT_TYPE__"}
+          ]
+        }"#;
+        let tip2 = skin_tip;
+        let json = template
+            .replace("__NODES__", nodes_json)
+            .replace("__INTERP__", interp)
+            .replace("__PATH__", path)
+            .replace("__TARGET__", &target.to_string())
+            .replace("__TIP2__", &tip2.to_string())
+            .replace("__BIN_LEN__", &bin.len().to_string())
+            .replace("__TIMES_OFF__", &times_off.to_string())
+            .replace("__TIMES_LEN__", &(times.len() * 4).to_string())
+            .replace("__OUT_OFF__", &out_off.to_string())
+            .replace("__OUT_LEN__", &(outputs.len() * 4).to_string())
+            .replace("__NTIMES__", &times.len().to_string())
+            .replace("__OUT_COUNT__", &out_count.to_string())
+            .replace("__OUT_TYPE__", out_type);
+        glb(&json, &bin)
+    }
+
+    const NODES_PLAIN: &str = r#"[
+            {"name": "Body", "mesh": 0, "skin": 0},
+            {"name": "root", "children": [2]},
+            {"name": "tip", "translation": [0, 1, 0]}
+          ]"#;
+
+    #[test]
+    fn cubic_translation_densifies_to_the_hermite_curve() {
+        // Keys: (in, value, out) per key. Segment out-tangent (4,0,0) pulls
+        // the midpoint to x=1.0, where linear interpolation would give 0.5.
+        let outputs = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, // key0: in, value, out
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, // key1: in, value, out
+        ];
+        let bytes = animated_glb(
+            NODES_PLAIN,
+            2,
+            2,
+            "CUBICSPLINE",
+            "translation",
+            &[0.0, 1.0],
+            &outputs,
+        );
+        let model = load_glb(&bytes).expect("cubic GLB loads").remove(0);
+        let clip = &model.clips[0];
+        assert!(
+            clip.tracks["tip"].len() > 2,
+            "cubic channel must densify beyond the authored keys: {}",
+            clip.tracks["tip"].len()
+        );
+        let pose = clip.sample(&model.skeleton, 0.5, false);
+        let x = pose.bones[1].translation.x;
+        assert!(
+            (x - 1.0).abs() < 0.05,
+            "hermite midpoint should be x=1.0 (linear would be 0.5), got {x}"
+        );
+    }
+
+    #[test]
+    fn step_rotation_holds_until_the_jump() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        // identity -> 90deg about Y, STEP: hold identity until t=1.
+        let outputs = [0.0, 0.0, 0.0, 1.0, 0.0, h, 0.0, h];
+        let bytes = animated_glb(NODES_PLAIN, 2, 2, "STEP", "rotation", &[0.0, 1.0], &outputs);
+        let model = load_glb(&bytes).expect("step GLB loads").remove(0);
+        let clip = &model.clips[0];
+        let before = clip.sample(&model.skeleton, 0.9, false).bones[1].rotation;
+        assert!(
+            before.dot(Quat::IDENTITY) > 0.999,
+            "step must hold the first value: {before:?}"
+        );
+        let at = clip.sample(&model.skeleton, 1.0, false).bones[1].rotation;
+        let target = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(
+            at.dot(target).abs() > 0.999,
+            "step must jump at the key: {at:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_identity_mesh_node_transform_is_rejected() {
+        let nodes = r#"[
+            {"name": "Body", "mesh": 0, "skin": 0, "translation": [1, 0, 0]},
+            {"name": "root", "children": [2]},
+            {"name": "tip", "translation": [0, 1, 0]}
+          ]"#;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let bytes = animated_glb(
+            nodes,
+            2,
+            2,
+            "LINEAR",
+            "rotation",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, h, 0.0, h],
+        );
+        let err = load_glb(&bytes).expect_err("non-identity mesh transform must fail");
+        assert!(err.contains("mesh node 0"), "error names the node: {err}");
+    }
+
+    #[test]
+    fn intermediate_non_joint_nodes_contribute_to_bind_pose() {
+        // root -> mid (translated +2y, not a joint) -> tip (+1y): the tip
+        // bone's local bind must accumulate the intermediate offset.
+        let nodes = r#"[
+            {"name": "Body", "mesh": 0, "skin": 0},
+            {"name": "root", "children": [2]},
+            {"name": "mid", "translation": [0, 2, 0], "children": [3]},
+            {"name": "tip", "translation": [0, 1, 0]}
+          ]"#;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let bytes = animated_glb(
+            nodes,
+            3,
+            3,
+            "LINEAR",
+            "rotation",
+            &[0.0, 1.0],
+            &[0.0, 0.0, 0.0, 1.0, 0.0, h, 0.0, h],
+        );
+        let model = load_glb(&bytes).expect("loads").remove(0);
+        let bind_y = model.skeleton.bones[1].bind_pose.to_cols_array()[13];
+        assert!(
+            (bind_y - 3.0).abs() < 1e-5,
+            "tip bind accumulates intermediate +2 and own +1: got {bind_y}"
+        );
     }
 }
