@@ -100,7 +100,8 @@ impl EditorApp {
         });
         let file_queue = FileRequestQueue::new();
         register_file_commands(&mut core.commands.lock(), &file_queue);
-        let files = FileMenu::new(file_queue, &core);
+        let mut files = FileMenu::new(file_queue, &core);
+        files.set_parent_window(window.clone());
         let dock = EditorDock::load_or_default(Path::new("editor_layout.ron"), &core.log);
         let settings = EditorSettings::load_or_default(Path::new(SETTINGS_FILE), &core.log);
         let level_name = autosave::level_name_of(&cli.world_root);

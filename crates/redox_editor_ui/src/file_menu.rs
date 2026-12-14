@@ -75,6 +75,8 @@ pub struct FileMenu {
     shown_title: String,
     /// When true, Save is disabled (PIE running).
     pie_blocks_save: bool,
+    /// Parent window for native file dialogs (F5-02); set by the host app.
+    parent_window: Option<std::sync::Arc<winit::window::Window>>,
 }
 
 impl FileMenu {
@@ -97,6 +99,37 @@ impl FileMenu {
             quit_requested: false,
             shown_title: String::new(),
             pie_blocks_save: false,
+            parent_window: None,
+        }
+    }
+
+    /// Sets the parent window for native file dialogs (F5-02). Without a
+    /// parent the dialog still opens, just unattached (Wayland may refuse
+    /// or hide it) — the text input fallback always remains available.
+    pub fn set_parent_window(&mut self, window: std::sync::Arc<winit::window::Window>) {
+        self.parent_window = Some(window);
+    }
+
+    /// Opens the OS file/folder dialog for `purpose` and returns the picked
+    /// path. `None` means cancelled OR no portal/display available — rfd's
+    /// synchronous API does not distinguish them; callers keep the text
+    /// input as the working fallback either way (documented in EDT-A-03).
+    fn pick_native_path(&self, purpose: PathPurpose, current_text: &str) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new().set_title(purpose.title());
+        if let Some(window) = &self.parent_window {
+            dialog = dialog.set_parent(&**window);
+        }
+        match purpose {
+            PathPurpose::OpenLevel => dialog.add_filter("Scene", &["scene.ron"]).pick_file(),
+            PathPurpose::SaveAs => {
+                let name = Path::new(current_text)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "untitled.scene.ron".to_string());
+                dialog.set_file_name(&name).save_file()
+            }
+            PathPurpose::OpenProject | PathPurpose::NewProject => dialog.pick_folder(),
         }
     }
 
@@ -581,15 +614,21 @@ impl FileMenu {
         };
         let mut open = true;
         let mut action = DialogAction::Stay;
+        let mut browse_clicked = false;
         egui::Window::new(dialog.purpose.title())
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(egui_ctx, |ui| {
                 ui.label(
-                    "Type a path: a folder for projects and worlds, a *.scene.ron file for scenes.",
+                    "Type a path, or pick one with the native dialog: a folder for projects and worlds, a *.scene.ron file for scenes.",
                 );
-                ui.add(egui::TextEdit::singleline(&mut dialog.text).desired_width(360.0));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut dialog.text).desired_width(300.0));
+                    if ui.button("Browse…").clicked() {
+                        browse_clicked = true;
+                    }
+                });
                 if dialog.purpose == PathPurpose::NewProject {
                     ui.horizontal(|ui| {
                         for template in ProjectTemplate::ALL {
@@ -612,6 +651,21 @@ impl FileMenu {
             });
         if !open {
             action = DialogAction::Cancel;
+        }
+        // Native dialog runs after the egui window is built (blocking portal
+        // call, only from the explicit Browse button). Cancelled or no portal
+        // available both yield None: the typed path remains the fallback.
+        if browse_clicked {
+            match self.pick_native_path(dialog.purpose, &dialog.text) {
+                Some(path) => {
+                    ctx.log
+                        .info(format!("native dialog picked {}", path.display()));
+                    dialog.text = path.display().to_string();
+                }
+                None => ctx
+                    .log
+                    .info("native file dialog unavailable or cancelled; type the path instead"),
+            }
         }
         match action {
             DialogAction::Stay => self.dialog = Some(dialog),

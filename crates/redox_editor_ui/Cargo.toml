@@ -42,4 +42,8 @@ log = { workspace = true }
 
 parking_lot = "0.12"
 image = { workspace = true }
+# Native file dialogs (F5-02). 0.17.2: self-contained xdg-portal (no ashpd,
+# which is absent from the offline registry cache); text input stays as the
+# documented fallback when no portal/display is available.
+rfd = "0.17.2"
 redox_matgraph = { path = "../redox_matgraph" }

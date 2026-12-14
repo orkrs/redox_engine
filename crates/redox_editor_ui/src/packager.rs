@@ -122,10 +122,23 @@ impl PackagerPanel {
         ui.horizontal(|ui| {
             ui.label("World root");
             ui.text_edit_singleline(&mut self.world_root);
+            if ui.button("Browse…").clicked() {
+                if let Some(path) = rfd::FileDialog::new().set_title("World root").pick_folder() {
+                    self.world_root = path.display().to_string();
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Project root");
             ui.text_edit_singleline(&mut self.project_root);
+            if ui.button("Browse…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Project root")
+                    .pick_folder()
+                {
+                    self.project_root = path.display().to_string();
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Cook profile");
