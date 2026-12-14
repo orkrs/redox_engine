@@ -341,8 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn card_object_gpu_is_128_bytes_and_zero_is_no_card() {
-        assert_eq!(std::mem::size_of::<CardObjectGpu>(), 128);
+    fn card_object_gpu_is_144_bytes_and_zero_is_no_card() {
+        assert_eq!(std::mem::size_of::<CardObjectGpu>(), 144);
         let packed = pack_objects(&[], 64);
         assert!(packed.table.is_empty());
         let packed = pack_objects(&[(unit_cube(0.25), 3)], 256);

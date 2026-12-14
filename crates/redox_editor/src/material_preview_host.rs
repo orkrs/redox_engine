@@ -55,7 +55,12 @@ pub fn init_material_preview(renderer: &mut Renderer) -> MaterialPreviewRig {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        // TEXTURE_BINDING: the view is registered as an egui sampled texture
+        // (sync_material_preview_gpu); without it wgpu validation fails the
+        // bind-group creation (fatal in debug builds).
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     MaterialPreviewRig {

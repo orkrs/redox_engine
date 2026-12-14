@@ -293,10 +293,11 @@ mod tests {
             "culled passes: {:?}",
             compiled.culled
         );
-        // Transients: vg_clusters, depth, normals, hiz, ao, hdr_color (the other frame targets are
-        // imports). They overlap in time or differ in format, so today the plan needs one slot
-        // each. A future format merge would lower this number.
-        let transients = 6;
+        // Transients: depth, normals, ao, hdr_color (vg_clusters and hiz are
+        // imports since F2-01; the other frame targets are imports too). They
+        // overlap in time or differ in format, so the plan allocates one slot
+        // each.
+        let transients = 4;
         assert!(compiled.slot_count <= transients);
         assert_eq!(
             compiled.physical.iter().flatten().count(),

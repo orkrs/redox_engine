@@ -114,9 +114,9 @@ pub(crate) fn startup_prompt(
 ///
 /// The snapshot is first validated against a scratch world; only a clean
 /// parse clears the current world (seed demo content included). On success
-/// the document is marked dirty, so the next save/autosave cycle persists
-/// the recovered state; the undo history is left as-is (the load itself is
-/// not an undoable command — recovery is a fresh start, not an edit).
+/// the document is marked dirty (so the next save/autosave cycle persists
+/// the recovered state) and the undo history is reset — pre-recovery steps
+/// reference replaced entities; recovery is a fresh start, not an edit.
 pub(crate) fn load_recovered_into(core: &EditorContext, bytes: &[u8]) -> Result<usize, String> {
     let text = std::str::from_utf8(bytes).map_err(|err| format!("autosave is not text: {err}"))?;
     // Lock order world -> registry, matching `OpenLevel::snapshot_bytes`.
@@ -131,13 +131,15 @@ pub(crate) fn load_recovered_into(core: &EditorContext, bytes: &[u8]) -> Result<
 
     let existing: Vec<redox_ecs::Entity> = world.all_entities().collect();
     for entity in existing {
-        world.despawn(entity);
+        world.despawn(entity); // undo: init — wholesale recovery replace, history reset below
     }
     registry
         .from_ron(&mut world, text)
         .map_err(|err| format!("autosave failed to load after validation: {err}"))?;
     drop(registry);
     drop(world);
+    // The pre-recovery undo history references replaced entities; start clean.
+    *core.undo.lock() = redox_editor_core::UndoStack::default();
     core.undo.lock().mark_dirty();
     Ok(restored)
 }

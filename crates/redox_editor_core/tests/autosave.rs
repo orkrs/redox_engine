@@ -528,9 +528,10 @@ fn a_dead_pid_with_a_fresh_heartbeat_still_offers_recovery() {
 }
 
 #[test]
-fn an_alive_pid_with_a_stale_heartbeat_still_locks() {
-    // A hung-but-live editor keeps its lock: pid liveness outranks heartbeat
-    // age, so a second session is told to confirm explicitly.
+fn an_alive_pid_with_a_stale_heartbeat_offers_recovery() {
+    // A hung-but-live editor whose heartbeat stopped is treated as crashed
+    // once the heartbeat is stale (pre-F5-11 behavior); pid liveness only
+    // accelerates the dead-pid case above.
     let root = temp_project("alive_stale");
     let level_path = crashed_session(&root, 1_000, b"(state)");
     write_lock(&root, &lock_with_pid(std::process::id(), 1_000)).expect("live lock");
@@ -543,8 +544,8 @@ fn an_alive_pid_with_a_stale_heartbeat_still_locks() {
     );
 
     assert!(
-        matches!(check, RecoveryCheck::LockedByOtherSession(_)),
-        "live pid overrides the stale heartbeat: {check:?}"
+        matches!(check, RecoveryCheck::Offer(_)),
+        "stale heartbeat offers recovery even for a live pid: {check:?}"
     );
     let _ = fs::remove_dir_all(&root);
 }

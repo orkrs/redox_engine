@@ -2,9 +2,10 @@
 //!
 //! `<project>/.redox/session.lock` records who edits a project and when its heartbeat last moved.
 //! When a project opens and the lock's pid is dead while a newer autosave exists, the autosave is
-//! offered for recovery (F5-11: pid liveness is the primary signal; the heartbeat age is only a
-//! fallback where liveness cannot be determined). A live pid means another session may be
-//! running; the editor then asks for an explicit confirmation.
+//! offered for recovery (F5-11: a dead pid overrides a still-fresh heartbeat, so a just-crashed
+//! session is recoverable immediately; a live pid with a stale heartbeat is a hung session and
+//! is treated the same once the heartbeat ages out). A live pid with a fresh heartbeat means
+//! another session may be running; the editor then asks for an explicit confirmation.
 
 use crate::autosave::{autosave_dir, file_stem_for, list_autosaves};
 use crate::log::EditorLog;
@@ -243,16 +244,17 @@ pub fn check_recovery(
             return RecoveryCheck::Clean;
         }
     };
-    // F5-11: pid liveness is the primary signal. A dead pid means the owning
-    // session crashed (even if its heartbeat is still fresh); a live pid
-    // means a concurrent session may own the project no matter how old the
-    // heartbeat is. Only when liveness is undeterminable does the heartbeat
-    // age decide, as before.
+    // F5-11: pid liveness is the fast path, heartbeat the hang detector.
+    // A dead pid means the owning session crashed (even if its heartbeat is
+    // still fresh — no need to wait out the stale threshold). A live pid
+    // with a fresh heartbeat means a concurrent session may own the
+    // project. A live pid whose heartbeat went stale is a hung session:
+    // treated as crashed, as before F5-11. Undeterminable liveness falls
+    // back to the heartbeat rule alone.
+    let age = query.now.saturating_sub(lock.heartbeat);
     match pid_liveness(lock.pid) {
-        PidLiveness::Alive => return RecoveryCheck::LockedByOtherSession(lock),
         PidLiveness::Dead => {}
-        PidLiveness::Unknown => {
-            let age = query.now.saturating_sub(lock.heartbeat);
+        PidLiveness::Alive | PidLiveness::Unknown => {
             if age < stale_threshold_secs(query.interval_secs) {
                 return RecoveryCheck::LockedByOtherSession(lock);
             }

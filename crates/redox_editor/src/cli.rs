@@ -366,7 +366,30 @@ fn play_windowed(
             return (pie, world, registry, Err(err.to_string()));
         }
     };
-    let boot = pollster::block_on(crate::render_host::SharedGpu::request(window.clone()));
+    let mut boot = pollster::block_on(crate::render_host::SharedGpu::request(window.clone()));
+    // The engine pipelines target Rgba8Unorm (the offscreen viewport format);
+    // SharedGpu prefers sRGB for egui. Reconfigure the surface to match so
+    // play can render straight into the swapchain texture.
+    {
+        let caps = boot.shared.surface.get_capabilities(&boot.shared.adapter);
+        if caps.formats.contains(&wgpu::TextureFormat::Rgba8Unorm) {
+            boot.shared.config.format = wgpu::TextureFormat::Rgba8Unorm;
+            boot.shared
+                .surface
+                .configure(&boot.device, &boot.shared.config);
+        } else {
+            let (pie, world, registry) = take_back(&shared);
+            return (
+                pie,
+                world,
+                registry,
+                Err(format!(
+                    "play surface formats {:?} do not include Rgba8Unorm (renderer target format)",
+                    caps.formats
+                )),
+            );
+        }
+    }
     let mut host = crate::render_host::RenderHost::new(
         boot.device.clone(),
         boot.queue.clone(),
