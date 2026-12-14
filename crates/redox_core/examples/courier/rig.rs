@@ -1,4 +1,4 @@
-//! A procedural humanoid (rigid limbs on an 11-bone skeleton), its clips and its animation graph.
+//! A procedural humanoid (rigid limbs on a 13-bone skeleton), its clips and its animation graph.
 //!
 //! The character faces +Z with its feet on y = 0. Root motion comes from the root bone's z track
 //! in the walk and run clips (1.5 m/s and 4.0 m/s).
@@ -55,7 +55,7 @@ pub const WALK_SPEED: f32 = 1.5;
 pub const RUN_SPEED: f32 = 4.0;
 
 /// `(name, parent, global bind position)` of every bone.
-const BONES: [(&str, Option<usize>, [f32; 3]); 11] = [
+const BONES: [(&str, Option<usize>, [f32; 3]); 13] = [
     ("root", None, [0.0, 0.95, 0.0]),
     ("spine", Some(0), [0.0, 1.15, 0.0]),
     ("head", Some(1), [0.0, 1.5, 0.0]),
@@ -67,10 +67,13 @@ const BONES: [(&str, Option<usize>, [f32; 3]); 11] = [
     ("lower_leg_l", Some(7), [-0.12, 0.5, 0.0]),
     ("upper_leg_r", Some(0), [0.12, 0.95, 0.0]),
     ("lower_leg_r", Some(9), [0.12, 0.5, 0.0]),
+    // Foot bones at the ankles (F7-05 leg IK effectors).
+    ("foot_l", Some(8), [-0.12, 0.06, 0.0]),
+    ("foot_r", Some(10), [0.12, 0.06, 0.0]),
 ];
 
 /// `(bone, from, to, radius at from, radius at to)` of every body part.
-const PARTS: [(usize, [f32; 3], [f32; 3], f32, f32); 11] = [
+const PARTS: [(usize, [f32; 3], [f32; 3], f32, f32); 13] = [
     (0, [0.0, 0.85, 0.0], [0.0, 1.05, 0.0], 0.17, 0.17),
     (1, [0.0, 1.05, 0.0], [0.0, 1.5, 0.0], 0.18, 0.2),
     (2, [0.0, 1.5, 0.0], [0.0, 1.78, 0.0], 0.12, 0.1),
@@ -82,6 +85,8 @@ const PARTS: [(usize, [f32; 3], [f32; 3], f32, f32); 11] = [
     (8, [-0.12, 0.5, 0.0], [-0.12, 0.05, 0.0], 0.07, 0.06),
     (9, [0.12, 0.95, 0.0], [0.12, 0.5, 0.0], 0.085, 0.07),
     (10, [0.12, 0.5, 0.0], [0.12, 0.05, 0.0], 0.07, 0.06),
+    (11, [-0.12, 0.06, 0.0], [-0.12, 0.02, 0.14], 0.045, 0.04),
+    (12, [0.12, 0.06, 0.0], [0.12, 0.02, 0.14], 0.045, 0.04),
 ];
 
 const SIDES: usize = 10;
@@ -453,7 +458,7 @@ mod tests {
     #[test]
     fn the_model_is_consistent() {
         let model = humanoid();
-        assert_eq!(model.skeleton.len(), 11);
+        assert_eq!(model.skeleton.len(), 13);
         assert_eq!(model.clips.len(), 4);
         let g = &model.geometry;
         let n = g.positions.len();
@@ -461,7 +466,7 @@ mod tests {
             g.normals.len() == n && g.uvs.len() == n && g.joints.len() == n && g.weights.len() == n
         );
         assert!(g.indices.iter().all(|&i| (i as usize) < n));
-        assert!(g.joints.iter().all(|j| (j[0] as usize) < 11));
+        assert!(g.joints.iter().all(|j| (j[0] as usize) < 13));
         assert_eq!(g.indices.len() % 3, 0);
     }
 

@@ -2,7 +2,7 @@
 //! Nothing here touches the GPU, so it is covered by unit tests.
 
 use redox_anim::graph::{AnimGraph, GraphOutput, GraphPlayer};
-use redox_anim::{AnimationClip, Skeleton};
+use redox_anim::{AnimationClip, FootStepper, LocalPose, Pose, Skeleton};
 use redox_math::{Quat, Vec3};
 
 use crate::rig;
@@ -99,6 +99,9 @@ pub struct World {
     /// Whether the graph moves the character itself (root motion); otherwise the stick does.
     root_motion: bool,
     wave_weight: f32,
+    /// Planted-foot steppers for the two legs (F7-05); inert for rigs
+    /// without the humanoid leg chain names.
+    foot_steppers: [FootStepper; 2],
     /// Coin pickup as a WASM module; `None` when it could not be started (the distance loop is used).
     coins: Option<ScriptedCoins>,
 }
@@ -143,6 +146,7 @@ impl World {
             graph: GraphPlayer::new(graph, skeleton),
             root_motion,
             wave_weight: 0.0,
+            foot_steppers: [FootStepper::default(), FootStepper::default()],
         }
     }
 
@@ -193,7 +197,14 @@ impl World {
         if controls.wave {
             self.graph.params.trigger("wave");
         }
-        let output = self.graph.update(dt, skeleton, clips);
+        let mut output = self.graph.update(dt, skeleton, clips);
+        self.apply_leg_ik(
+            &mut output.pose,
+            skeleton,
+            dt,
+            strength,
+            output.root_motion.translation,
+        );
 
         // Fade the arm layer in while the wave plays.
         let target = if self.waving() { 1.0 } else { 0.0 };
@@ -213,6 +224,56 @@ impl World {
             self.finished = Some(self.elapsed);
         }
         Step { output, picked }
+    }
+
+    /// Planted-foot IK over the graph pose (F7-05): each leg's stepper pins
+    /// the foot in model space while the clip foot would slide, then swings
+    /// it ahead of the body velocity. Pole points along model +Z (the
+    /// humanoid's facing). Rigs without the humanoid leg names skip this.
+    /// The courier arena is the flat y=0 plane, so the ground query is
+    /// constant here; uneven levels inject their heightfield through the
+    /// same closure shape.
+    fn apply_leg_ik(
+        &mut self,
+        pose: &mut LocalPose,
+        skeleton: &Skeleton,
+        dt: f32,
+        strength: f32,
+        root_translation: Vec3,
+    ) {
+        let chains: [([&str; 3], usize); 2] = [
+            (["upper_leg_l", "lower_leg_l", "foot_l"], 0),
+            (["upper_leg_r", "lower_leg_r", "foot_r"], 1),
+        ];
+        let resolved: Vec<([usize; 3], usize)> = chains
+            .iter()
+            .filter_map(|(names, slot)| {
+                let (a, b, c) = (
+                    skeleton.bone_index(names[0])?,
+                    skeleton.bone_index(names[1])?,
+                    skeleton.bone_index(names[2])?,
+                );
+                Some(([a, b, c], *slot))
+            })
+            .collect();
+        if resolved.is_empty() {
+            return;
+        }
+        let speed = if self.root_motion && dt > f32::EPSILON {
+            root_translation.length() / dt
+        } else {
+            gameplay_motion(strength, 1.0).length()
+        };
+        let vel_model = Vec3::new(0.0, 0.0, speed);
+        let ground = |_: Vec3| Some(0.0);
+        let globals = Pose::from_local(skeleton, pose).bone_transforms;
+        for (chain, slot) in resolved {
+            let foot = globals[chain[2]].w_axis.truncate();
+            let target = self.foot_steppers[slot].update(dt, foot, vel_model, &ground);
+            let hip = globals[chain[0]].w_axis.truncate();
+            let pole = hip + Vec3::new(0.0, 0.25, 1.5);
+            redox_anim::apply_two_bone_ik(skeleton, pose, chain, target, pole);
+        }
     }
 
     fn collide(&self, mut pos: Vec3) -> Vec3 {

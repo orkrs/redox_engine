@@ -23,7 +23,7 @@ pub use graph::{
 pub use graph_binding::{
     BindingError, ClipBinding, ClipRole, bind_clips, required_bones, validate_binding,
 };
-pub use ik::{apply_two_bone_ik, solve_two_bone_ik};
+pub use ik::{FootStepper, apply_two_bone_ik, solve_two_bone_ik};
 pub use inertialization::{InertialBoneDiff, Inertializer};
 pub use skeleton::{
     AnimationClip, Bone, BoneTransform, ClipEvent, Keyframe, LocalPose, Pose, Skeleton, SkinnedMesh,

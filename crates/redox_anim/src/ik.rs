@@ -91,6 +91,110 @@ pub fn apply_two_bone_ik(
     local.bones[mid].rotation = (new_root.inverse() * new_mid).normalize();
 }
 
+/// Stateful foot placement over terrain (F7-05): while planted, the IK
+/// target stays fixed in model space (no foot sliding under the clip);
+/// once the clip's foot drifts past the step threshold, the foot swings to
+/// a new plant ahead of the body velocity, arcing over the ground height
+/// along the way. Terrain comes from the injected `ground` height query
+/// (model-space xz -> height), so this crate stays physics-free.
+///
+/// Feed the result to [`apply_two_bone_ik`] as the target, with a pole along
+/// the model's forward axis (ozz convention: pole direction = bend facing).
+#[derive(Clone, Debug)]
+pub struct FootStepper {
+    planted: Vec3,
+    from: Vec3,
+    to: Vec3,
+    t: f32,
+    swinging: bool,
+    started: bool,
+    /// Horizontal distance (m) between clip foot and plant that triggers a step.
+    pub step_len: f32,
+    /// Apex height above the ground line during a swing (m).
+    pub step_height: f32,
+    /// Swing duration in seconds.
+    pub step_duration: f32,
+}
+
+impl FootStepper {
+    /// A stepper with the given gait parameters (defaults in [`Default`]).
+    pub fn new(step_len: f32, step_height: f32, step_duration: f32) -> Self {
+        Self {
+            planted: Vec3::ZERO,
+            from: Vec3::ZERO,
+            to: Vec3::ZERO,
+            t: 0.0,
+            swinging: false,
+            started: false,
+            step_len,
+            step_height,
+            step_duration,
+        }
+    }
+
+    /// Current plant position (where the foot is pinned), if started.
+    pub fn planted(&self) -> Option<Vec3> {
+        self.started.then_some(self.planted)
+    }
+
+    /// Whether the foot is mid-swing.
+    pub fn is_swinging(&self) -> bool {
+        self.swinging
+    }
+
+    /// Advances the stepper: `foot` is the clip's desired foot position in
+    /// model space, `vel` the body velocity in model space (m/s, used to
+    /// aim the next plant), `ground` maps a model-space point to terrain
+    /// height (`None` keeps the queried point's own y). Returns the IK
+    /// target for this frame.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        foot: Vec3,
+        vel: Vec3,
+        ground: &dyn Fn(Vec3) -> Option<f32>,
+    ) -> Vec3 {
+        let ground_y = |p: Vec3| ground(p).unwrap_or(p.y);
+        if !self.started {
+            self.planted = Vec3::new(foot.x, ground_y(foot), foot.z);
+            self.from = self.planted;
+            self.to = self.planted;
+            self.started = true;
+            return self.planted;
+        }
+        if self.swinging {
+            self.t += dt / self.step_duration.max(1e-4);
+            if self.t >= 1.0 {
+                self.planted = self.to;
+                self.swinging = false;
+                return self.planted;
+            }
+            let s = self.t * self.t * (3.0 - 2.0 * self.t);
+            let xz = self.from.lerp(self.to, s);
+            // Max of ground vs straight line: the foot clears a step edge
+            // instead of cutting through the riser.
+            let y = f32::max(ground_y(xz), self.from.y + (self.to.y - self.from.y) * s)
+                + self.step_height * (std::f32::consts::PI * self.t).sin();
+            return Vec3::new(xz.x, y, xz.z);
+        }
+        let drift = Vec3::new(foot.x - self.planted.x, 0.0, foot.z - self.planted.z).length();
+        if drift > self.step_len * 0.6 {
+            self.from = self.planted;
+            let ahead = self.planted + vel * (self.step_duration * 1.2);
+            self.to = Vec3::new(ahead.x, ground_y(ahead), ahead.z);
+            self.t = 0.0;
+            self.swinging = true;
+        }
+        self.planted
+    }
+}
+
+impl Default for FootStepper {
+    fn default() -> Self {
+        Self::new(0.4, 0.12, 0.25)
+    }
+}
+
 /// Unit vector perpendicular to `axis`, pointing toward the pole (or the current bend
 /// when the pole is collinear with the axis).
 fn bend_direction(axis: Vec3, root: Vec3, mid: Vec3, pole: Vec3) -> Vec3 {
@@ -190,5 +294,89 @@ mod tests {
             tip.distance(target) < 1.0e-3,
             "tip at {tip:?}, wanted {target:?}"
         );
+    }
+
+    #[test]
+    fn stepper_plants_steps_up_and_keeps_the_foot_still() {
+        // Heightfield with a 0.3 m step at x = 0.
+        let ground = |p: Vec3| Some(if p.x > 0.0 { 0.3 } else { 0.0 });
+        let mut stepper = FootStepper::default();
+        let vel = Vec3::new(0.5, 0.0, 0.0);
+        let dt = 1.0 / 60.0;
+
+        // The clip foot advances at the body velocity from x=-0.3.
+        let mut foot_x = -0.3;
+        let mut targets = Vec::new();
+        let mut longest_still_run = 0usize;
+        let mut still_run = 0usize;
+        let mut prev_target: Option<Vec3> = None;
+        for _ in 0..600 {
+            foot_x += vel.x * dt;
+            let foot = Vec3::new(foot_x, 0.0, 0.0);
+            let target = stepper.update(dt, foot, vel, &ground);
+            if prev_target == Some(target) {
+                still_run += 1;
+                longest_still_run = longest_still_run.max(still_run);
+            } else {
+                still_run = 0;
+            }
+            prev_target = Some(target);
+            targets.push(target);
+        }
+
+        // Planted phases pin the target while the clip foot keeps moving.
+        assert!(
+            longest_still_run >= 10,
+            "foot should stay planted for a run of frames (longest {longest_still_run})"
+        );
+        // After crossing the edge, a step lands on the upper level.
+        let planted = stepper.planted().expect("stepper started");
+        assert!(
+            (planted.y - 0.3).abs() < 1e-6 && planted.x > 0.0,
+            "should end planted on the step: {planted:?}"
+        );
+        // The swing cleared the riser: no target dips below the upper
+        // ground level once x is past the edge (except the approach).
+        for target in &targets {
+            if target.x > 0.05 {
+                assert!(
+                    target.y >= 0.29,
+                    "target tunneled through the step riser: {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stepper_target_is_reachable_by_the_solver() {
+        use crate::Pose;
+        use crate::procedural::chain_model;
+
+        let model = chain_model(2, 1.0, 0.1, 8);
+        let mut local = model.skeleton.bind_local_pose();
+        let ground = |_: Vec3| Some(0.0);
+        let mut stepper = FootStepper::default();
+        // Drive the clip foot in a small circle above the ground; the IK
+        // target must stay reachable by the two-bone chain throughout.
+        let mut last_target = Vec3::ZERO;
+        for step in 0..120 {
+            let a = step as f32 * 0.05;
+            let foot = Vec3::new(0.5 * a.sin(), 0.2, 0.8 + 0.3 * a.cos());
+            last_target = stepper.update(1.0 / 60.0, foot, Vec3::ZERO, &ground);
+            apply_two_bone_ik(
+                &model.skeleton,
+                &mut local,
+                [0, 1, 2],
+                last_target,
+                Vec3::new(0.0, 1.0, 3.0),
+            );
+            let tip = Pose::from_local(&model.skeleton, &local).bone_transforms[2]
+                .w_axis
+                .truncate();
+            assert!(
+                tip.distance(last_target) < 1e-3,
+                "step {step}: tip {tip:?} vs target {last_target:?}"
+            );
+        }
     }
 }
