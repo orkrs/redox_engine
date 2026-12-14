@@ -30,7 +30,13 @@ pub mod entity;
 pub mod event;
 /// Parent/child relations and transform propagation.
 pub mod hierarchy;
+/// Deferred lifecycle observers for component add/remove/set (F4-09).
+pub mod observers;
+/// Prefab v1 snapshots: capture and re-spawn entity subtrees (F4-10).
+pub mod prefab;
 pub mod query;
+/// Side-storage relations between entities (F4-08).
+pub mod relations;
 /// Sparse (out-of-archetype) component storage.
 pub mod sparse;
 /// The `World`: entities, components and resources.
@@ -41,9 +47,12 @@ pub use component::{Component, Inactive};
 pub use entity::{Entity, EntityAllocator};
 pub use event::{EventReader, Events};
 pub use hierarchy::{Children, Parent, set_parent, transform_hierarchy_system};
+pub use observers::{ObsKind, ObserverHandler};
+pub use prefab::{Prefab, PrefabCaptureError};
 pub use query::filter::{Added, Changed};
 pub use query::{NullFilter, With, Without};
 pub use query::{ParallelQuery, Query, QueryData, QueryFilter, ReadOnlyQueryData};
+pub use relations::{Relation, RelationDesc};
 pub use sparse::{Sparse, SparseSet, SparseStoreAny, SparseStores};
 pub use world::{Bundle, World};
 

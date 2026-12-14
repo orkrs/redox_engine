@@ -2,6 +2,7 @@ use crate::archetype::Archetype;
 use crate::component::{Component, ComponentInfo};
 use crate::entity::{Entity, EntityAllocator};
 use crate::query::{NullFilter, Query, QueryData, QueryFilter};
+use crate::relations::RelationStore;
 use crate::sparse::{SparseSet, SparseStores, sparse_store_mut, sparse_store_ref};
 use hashbrown::HashMap;
 use std::any::{Any, TypeId};
@@ -13,7 +14,7 @@ pub type ComponentHook = Arc<dyn Fn(&mut World, Entity) + Send + Sync>;
 /// Container of all entities, their components (grouped into archetypes) and singleton resources.
 pub struct World {
     entities: EntityAllocator,
-    entity_locations: HashMap<Entity, (usize, usize)>,
+    pub(crate) entity_locations: HashMap<Entity, (usize, usize)>,
     pub(crate) archetypes: Vec<Archetype>,
     type_to_archetype: HashMap<Vec<TypeId>, usize>,
 
@@ -47,11 +48,27 @@ pub struct World {
     /// every insertion routes to its set instead.
     pub(crate) sparse_stores: SparseStores,
 
+    /// Per-kind side-storage relation tables (see [`crate::relations`]),
+    /// keyed by the relation marker's `TypeId`.
+    pub(crate) relations: HashMap<TypeId, RelationStore>,
+
     /// Hooks run after a component of the given type was added (including via spawn).
-    on_add_hooks: HashMap<TypeId, Vec<ComponentHook>>,
+    pub(crate) on_add_hooks: HashMap<TypeId, Vec<ComponentHook>>,
     /// Hooks run just before a component of the given type is removed (the value is
     /// still readable), including when the entity is despawned.
     on_remove_hooks: HashMap<TypeId, Vec<ComponentHook>>,
+
+    /// Deferred lifecycle observers (see [`crate::observers`]), keyed by
+    /// component `TypeId`. Handlers never run inline; events queue here and
+    /// are delivered at drain points by `flush_observers`.
+    pub(crate) observers: HashMap<TypeId, crate::observers::ObserverEntry>,
+    pub(crate) observer_queue:
+        std::collections::VecDeque<(TypeId, crate::observers::ObsKind, Entity)>,
+    pub(crate) draining_observers: bool,
+
+    /// Clone glue per component type for prefab capture (see
+    /// [`crate::prefab`]). Entries are only ever added.
+    pub(crate) cloneables: HashMap<TypeId, crate::prefab::CloneGlueFn>,
 
     /// Monotonic counter bumped on every component mutation.
     pub(crate) change_tick: u32,
@@ -77,8 +94,13 @@ impl World {
             transition_cache_misses: 0,
             resources: HashMap::new(),
             sparse_stores: HashMap::new(),
+            relations: HashMap::new(),
             on_add_hooks: HashMap::new(),
             on_remove_hooks: HashMap::new(),
+            observers: HashMap::new(),
+            observer_queue: std::collections::VecDeque::new(),
+            draining_observers: false,
+            cloneables: HashMap::new(),
             change_tick: 1,
             frame_tick: 0,
         }
@@ -199,28 +221,33 @@ impl World {
     /// Returns `true` iff the entity currently has a `T` (only then is the
     /// global tick bumped).
     pub fn mark_changed<T: Component>(&mut self, entity: Entity) -> bool {
+        let type_id = TypeId::of::<T>();
         // Sparse path: stamp the store tick (only bump the global tick on a hit).
         // Presence is probed through shared borrows first, so the `next_tick`
         // call below does not overlap the mutable store borrow.
-        if self.sparse_stores.contains_key(&TypeId::of::<T>()) {
+        if self.sparse_stores.contains_key(&type_id) {
             let present =
                 sparse_store_ref::<T>(&self.sparse_stores).is_some_and(|set| set.contains(entity));
             if !present {
                 return false;
             }
             let tick = self.next_tick();
-            return sparse_store_mut::<T>(&mut self.sparse_stores)
+            let stamped = sparse_store_mut::<T>(&mut self.sparse_stores)
                 .is_some_and(|set| set.set_tick(entity, tick));
+            if stamped {
+                self.enqueue_observer(type_id, crate::observers::ObsKind::Set, entity);
+                self.flush_observers();
+            }
+            return stamped;
         }
         let Some(&(arch_idx, row)) = self.entity_locations.get(&entity) else {
             return false;
         };
-        let type_id = TypeId::of::<T>();
         if !self.archetypes[arch_idx].table.has_component(type_id) {
             return false;
         }
         let tick = self.next_tick();
-        match self.archetypes[arch_idx].table.column_mut(type_id) {
+        let stamped = match self.archetypes[arch_idx].table.column_mut(type_id) {
             Some(col) => {
                 // `set_tick` stamps the row and the column-level dirty summary.
                 col.set_tick(row, tick);
@@ -228,7 +255,12 @@ impl World {
             }
             // `has_component` above confirmed the column exists.
             None => false,
+        };
+        if stamped {
+            self.enqueue_observer(type_id, crate::observers::ObsKind::Set, entity);
+            self.flush_observers();
         }
+        stamped
     }
 
     /// Change stamp of the entity's component `T`, if it has one.
@@ -373,6 +405,12 @@ impl World {
                 self.run_hooks(true, info.type_id, entity);
             }
         }
+        if !self.observers.is_empty() {
+            for info in B::component_infos() {
+                self.enqueue_observer(info.type_id, crate::observers::ObsKind::Added, entity);
+            }
+        }
+        self.flush_observers();
     }
 
     fn spawn_bundle_at_inner<B: Bundle>(&mut self, entity: Entity, bundle: B) {
@@ -417,17 +455,26 @@ impl World {
 
     /// Adds a component to the entity, or overwrites the existing one (dropping the old value).
     ///
-    /// Runs the [`Self::on_add`] hooks for `T` when the entity did not have one before.
+    /// Runs the [`Self::on_add`] hooks for `T` when the entity did not have one before,
+    /// and queues deferred observer events (Added for a first insert, Set for an
+    /// overwrite) delivered before this call returns.
     pub fn add_component<T: Component>(&mut self, entity: Entity, component: T) {
-        if self.on_add_hooks.is_empty() {
-            self.add_component_inner(entity, component);
-            return;
-        }
-        let is_new = !self.has_component_type(entity, TypeId::of::<T>());
+        use crate::observers::ObsKind;
+        let type_id = TypeId::of::<T>();
+        let watch = !self.on_add_hooks.is_empty()
+            || self.has_observers(type_id, ObsKind::Added)
+            || self.has_observers(type_id, ObsKind::Set);
+        let is_new = watch && !self.has_component_type(entity, type_id);
         self.add_component_inner(entity, component);
         if is_new {
-            self.run_hooks(true, TypeId::of::<T>(), entity);
+            if !self.on_add_hooks.is_empty() {
+                self.run_hooks(true, type_id, entity);
+            }
+            self.enqueue_observer(type_id, ObsKind::Added, entity);
+        } else if watch {
+            self.enqueue_observer(type_id, ObsKind::Set, entity);
         }
+        self.flush_observers();
     }
 
     fn add_component_inner<T: Component>(&mut self, entity: Entity, component: T) {
@@ -589,10 +636,16 @@ impl World {
     ///
     /// Runs the [`Self::on_remove`] hooks for `T` first, while the value is still readable.
     pub fn remove_component<T: Component>(&mut self, entity: Entity) -> bool {
-        if !self.on_remove_hooks.is_empty() && self.has_component_type(entity, TypeId::of::<T>()) {
-            self.run_hooks(false, TypeId::of::<T>(), entity);
+        let type_id = TypeId::of::<T>();
+        if self.has_component_type(entity, type_id) && !self.on_remove_hooks.is_empty() {
+            self.run_hooks(false, type_id, entity);
         }
-        self.remove_component_inner::<T>(entity)
+        let removed = self.remove_component_inner::<T>(entity);
+        if removed {
+            self.enqueue_observer(type_id, crate::observers::ObsKind::Removed, entity);
+        }
+        self.flush_observers();
+        removed
     }
 
     fn remove_component_inner<T: Component>(&mut self, entity: Entity) -> bool {
@@ -722,7 +775,28 @@ impl World {
     /// Despawns the entity, dropping all its components. Stale handles are ignored.
     ///
     /// Runs the [`Self::on_remove`] hooks for every hooked component the entity has.
+    ///
+    /// Relations (see [`crate::relations`]): cascade victims reachable via
+    /// enabled [`RelationDesc`](crate::relations::RelationDesc) directions are
+    /// collected up front (transitively, cycle-safe) and despawned along with
+    /// the root; every edge touching a despawned entity is removed. Removing
+    /// an entity's *last* component also removes its edges (via
+    /// `despawn_inner`) but does not cascade.
     pub fn despawn(&mut self, entity: Entity) {
+        // Victims are the transitive closure over the intact graph; each is
+        // then despawned without re-entering cascade resolution (a victim's
+        // own cascade would revisit the still-alive root and recurse forever
+        // on cyclic graphs).
+        let victims = self.relation_cascade_victims(entity);
+        self.despawn_one(entity);
+        for victim in victims {
+            self.despawn_one(victim);
+        }
+        self.flush_observers();
+    }
+
+    /// Despawns exactly one entity: `on_remove` hooks, then storage cleanup.
+    fn despawn_one(&mut self, entity: Entity) {
         if !self.on_remove_hooks.is_empty() {
             let types: Vec<TypeId> = self.on_remove_hooks.keys().copied().collect();
             for type_id in types {
@@ -731,10 +805,20 @@ impl World {
                 }
             }
         }
+        if !self.observers.is_empty() {
+            let types: Vec<TypeId> = self.observers.keys().copied().collect();
+            for type_id in types {
+                if self.has_component_type(entity, type_id) {
+                    self.enqueue_observer(type_id, crate::observers::ObsKind::Removed, entity);
+                }
+            }
+        }
         self.despawn_inner(entity);
     }
 
     fn despawn_inner(&mut self, entity: Entity) {
+        // Relation edges touching the entity die with it, on every path.
+        self.cleanup_entity_relations(entity);
         let had_location = self.entity_locations.contains_key(&entity);
         if let Some((arch_idx, row)) = self.entity_locations.remove(&entity) {
             // SAFETY: `(arch_idx, row)` was just removed from `entity_locations`, which
@@ -803,7 +887,7 @@ impl World {
                 .is_some_and(|store| store.contains(entity))
     }
 
-    fn run_hooks(&mut self, added: bool, type_id: TypeId, entity: Entity) {
+    pub(crate) fn run_hooks(&mut self, added: bool, type_id: TypeId, entity: Entity) {
         let map = if added {
             &self.on_add_hooks
         } else {
@@ -817,7 +901,7 @@ impl World {
         }
     }
 
-    fn find_or_create_archetype(&mut self, infos: Vec<ComponentInfo>) -> usize {
+    pub(crate) fn find_or_create_archetype(&mut self, infos: Vec<ComponentInfo>) -> usize {
         let mut types: Vec<_> = infos.iter().map(|i| i.type_id).collect();
         types.sort();
 

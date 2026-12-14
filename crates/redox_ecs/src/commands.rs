@@ -9,6 +9,7 @@
 
 use crate::Component;
 use crate::entity::{Entity, EntityAllocator};
+use crate::relations::{Relation, RelationDesc};
 use crate::world::{Bundle, World};
 
 type Command = Box<dyn FnOnce(&mut World) + Send>;
@@ -83,6 +84,28 @@ impl<'a> Commands<'a> {
     pub fn remove<T: Component>(&mut self, entity: Entity) {
         self.push(move |world| {
             world.remove_component::<T>(entity);
+        });
+    }
+
+    /// Adds a relation edge when the queue is applied.
+    pub fn add_relation<R: Relation>(&mut self, src: Entity, dst: Entity) {
+        self.push(move |world| {
+            world.add_relation::<R>(src, dst);
+        });
+    }
+
+    /// Removes a relation edge when the queue is applied.
+    pub fn remove_relation<R: Relation>(&mut self, src: Entity, dst: Entity) {
+        self.push(move |world| {
+            world.remove_relation::<R>(src, dst);
+        });
+    }
+
+    /// Registers a relation kind when the queue is applied (no-op if the
+    /// kind is already registered by apply time).
+    pub fn register_relation<R: Relation>(&mut self, desc: RelationDesc) {
+        self.push(move |world| {
+            world.register_relation::<R>(desc);
         });
     }
 
