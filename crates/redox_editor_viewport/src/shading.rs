@@ -11,6 +11,8 @@ pub enum ShadingAvailability {
     /// Mode is wired to the renderer.
     Available,
     /// Engine has no implementation; viewport stays on Lit and UI shows the reason.
+    /// Currently unreachable: every editor mode resolves to `Available`
+    /// (F5-05 verified against `ShaderDebugVizMode`); kept honest for future modes.
     Unavailable { reason: &'static str },
 }
 

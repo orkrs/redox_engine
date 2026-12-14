@@ -122,6 +122,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: golden frames (skinned_demo)
         run: pwsh -File scripts/ci_golden.ps1
+      # F5-04/F5-05: editor material-preview + viewport debug-mode pixel tests.
+      # They skip cleanly without an adapter; with REDOX_REQUIRE_GPU=1 a
+      # missing adapter fails the job instead of passing silently (F5-08).
+      - name: editor GPU tests (material preview + debug view modes)
+        env:
+          REDOX_REQUIRE_GPU: "1"
+        run: cargo test -p redox_editor --test material_preview_gpu --test viewport_integration_gpu
 
   msrv:
     runs-on: windows-latest

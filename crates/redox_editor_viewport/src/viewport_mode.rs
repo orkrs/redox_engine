@@ -1,7 +1,9 @@
 //! Viewport shading + quad-layout modes for the editor preview.
 //!
 //! Hotkeys (integrator / `redox_editor` main loop):
-//! - **F1–F4** — [`ViewportShading`] (Lit / Unlit / Normals / Wireframe)
+//! - **F1–F4** — [`ViewportShading`] (Lit / Unlit / Normals / Wireframe).
+//!   Roughness and Depth have no F-key; they are selectable from the dock
+//!   viewport menu and shading commands.
 //! - **F5** — toggle [`ViewportLayout`] Single ↔ Quad
 //! - **F6** — toggle [`ViewportDebugFlags::show_overdraw`]
 //! - **F7** — toggle [`ViewportDebugFlags::show_aabbs`]

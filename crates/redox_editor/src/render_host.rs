@@ -19,7 +19,9 @@
 //! - IBL: loads project HDR / baked `.redox/ibl` when present; otherwise dummy + overlay.
 //! - Mesh path: glTF via [`ViewportMeshCache`]; proxy cube only when asset missing.
 //! - VG: meshlet bakes register on [`VGSystem`] via [`Self::register_meshlet_bake`].
-//! - Shading modes report **unavailable** when the engine has no debug view (no cube hacks).
+//! - Shading modes: all of Lit/Unlit/Normals/Roughness/Depth/Wireframe are wired to the
+//!   engine debug views (F5-05); Wireframe additionally draws mesh-edge lines in Single
+//!   layout (not in Quad panes).
 
 use redox_asset::{AssetLoader, Ktx2Loader};
 use redox_editor_ui::MeshletBakeOutcome;

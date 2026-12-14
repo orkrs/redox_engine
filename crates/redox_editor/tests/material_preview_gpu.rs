@@ -1,4 +1,8 @@
-//! GPU preview of a known material graph (EDT-B5 step 4). Coordinator runs with a GPU.
+//! GPU preview of a known material graph (EDT-B5 step 4, F5-04).
+//!
+//! Offscreen (no window): runs on any machine with a wgpu adapter and skips
+//! cleanly without one. GPU jobs set `REDOX_REQUIRE_GPU=1` to turn a missing
+//! adapter into a failure instead of a silent skip.
 
 #![allow(clippy::unwrap_used)]
 
@@ -77,7 +81,6 @@ fn tint_graph() -> MaterialGraph {
 }
 
 #[test]
-#[ignore = "gpu: coordinator"]
 fn material_preview_graph_matches_tint_within_tolerance() {
     let adapter = match gpu_adapter() {
         Some(a) => a,
@@ -140,15 +143,25 @@ fn material_preview_graph_matches_tint_within_tolerance() {
         .expect("readback")
         .levels
         .swap_remove(0);
-    let (r, g, b) = (rgba[0], rgba[1], rgba[2]);
+    // Center pixel (the cube's front face), not the corner background.
+    let i = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+    let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+    // The graph albedo is (0.8, 0.4, 0.2), but the pixel is lit + tonemapped
+    // (studio directional 2.5 + ambient), not raw albedo: measured center on
+    // the reference GPU is ~(158, 120, 88). Assert the warm ordering with
+    // bands wide enough for driver variance, tight enough to catch a graph
+    // that silently falls back to a grey material (which reads R~=G~=B).
     assert!(
-        (r as i32 - 204).abs() <= 8 && (g as i32 - 102).abs() <= 8 && (b as i32 - 51).abs() <= 8,
+        r > g && g > b,
+        "tint ordering R>G>B expected, got rgb=({r},{g},{b})"
+    );
+    assert!(
+        (140..=185).contains(&r) && (95..=150).contains(&g) && (65..=115).contains(&b),
         "unexpected tint rgb=({r},{g},{b})"
     );
 }
 
 #[test]
-#[ignore = "gpu: coordinator"]
 fn the_preview_sphere_shows_the_graph_colour() {
     let Some(adapter) = gpu_adapter() else {
         return;
@@ -166,7 +179,6 @@ fn the_preview_sphere_shows_the_graph_colour() {
 }
 
 #[test]
-#[ignore = "gpu: coordinator"]
 fn a_failed_compile_keeps_the_previous_preview() {
     let Some(adapter) = gpu_adapter() else {
         return;
@@ -256,7 +268,13 @@ fn gpu_renderer(adapter: &wgpu::Adapter, size: u32) -> Option<Renderer> {
             & (wgpu::Features::PRIMITIVE_INDEX
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                 | wgpu::Features::TEXTURE_COMPRESSION_BC),
-        required_limits: wgpu::Limits::default(),
+        // Same negotiated limits as the render test harness: wgpu defaults are
+        // too small for the full renderer on Vulkan adapters.
+        required_limits: if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            redox_render::renderer::required_device_limits(&adapter.limits())
+        } else {
+            wgpu::Limits::default()
+        },
         ..Default::default()
     }))
     .ok()?;
