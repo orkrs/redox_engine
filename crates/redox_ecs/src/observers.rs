@@ -51,20 +51,11 @@ pub enum ObsKind {
 pub type ObserverHandler = Arc<dyn Fn(&mut World, Entity, ObsKind) + Send + Sync>;
 
 /// Handler lists per kind for one component type.
+#[derive(Default)]
 pub(crate) struct ObserverEntry {
     pub added: Vec<ObserverHandler>,
     pub removed: Vec<ObserverHandler>,
     pub set: Vec<ObserverHandler>,
-}
-
-impl Default for ObserverEntry {
-    fn default() -> Self {
-        Self {
-            added: Vec::new(),
-            removed: Vec::new(),
-            set: Vec::new(),
-        }
-    }
 }
 
 impl ObserverEntry {

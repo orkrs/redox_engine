@@ -43,6 +43,9 @@ pub(crate) type CloneGlueFn = unsafe fn(*const u8) -> Vec<u8>;
 /// # Safety
 /// Same contract as [`CloneGlueFn`].
 unsafe fn clone_to_bytes<T: Clone>(ptr: *const u8) -> Vec<u8> {
+    // SAFETY: caller guarantees `ptr` points to a live, aligned `T` (see the
+    // `# Safety` contract above); the clone is immediately wrapped in
+    // `ManuallyDrop` so it is never dropped normally.
     let value = std::mem::ManuallyDrop::new(unsafe { &*ptr.cast::<T>() }.clone());
     let size = std::mem::size_of::<T>();
     let mut bytes = Vec::with_capacity(size);

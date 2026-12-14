@@ -262,9 +262,7 @@ impl<T: Component> SparseStoreAny for SparseSet<T> {
 /// Returns the registered sparse set for `T`, if `T` is registered sparse and
 /// the stored set downcasts (it always does: sets are keyed by their exact
 /// `TypeId::of::<T>()` at registration).
-pub(crate) fn sparse_store_ref<'a, T: Component>(
-    sparse: &'a SparseStores,
-) -> Option<&'a SparseSet<T>> {
+pub(crate) fn sparse_store_ref<T: Component>(sparse: &SparseStores) -> Option<&SparseSet<T>> {
     sparse
         .get(&TypeId::of::<T>())?
         .as_any()
@@ -272,9 +270,9 @@ pub(crate) fn sparse_store_ref<'a, T: Component>(
 }
 
 /// Mutable counterpart of [`sparse_store_ref`].
-pub(crate) fn sparse_store_mut<'a, T: Component>(
-    sparse: &'a mut SparseStores,
-) -> Option<&'a mut SparseSet<T>> {
+pub(crate) fn sparse_store_mut<T: Component>(
+    sparse: &mut SparseStores,
+) -> Option<&mut SparseSet<T>> {
     sparse
         .get_mut(&TypeId::of::<T>())?
         .as_any_mut()

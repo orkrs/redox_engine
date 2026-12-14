@@ -249,23 +249,23 @@ impl World {
         let mut stack = vec![root];
         while let Some(entity) = stack.pop() {
             for store in self.relations.values() {
-                if store.desc.cascade_source_deletes_targets {
-                    if let Some(targets) = store.forward.get(&entity) {
-                        for &target in targets {
-                            if seen.insert(target) {
-                                victims.push(target);
-                                stack.push(target);
-                            }
+                if store.desc.cascade_source_deletes_targets
+                    && let Some(targets) = store.forward.get(&entity)
+                {
+                    for &target in targets {
+                        if seen.insert(target) {
+                            victims.push(target);
+                            stack.push(target);
                         }
                     }
                 }
-                if store.desc.cascade_target_deletes_sources {
-                    if let Some(sources) = store.reverse.get(&entity) {
-                        for &source in sources {
-                            if seen.insert(source) {
-                                victims.push(source);
-                                stack.push(source);
-                            }
+                if store.desc.cascade_target_deletes_sources
+                    && let Some(sources) = store.reverse.get(&entity)
+                {
+                    for &source in sources {
+                        if seen.insert(source) {
+                            victims.push(source);
+                            stack.push(source);
                         }
                     }
                 }
