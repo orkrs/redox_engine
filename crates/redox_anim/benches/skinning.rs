@@ -4,7 +4,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use redox_anim::SkinnedGeometry;
-use redox_anim::skeleton::{AnimationClip, Keyframe, Pose, Skeleton};
+use redox_anim::skeleton::{AnimationClip, ClipSampler, Keyframe, LocalPose, Pose, Skeleton};
 use redox_math::{Mat4, Quat, Vec3};
 
 const BONES: usize = 64;
@@ -12,7 +12,11 @@ const KEYS_PER_TRACK: usize = 60;
 const VERTICES: usize = 50_000;
 
 fn skeleton() -> Skeleton {
-    let bones = (0..BONES)
+    skeleton_n(BONES)
+}
+
+fn skeleton_n(n: usize) -> Skeleton {
+    let bones = (0..n)
         .map(|i| {
             let parent = i.checked_sub(1);
             (
@@ -26,12 +30,16 @@ fn skeleton() -> Skeleton {
 }
 
 fn clip() -> AnimationClip {
+    clip_n(BONES)
+}
+
+fn clip_n(n: usize) -> AnimationClip {
     let mut clip = AnimationClip {
         name: "wave".into(),
         duration: 2.0,
         ..Default::default()
     };
-    for i in 0..BONES {
+    for i in 0..n {
         let keys = (0..KEYS_PER_TRACK)
             .map(|k| {
                 let t = k as f32 / (KEYS_PER_TRACK - 1) as f32;
@@ -70,6 +78,25 @@ fn bench_sampling(c: &mut Criterion) {
         b.iter(|| {
             t += 0.016;
             black_box(clip.sample(&skeleton, t, true))
+        })
+    });
+    // F7-06: 128 bones, cursor sampler into a reused pose vs allocating sample.
+    let (skeleton128, clip128) = (skeleton_n(128), clip_n(128));
+    c.bench_function("clip_sample_128_bones", |b| {
+        let mut t = 0.0;
+        b.iter(|| {
+            t += 0.016;
+            black_box(clip128.sample(&skeleton128, t, true))
+        })
+    });
+    c.bench_function("clip_sampler_into_128_bones", |b| {
+        let mut sampler = ClipSampler::new();
+        let mut out = LocalPose { bones: Vec::new() };
+        let mut t = 0.0;
+        b.iter(|| {
+            t += 0.016;
+            sampler.sample_into(&clip128, &skeleton128, t, true, &mut out);
+            black_box(out.bones.len())
         })
     });
     let local = clip.sample(&skeleton, 0.7, true);

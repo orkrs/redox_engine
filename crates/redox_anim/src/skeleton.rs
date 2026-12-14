@@ -239,53 +239,193 @@ impl AnimationClip {
     /// `count` is the number of targets of the model; shorter keyframes are padded with 0.
     /// A clip without morph keyframes returns `count` zeros.
     pub fn sample_morph_weights(&self, time: f32, looping: bool, count: usize) -> Vec<f32> {
-        let keys = &self.morph_weights;
-        if keys.is_empty() {
-            return vec![0.0; count];
-        }
-        let t = if looping && self.duration > f32::EPSILON {
-            time.rem_euclid(self.duration)
-        } else {
-            time.clamp(0.0, self.duration.max(0.0))
-        };
-        let next = keys.partition_point(|k| k.0 <= t);
-        if next == 0 {
-            return padded(&keys[0].1, count);
-        }
-        if next >= keys.len() {
-            return padded(&keys[keys.len() - 1].1, count);
-        }
-        let (a, b) = (&keys[next - 1], &keys[next]);
-        let s = ((t - a.0) / (b.0 - a.0).max(f32::EPSILON)).clamp(0.0, 1.0);
-        let (wa, wb) = (padded(&a.1, count), padded(&b.1, count));
-        wa.iter().zip(&wb).map(|(x, y)| x + (y - x) * s).collect()
+        let mut sampler = ClipSampler::new();
+        let mut out = Vec::new();
+        sampler.sample_morph_weights_into(self, time, looping, count, &mut out);
+        out
     }
 
     /// Samples the clip at `time`. With `looping` the time wraps, otherwise it clamps to the clip.
     /// Bones without a track keep their bind transform.
+    ///
+    /// Allocates a fresh pose; hot loops should keep a [`ClipSampler`] and
+    /// use [`ClipSampler::sample_into`] with a reused output instead.
     pub fn sample(&self, skeleton: &Skeleton, time: f32, looping: bool) -> LocalPose {
-        let t = if looping && self.duration > f32::EPSILON {
-            time.rem_euclid(self.duration)
-        } else {
-            time.clamp(0.0, self.duration.max(0.0))
-        };
-        let bones = skeleton
-            .bones
-            .iter()
-            .map(|bone| match self.tracks.get(&bone.name) {
-                Some(keys) if !keys.is_empty() => sample_keys(keys, t),
-                _ => BoneTransform::from_mat4(bone.bind_pose),
-            })
-            .collect();
-        LocalPose { bones }
+        let mut sampler = ClipSampler::new();
+        let mut out = LocalPose { bones: Vec::new() };
+        sampler.sample_into(self, skeleton, time, looping, &mut out);
+        out
     }
 }
 
-/// Copies `values` into a vector of exactly `count` entries, padding with 0 or dropping the rest.
-fn padded(values: &[f32], count: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| values.get(i).copied().unwrap_or(0.0))
-        .collect()
+/// Stateful clip sampler (F7-06): caches the current key segment per bone
+/// (cursor = the `partition_point` result) plus an outdated bitmask, and
+/// reuses caller output buffers — steady-state playback allocates nothing.
+///
+/// Results are bitwise identical to [`AnimationClip::sample`]: the cursor
+/// always selects the same segment the binary search would, and segment
+/// interpolation goes through the shared [`segment_transform`] formula.
+/// Forward playback advances cursors amortized O(1) per track; seeks
+/// (backward jumps, clip/skeleton change) invalidate via the bitmask and
+/// fall back to one binary search per track.
+///
+/// The sampler assumes the clip is not mutated while in use (identity is
+/// tracked by address); create a new sampler or switch clips by passing a
+/// different clip (detected automatically).
+#[derive(Clone, Debug, Default)]
+pub struct ClipSampler {
+    /// Per-bone segment cursor (`partition_point` result cache).
+    cursors: Vec<usize>,
+    /// Outdated bits over bones, `u64` words.
+    outdated: Vec<u64>,
+    /// Morph-weight segment cursor.
+    morph_cursor: usize,
+    morph_outdated: bool,
+    /// Address of the clip the cursors belong to (0 = none yet).
+    clip_id: usize,
+}
+
+impl ClipSampler {
+    /// Creates an empty sampler (all cursors outdated).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self, clip_id: usize, bone_count: usize) {
+        self.clip_id = clip_id;
+        self.cursors.clear();
+        self.cursors.resize(bone_count, 0);
+        self.outdated = vec![u64::MAX; bone_count.div_ceil(64)];
+        self.morph_cursor = 0;
+        self.morph_outdated = true;
+    }
+
+    fn outdated_bit(&self, bone: usize) -> bool {
+        self.outdated
+            .get(bone / 64)
+            .is_some_and(|word| word & (1u64 << (bone % 64)) != 0)
+    }
+
+    fn clear_outdated(&mut self, bone: usize) {
+        if let Some(word) = self.outdated.get_mut(bone / 64) {
+            *word &= !(1u64 << (bone % 64));
+        }
+    }
+
+    /// Samples `clip` at `time` into `out` (reusing its buffer capacity).
+    pub fn sample_into(
+        &mut self,
+        clip: &AnimationClip,
+        skeleton: &Skeleton,
+        time: f32,
+        looping: bool,
+        out: &mut LocalPose,
+    ) {
+        let t = wrap_time(clip.duration, time, looping);
+        let clip_id = std::ptr::from_ref(clip) as usize;
+        if clip_id != self.clip_id || self.cursors.len() != skeleton.len() {
+            self.reset(clip_id, skeleton.len());
+        }
+        out.bones.clear();
+        for (i, bone) in skeleton.bones.iter().enumerate() {
+            match clip.tracks.get(&bone.name) {
+                Some(keys) if !keys.is_empty() => {
+                    out.bones.push(self.sample_track(i, keys, t));
+                }
+                _ => out.bones.push(BoneTransform::from_mat4(bone.bind_pose)),
+            }
+        }
+    }
+
+    fn sample_track(&mut self, bone: usize, keys: &[Keyframe], t: f32) -> BoneTransform {
+        let mut cursor = self.cursors[bone];
+        let valid = !self.outdated_bit(bone)
+            && cursor <= keys.len()
+            && (cursor == 0 || keys[cursor - 1].time <= t)
+            && (cursor == keys.len() || keys[cursor].time > t);
+        if valid {
+            while cursor < keys.len() && keys[cursor].time <= t {
+                cursor += 1;
+            }
+        } else {
+            cursor = keys.partition_point(|k| k.time <= t);
+            self.clear_outdated(bone);
+        }
+        self.cursors[bone] = cursor;
+        segment_transform(keys, cursor, t)
+    }
+
+    /// Samples morph weights at `time` into `out` (reusing its capacity),
+    /// with the same cursor caching as [`Self::sample_into`].
+    pub fn sample_morph_weights_into(
+        &mut self,
+        clip: &AnimationClip,
+        time: f32,
+        looping: bool,
+        count: usize,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        out.resize(count, 0.0);
+        let keys = &clip.morph_weights;
+        if keys.is_empty() {
+            return;
+        }
+        let clip_id = std::ptr::from_ref(clip) as usize;
+        if clip_id != self.clip_id {
+            self.clip_id = clip_id;
+            self.morph_cursor = 0;
+            self.morph_outdated = true;
+            // Bone cursors from a previous clip are stale too.
+            self.outdated.iter_mut().for_each(|w| *w = u64::MAX);
+        }
+        let t = wrap_time(clip.duration, time, looping);
+        let mut cursor = self.morph_cursor;
+        let valid = !self.morph_outdated
+            && cursor <= keys.len()
+            && (cursor == 0 || keys[cursor - 1].0 <= t)
+            && (cursor == keys.len() || keys[cursor].0 > t);
+        if valid {
+            while cursor < keys.len() && keys[cursor].0 <= t {
+                cursor += 1;
+            }
+        } else {
+            cursor = keys.partition_point(|k| k.0 <= t);
+            self.morph_outdated = false;
+        }
+        self.morph_cursor = cursor;
+        if cursor == 0 {
+            copy_padded(&keys[0].1, out);
+            return;
+        }
+        if cursor >= keys.len() {
+            copy_padded(&keys[keys.len() - 1].1, out);
+            return;
+        }
+        let (a, b) = (&keys[cursor - 1], &keys[cursor]);
+        let s = ((t - a.0) / (b.0 - a.0).max(f32::EPSILON)).clamp(0.0, 1.0);
+        for i in 0..count {
+            let wa = a.1.get(i).copied().unwrap_or(0.0);
+            let wb = b.1.get(i).copied().unwrap_or(0.0);
+            out[i] = wa + (wb - wa) * s;
+        }
+    }
+}
+
+/// The shared time rules of [`AnimationClip::sample`]: wrap when looping.
+fn wrap_time(duration: f32, time: f32, looping: bool) -> f32 {
+    if looping && duration > f32::EPSILON {
+        time.rem_euclid(duration)
+    } else {
+        time.clamp(0.0, duration.max(0.0))
+    }
+}
+
+/// Copies `values` into `out` (already sized), padding with 0.
+fn copy_padded(values: &[f32], out: &mut [f32]) {
+    for (dst, src) in out.iter_mut().zip(values.iter()) {
+        *dst = *src;
+    }
 }
 
 /// Pushes the names of `clip` events crossed by a playback move from time
@@ -323,8 +463,11 @@ pub(crate) fn crossed_clip_events(
     }
 }
 
-fn sample_keys(keys: &[Keyframe], t: f32) -> BoneTransform {
-    let next = keys.partition_point(|k| k.time <= t);
+/// Interpolates the segment ending at key index `next` (the
+/// `partition_point` result for time `t`): the single formula both the
+/// allocating `sample` and the cursor sampler use, so their results agree
+/// bitwise.
+fn segment_transform(keys: &[Keyframe], next: usize, t: f32) -> BoneTransform {
     if next == 0 {
         return keys[0].transform();
     }
@@ -496,5 +639,89 @@ mod tests {
                 .rotation
                 .abs_diff_eq(Quat::from_rotation_z(0.5), 1.0e-5)
         );
+    }
+
+    fn bone_bits(b: &BoneTransform) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+        (
+            b.translation.x.to_bits(),
+            b.translation.y.to_bits(),
+            b.translation.z.to_bits(),
+            b.rotation.x.to_bits(),
+            b.rotation.y.to_bits(),
+            b.rotation.z.to_bits(),
+            b.rotation.w.to_bits(),
+            b.scale.x.to_bits(),
+            b.scale.y.to_bits(),
+            b.scale.z.to_bits(),
+        )
+    }
+
+    #[test]
+    fn sampler_cursor_matches_sample_bitwise_including_seeks() {
+        // 32-bone chain, dense keys; sweep forward, then seek backward and
+        // random-access: the cached sampler must equal `sample` bit for bit.
+        let bones: Vec<(String, Option<usize>, Mat4)> = (0..32u32)
+            .map(|i| {
+                (
+                    format!("bone{i}"),
+                    (i as usize).checked_sub(1),
+                    Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0)),
+                )
+            })
+            .collect();
+        let skeleton = Skeleton::from_local_bind(bones);
+        let mut clip = AnimationClip {
+            name: "sweep".into(),
+            duration: 2.0,
+            ..Default::default()
+        };
+        for i in 0..32 {
+            let keys = (0..61)
+                .map(|k| {
+                    let t = k as f32 * 2.0 / 60.0;
+                    Keyframe {
+                        time: t,
+                        translation: Vec3::new(
+                            (t * (1.0 + i as f32 * 0.1)).sin(),
+                            0.1,
+                            (t * 2.0 + i as f32).cos() * 0.05,
+                        ),
+                        rotation: Quat::from_rotation_z(t * 0.7 + i as f32 * 0.03),
+                        scale: Vec3::splat(1.0 + 0.01 * t * i as f32),
+                    }
+                })
+                .collect();
+            clip.tracks.insert(format!("bone{i}"), keys);
+        }
+        clip.morph_weights = (0..20)
+            .map(|k| {
+                let t = k as f32 * 0.1;
+                (t, vec![t, t * 0.5, 1.0 - t * 0.25])
+            })
+            .collect();
+
+        let mut sampler = ClipSampler::new();
+        let mut out = LocalPose { bones: Vec::new() };
+        let mut morph_out: Vec<f32> = Vec::new();
+        // Forward sweep, then backward seek, then a pseudo-random order.
+        let mut times: Vec<f32> = (0..=120).map(|i| i as f32 * 2.0 / 120.0).collect();
+        times.extend((0..60).map(|i| 2.0 - i as f32 * 2.0 / 60.0));
+        times.extend([0.0, 2.0, 0.333, 1.999, 0.5, 0.5, 2.5, -0.25]);
+        for &t in &times {
+            for looping in [true, false] {
+                sampler.sample_into(&clip, &skeleton, t, looping, &mut out);
+                let expected = clip.sample(&skeleton, t, looping);
+                assert_eq!(out.bones.len(), expected.bones.len());
+                for (got, want) in out.bones.iter().zip(&expected.bones) {
+                    assert_eq!(bone_bits(got), bone_bits(want), "t={t} looping={looping}");
+                }
+                sampler.sample_morph_weights_into(&clip, t, looping, 4, &mut morph_out);
+                let want_morph = clip.sample_morph_weights(t, looping, 4);
+                assert_eq!(morph_out.len(), want_morph.len());
+                for (g, w) in morph_out.iter().zip(&want_morph) {
+                    assert_eq!(g.to_bits(), w.to_bits(), "morph t={t} looping={looping}");
+                }
+            }
+        }
     }
 }

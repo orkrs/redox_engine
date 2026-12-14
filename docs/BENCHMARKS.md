@@ -17,6 +17,13 @@ Animation: `cargo bench -p redox_anim` (64 bones, 60 keys per track, 50 000 vert
 | `clip_sample_64_bones` | ~4.3 us |
 | `pose_skin_matrices_64_bones` | ~1.4 us |
 | `deform_into_50k_vertices` (CPU skinning, 2 bones per vertex) | ~0.53 ms |
+| `clip_sample_128_bones` (allocating `AnimationClip::sample`, F7-06) | ~8.5 us |
+| `clip_sampler_into_128_bones` (`ClipSampler::sample_into`, reused pose, zero steady-state allocs) | ~6.6 us |
+
+The cursor sampler is bitwise-identical to `sample` (determinism test in
+`skeleton.rs` covers forward/backward/random seeks); the remaining win
+headroom is the HashMap-by-name track lookup, which needs the track-storage
+migration planned with F7-07's format.
 
 Virtual geometry: `cargo bench -p redox_render --bench meshlets` (`build_vg_asset`, default 3-level LOD chain):
 
