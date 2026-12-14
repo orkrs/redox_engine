@@ -16,6 +16,8 @@ pub mod command;
 pub mod component_catalog;
 /// Add/remove/copy component values as undo transactions.
 pub mod component_commands;
+/// Typed console command specs and argument parsing (F5-10).
+pub mod console_cmd;
 /// Shared handles to the editor state.
 pub mod context;
 /// Marker for entities that exist only inside the editor.

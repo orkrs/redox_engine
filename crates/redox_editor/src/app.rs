@@ -31,6 +31,7 @@ use std::time::Instant;
 
 mod assets;
 mod autosave;
+mod console_cmds;
 mod material;
 mod plugins;
 mod redraw;

@@ -65,6 +65,26 @@ impl ConsolePanel {
                 }
             }
         });
+        // F5-10: typed command line. Enter submits (host drains it once per
+        // frame); Up/Down walk the submitted-line history.
+        ui.horizontal(|ui| {
+            ui.label(">");
+            let mut input = ctx.console_input.lock();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut input.text)
+                    .hint_text("command: help, shading <mode>, pie <action>, goto <id>")
+                    .desired_width(380.0),
+            );
+            if response.has_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    input.submit();
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    input.history_up();
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    input.history_down();
+                }
+            }
+        });
         ui.separator();
         let model = ConsoleModel::from_lines(&core.log.lines());
         let entries: Vec<_> = model.filtered(&filter).cloned().collect();

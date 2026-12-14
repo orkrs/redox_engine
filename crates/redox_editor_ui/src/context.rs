@@ -30,6 +30,62 @@ use redox_ecs::Entity;
 use redox_gameplay::{AttributeSet, StateTreeComponent};
 use std::path::PathBuf;
 
+/// Console command input state (F5-10): the text being edited, submitted-line
+/// history with Up/Down navigation, and the pending submission the host
+/// drains once per frame.
+#[derive(Default)]
+pub struct ConsoleInputState {
+    /// Current input line text.
+    pub text: String,
+    /// Submitted lines, oldest first (capped at 100).
+    pub history: Vec<String>,
+    /// History cursor while navigating (`None` = editing a fresh line).
+    pub nav: Option<usize>,
+    /// Line submitted by Enter, waiting for the host to execute it.
+    pub submitted: Option<String>,
+}
+
+impl ConsoleInputState {
+    /// Takes the current text as a submission (if non-blank), records it in
+    /// history and clears the line.
+    pub fn submit(&mut self) {
+        let line = self.text.trim().to_owned();
+        if line.is_empty() {
+            return;
+        }
+        self.history.push(line.clone());
+        if self.history.len() > 100 {
+            self.history.remove(0);
+        }
+        self.submitted = Some(line);
+        self.text.clear();
+        self.nav = None;
+    }
+
+    /// Steps one entry older in history (ArrowUp).
+    pub fn history_up(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let idx = self.nav.unwrap_or(self.history.len()).saturating_sub(1);
+        self.nav = Some(idx);
+        self.text = self.history[idx].clone();
+    }
+
+    /// Steps one entry newer in history (ArrowDown); past the newest returns
+    /// to a fresh empty line.
+    pub fn history_down(&mut self) {
+        let Some(idx) = self.nav else { return };
+        if idx + 1 >= self.history.len() {
+            self.nav = None;
+            self.text.clear();
+        } else {
+            self.nav = Some(idx + 1);
+            self.text = self.history[idx + 1].clone();
+        }
+    }
+}
+
 /// Everything the dock / menus need without cloning the whole editor.
 pub struct EditorUiCtx {
     /// Headless editor state: world, registry, selection, undo, log, status and commands.
@@ -105,6 +161,8 @@ pub struct EditorUiCtx {
     pub validation: Mutex<ValidationPanelModel>,
     /// Console tab filter state.
     pub console_filter: Mutex<ConsoleFilter>,
+    /// Console command input line, history and pending submission (F5-10).
+    pub console_input: Mutex<ConsoleInputState>,
     /// Runtime inspector search box.
     pub runtime_search: Mutex<RuntimeSearchQuery>,
     /// Viewport highlight driven by runtime inspector.
@@ -161,6 +219,7 @@ impl EditorUiCtx {
             vram_label: Mutex::new("VRAM: n/a".into()),
             validation: Mutex::new(ValidationPanelModel::default()),
             console_filter: Mutex::new(ConsoleFilter::default()),
+            console_input: Mutex::new(ConsoleInputState::default()),
             runtime_search: Mutex::new(RuntimeSearchQuery::default()),
             runtime_highlight: Mutex::new(RuntimeInspectorHighlight::default()),
             scene_commit_message: Mutex::new("Update scene".into()),

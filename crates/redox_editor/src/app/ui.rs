@@ -398,6 +398,8 @@ impl EditorApp {
         if let Some(answer) = recovery_answer {
             self.apply_recovery_answer(answer);
         }
+        // F5-10: typed console lines submitted by the console panel.
+        self.handle_console_submitted();
         if let Some(policy) = preferences_answer {
             self.apply_preferences(policy);
         }
