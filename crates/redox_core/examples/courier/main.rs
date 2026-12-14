@@ -596,6 +596,9 @@ fn main() {
                         }
                         if !matches!(top.as_str(), "pause" | "win" | "settings") {
                             let step = world.step(dt, want, &model.skeleton, &model.clips);
+                            if step.output.events.iter().any(|e| e == "footstep") {
+                                audio.play_cue(&cues, &mut selector, "footstep", time);
+                            }
                             if step.picked > 0 {
                                 log::info!("picked up {} coin(s)", step.picked);
                                 audio.play_cue(&cues, &mut selector, "coin", time);

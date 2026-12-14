@@ -7,7 +7,9 @@
 //! texture is read from the same file. An animation graph blends Survey (idle) with Walk and Run
 //! by the ground speed.
 
-use redox_anim::graph::{AnimGraph, Compare, Condition, LayerDef, Motion, StateDef, TransitionDef};
+use redox_anim::graph::{
+    AnimGraph, Compare, Condition, LayerBlend, LayerDef, Motion, StateDef, TransitionDef,
+};
 use redox_anim::{SkinnedModel, gltf_import};
 
 /// Scale from the model's units (about 80 tall) to metres.
@@ -86,6 +88,7 @@ impl FoxAssets {
                 entry: 0,
                 weight: 1.0,
                 mask: None,
+                blend: LayerBlend::Replace,
             }],
         }
     }

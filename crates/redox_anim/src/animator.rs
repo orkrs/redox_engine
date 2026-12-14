@@ -62,6 +62,8 @@ pub struct Animator {
     pub looping: bool,
     /// Whether time advances.
     pub playing: bool,
+    /// Clip events crossed since the last [`Self::drain_events`] (F7-04).
+    pub events: Vec<String>,
 }
 
 impl Default for Animator {
@@ -72,12 +74,15 @@ impl Default for Animator {
             speed: 1.0,
             looping: true,
             playing: true,
+            events: Vec::new(),
         }
     }
 }
 
 impl Animator {
-    /// Advances time; a non-looping clip stops at its end.
+    /// Advances time; a non-looping clip stops at its end. Clip events
+    /// crossed by the move are queued for [`Self::drain_events`] (F7-04);
+    /// negative speeds emit nothing (forward playback only in v1).
     pub fn advance(&mut self, dt: f32, clips: &[AnimationClip]) {
         if !self.playing {
             return;
@@ -85,13 +90,57 @@ impl Animator {
         let Some(clip) = clips.get(self.clip) else {
             return;
         };
-        self.time += dt * self.speed;
-        if self.looping && clip.duration > f32::EPSILON {
-            self.time = self.time.rem_euclid(clip.duration);
+        let prev = self.time;
+        let raw = prev + dt * self.speed;
+        let duration = clip.duration;
+        if self.looping && duration > f32::EPSILON {
+            self.time = raw.rem_euclid(duration);
+            if raw > prev {
+                // Emit per crossed cycle (capped: one advance never loops
+                // more than 4096 times into the queue).
+                let mut from = prev;
+                let mut remaining = raw;
+                let mut cycles = 0u32;
+                while remaining >= duration && cycles < 4096 {
+                    crate::skeleton::crossed_clip_events(
+                        clip,
+                        from,
+                        duration,
+                        false,
+                        &mut self.events,
+                    );
+                    remaining -= duration;
+                    from = 0.0;
+                    cycles += 1;
+                }
+                if remaining > 0.0 && cycles < 4096 {
+                    crate::skeleton::crossed_clip_events(
+                        clip,
+                        from,
+                        remaining,
+                        false,
+                        &mut self.events,
+                    );
+                }
+            }
         } else if self.time >= clip.duration {
             self.time = clip.duration;
             self.playing = false;
+        } else {
+            self.time = raw;
+            if self.time >= clip.duration {
+                self.time = clip.duration;
+                self.playing = false;
+            }
         }
+        if !self.looping && raw > prev {
+            crate::skeleton::crossed_clip_events(clip, prev, self.time, false, &mut self.events);
+        }
+    }
+
+    /// Takes the clip events queued by [`Self::advance`] since the last drain.
+    pub fn drain_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
     }
 
     /// Local pose at the current time (bind pose when the clip index is invalid).
@@ -152,5 +201,31 @@ mod tests {
         };
         let skeleton = Skeleton::default();
         assert!(a.evaluate(&skeleton, &clips()).bones.is_empty());
+    }
+
+    #[test]
+    fn clip_events_are_queued_and_drained_once() {
+        let mut clip = clips()[0].clone();
+        clip.duration = 1.0;
+        clip.events = vec![
+            crate::ClipEvent {
+                time: 0.25,
+                name: "step_a".into(),
+            },
+            crate::ClipEvent {
+                time: 0.75,
+                name: "step_b".into(),
+            },
+        ];
+        let clips = vec![clip];
+        let mut a = Animator::default();
+        a.advance(0.5, &clips);
+        assert_eq!(a.drain_events(), ["step_a"]);
+        assert!(a.drain_events().is_empty(), "drained events do not repeat");
+        a.advance(0.5, &clips);
+        assert_eq!(a.drain_events(), ["step_b"]);
+        // Wrap: step_a fires again in the new loop.
+        a.advance(0.5, &clips);
+        assert_eq!(a.drain_events(), ["step_a"]);
     }
 }

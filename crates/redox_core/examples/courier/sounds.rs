@@ -22,6 +22,8 @@ pub const CUES: &str = r#"[
      cooldown: 1.0, bus: Sfx, priority: 9),
     (name: "select", variants: ["select"], volume: (0.5, 0.5), pitch: (1.0, 1.0),
      cooldown: 0.05, bus: Ui, priority: 4),
+    (name: "footstep", variants: ["footstep"], volume: (0.35, 0.45), pitch: (0.94, 1.06),
+     cooldown: 0.08, bus: Sfx, priority: 2),
 ]"#;
 
 /// A tone that glides from `from_hz` to `to_hz` over `seconds`, with a soft second harmonic.
@@ -78,6 +80,7 @@ pub fn all() -> Vec<(&'static str, Vec<Frame>)> {
             ),
         ),
         ("select", tone(660.0, 660.0, 0.07, 0.6)),
+        ("footstep", tone(170.0, 85.0, 0.08, 0.5)),
     ]
 }
 
@@ -120,7 +123,7 @@ mod tests {
     fn every_cue_variant_has_a_generated_sound() {
         let library = CueLibrary::parse(CUES).unwrap();
         let names: Vec<_> = all().into_iter().map(|(name, _)| name).collect();
-        for cue in ["coin", "wave", "win", "select"] {
+        for cue in ["coin", "wave", "win", "select", "footstep"] {
             let cue = library
                 .get(cue)
                 .unwrap_or_else(|| panic!("cue {cue} missing"));
@@ -128,7 +131,7 @@ mod tests {
                 assert!(names.contains(&variant.as_str()), "no sound for {variant}");
             }
         }
-        assert_eq!(library.len(), 4);
+        assert_eq!(library.len(), 5);
     }
 
     #[test]

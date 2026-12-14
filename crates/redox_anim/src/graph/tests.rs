@@ -117,6 +117,7 @@ fn locomotion(root_bone: Option<usize>) -> AnimGraph {
             entry: 0,
             weight: 1.0,
             mask: None,
+            blend: LayerBlend::Replace,
         }],
     }
 }
@@ -142,6 +143,7 @@ fn blend_tree_mixes_clips_by_the_parameter() {
             entry: 0,
             weight: 1.0,
             mask: None,
+            blend: LayerBlend::Replace,
         }],
     };
     let mut player = GraphPlayer::new(graph, &skeleton);
@@ -231,6 +233,7 @@ fn triggers_fire_once_and_are_consumed() {
             entry: 0,
             weight: 1.0,
             mask: None,
+            blend: LayerBlend::Replace,
         }],
     };
     let mut player = GraphPlayer::new(graph, &skeleton);
@@ -254,6 +257,7 @@ fn a_masked_layer_only_drives_its_bones_and_their_children() {
         entry: 0,
         weight: 1.0,
         mask: Some(vec!["spine".into()]),
+        blend: LayerBlend::Replace,
     };
     let mut graph = locomotion(None);
     graph.layers.push(upper);
@@ -336,4 +340,127 @@ fn graphs_round_trip_through_serde() {
     assert_eq!(back.layers[0].states[1].name, "move");
     assert_eq!(back.layers[0].transitions.len(), 2);
     assert_eq!(back.root_bone, Some(0));
+}
+
+#[test]
+fn blend_space_2d_mixes_by_direction_and_speed() {
+    let skeleton = skeleton();
+    // Corners (x=-1,y=0)=0, (1,0)=2, (-1,1)=4, (1,1)=6 metres per loop.
+    let clips = vec![
+        travel("c00", 0.0),
+        travel("c10", 2.0),
+        travel("c01", 4.0),
+        travel("c11", 6.0),
+    ];
+    let graph = AnimGraph {
+        root_bone: None,
+        layers: vec![LayerDef {
+            states: vec![StateDef::new(
+                "move2d",
+                Motion::BlendSpace2D {
+                    x_param: "strafe".into(),
+                    y_param: "speed".into(),
+                    xs: vec![-1.0, 1.0],
+                    ys: vec![0.0, 1.0],
+                    clips: vec![0, 1, 2, 3],
+                },
+            )],
+            transitions: vec![],
+            entry: 0,
+            weight: 1.0,
+            mask: None,
+            blend: LayerBlend::Replace,
+        }],
+    };
+    let mut player = GraphPlayer::new(graph, &skeleton);
+    player.params.set_float("strafe", 0.0);
+    player.params.set_float("speed", 0.5);
+    let out = player.update(0.5, &skeleton, &clips);
+    // Diagonal center: bilinear distance (0+2+4+6)/4 = 3.0, at phase 0.5 -> 1.5.
+    assert!(
+        (root_x(&out.pose) - 1.5).abs() < 1e-4,
+        "diagonal mix: {}",
+        root_x(&out.pose)
+    );
+    // Clamped on both axes: strafe 5 -> x=1 column, speed 0.5 -> (2+6)/2=4 -> 2.0 at phase .5.
+    player.params.set_float("strafe", 5.0);
+    let out = player.update(0.0, &skeleton, &clips);
+    assert!(
+        (root_x(&out.pose) - 2.0).abs() < 1e-4,
+        "clamped mix: {}",
+        root_x(&out.pose)
+    );
+}
+
+#[test]
+fn additive_layer_applies_delta_without_drifting_the_base() {
+    let skeleton = skeleton();
+    let bind = skeleton.bind_local_pose();
+    let wave_clip = wave();
+    let top = wave_clip.sample(&skeleton, 0.5, false);
+
+    // Weight 1 over the bind pose reproduces the additive clip exactly.
+    let full = blend_additive(&bind, &top, 1.0, &[1.0; 4], &bind);
+    for (got, want) in full.bones.iter().zip(&top.bones) {
+        assert!((got.rotation.dot(want.rotation)).abs() > 1.0 - 1e-6);
+        assert!((got.translation - want.translation).length() < 1e-6);
+    }
+    // Weight 0 (or masked out) returns the base untouched.
+    let off = blend_additive(&bind, &top, 0.0, &[1.0; 4], &bind);
+    assert_eq!(off, bind);
+    let masked = blend_additive(&bind, &top, 1.0, &[0.0; 4], &bind);
+    assert_eq!(masked, bind);
+    // Partial weight interpolates the delta (halfway rotation on the arm).
+    let half = blend_additive(&bind, &top, 0.5, &[1.0; 4], &bind);
+    let arm = half.bones[2].rotation;
+    let between = Quat::IDENTITY.slerp(top.bones[2].rotation, 0.5);
+    assert!(
+        arm.dot(between).abs() > 1.0 - 1e-5,
+        "{arm:?} vs {between:?}"
+    );
+}
+
+#[test]
+fn clip_events_fire_once_per_crossing() {
+    let skeleton = skeleton();
+    let mut stepped = travel("stepper", 2.0);
+    stepped.events = vec![
+        crate::ClipEvent {
+            time: 0.25,
+            name: "step_a".into(),
+        },
+        crate::ClipEvent {
+            time: 0.75,
+            name: "step_b".into(),
+        },
+    ];
+    let clips = vec![stepped];
+    let graph = AnimGraph {
+        root_bone: None,
+        layers: vec![LayerDef {
+            states: vec![StateDef::new("go", Motion::Clip(0))],
+            transitions: vec![],
+            entry: 0,
+            weight: 1.0,
+            mask: None,
+            blend: LayerBlend::Replace,
+        }],
+    };
+    let mut player = GraphPlayer::new(graph, &skeleton);
+    let steps = |out: &GraphOutput| -> Vec<String> {
+        out.events
+            .iter()
+            .filter(|e| e.starts_with("step_"))
+            .cloned()
+            .collect()
+    };
+    // Zero dt crosses nothing.
+    let out = player.update(0.0, &skeleton, &clips);
+    assert!(steps(&out).is_empty(), "{:?}", out.events);
+    // 0 -> 0.5 crosses step_a only.
+    let out = player.update(0.5, &skeleton, &clips);
+    assert_eq!(steps(&out), ["step_a"]);
+    // 0.5 -> wrap -> 0.0 crosses step_b, then wraps without refiring step_a.
+    let out = player.update(0.5, &skeleton, &clips);
+    assert_eq!(steps(&out), ["step_b"]);
 }

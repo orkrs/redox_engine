@@ -201,6 +201,17 @@ impl Keyframe {
     }
 }
 
+/// A named moment inside a clip (F7-04), e.g. a footstep at a key time.
+/// Playback crossing `time` emits `name` to gameplay (graph `events` /
+/// `Animator::drain_events`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEvent {
+    /// Time in seconds from the start of the clip.
+    pub time: f32,
+    /// Event name delivered to gameplay.
+    pub name: String,
+}
+
 /// Keyframed animation of a skeleton.
 #[derive(Clone, Debug, Default)]
 pub struct AnimationClip {
@@ -213,6 +224,8 @@ pub struct AnimationClip {
     /// Keyframes of the morph weights (one value per target) sorted by time; empty = the clip
     /// does not animate morphs.
     pub morph_weights: Vec<(f32, Vec<f32>)>,
+    /// Named moments emitted while playing (F7-04), in authored order.
+    pub events: Vec<ClipEvent>,
 }
 
 impl AnimationClip {
@@ -273,6 +286,41 @@ fn padded(values: &[f32], count: usize) -> Vec<f32> {
     (0..count)
         .map(|i| values.get(i).copied().unwrap_or(0.0))
         .collect()
+}
+
+/// Pushes the names of `clip` events crossed by a playback move from time
+/// `from` to time `to` (seconds) into `out` (F7-04). Crossing is
+/// `(from, to]`; when `wrapped`, the move continues at clip start, adding
+/// `(duration, …]` then `[0, to]` segments in playback order. Backward
+/// moves (`to < from` without wrap) emit nothing (v1: forward only).
+pub(crate) fn crossed_clip_events(
+    clip: &AnimationClip,
+    from: f32,
+    to: f32,
+    wrapped: bool,
+    out: &mut Vec<String>,
+) {
+    if clip.events.is_empty() || clip.duration <= f32::EPSILON {
+        return;
+    }
+    if wrapped {
+        for event in &clip.events {
+            if event.time > from && event.time <= clip.duration {
+                out.push(event.name.clone());
+            }
+        }
+        for event in &clip.events {
+            if event.time <= to {
+                out.push(event.name.clone());
+            }
+        }
+    } else {
+        for event in &clip.events {
+            if event.time > from && event.time <= to {
+                out.push(event.name.clone());
+            }
+        }
+    }
 }
 
 fn sample_keys(keys: &[Keyframe], t: f32) -> BoneTransform {

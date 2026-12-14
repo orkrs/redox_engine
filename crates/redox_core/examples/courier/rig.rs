@@ -5,7 +5,9 @@
 
 use std::f32::consts::TAU;
 
-use redox_anim::graph::{AnimGraph, Compare, Condition, LayerDef, Motion, StateDef, TransitionDef};
+use redox_anim::graph::{
+    AnimGraph, Compare, Condition, LayerBlend, LayerDef, Motion, StateDef, TransitionDef,
+};
 use redox_anim::{
     AnimationClip, ClipBinding, ClipRole, Keyframe, Skeleton, SkinnedGeometry, SkinnedModel,
     bind_clips,
@@ -208,7 +210,7 @@ fn locomotion(
     swing: f32,
     distance: f32,
 ) -> AnimationClip {
-    make_clip(skeleton, name, duration, None, |bone, phase| {
+    let mut clip = make_clip(skeleton, name, duration, None, |bone, phase| {
         let a = TAU * phase;
         let rot_x = |angle: f32| Quat::from_rotation_x(angle);
         match bone {
@@ -232,7 +234,19 @@ fn locomotion(
             "lower_arm_l" | "lower_arm_r" => (rot_x(-0.5 - 0.3 * swing), Vec3::ZERO),
             _ => (Quat::IDENTITY, Vec3::ZERO),
         }
-    })
+    });
+    // F7-04: footstep events at quarter-cycle points for gameplay audio.
+    clip.events = vec![
+        redox_anim::ClipEvent {
+            time: duration * 0.25,
+            name: "footstep".into(),
+        },
+        redox_anim::ClipEvent {
+            time: duration * 0.75,
+            name: "footstep".into(),
+        },
+    ];
+    clip
 }
 
 fn idle(skeleton: &Skeleton) -> AnimationClip {
@@ -344,6 +358,7 @@ pub fn graph(binding: &ClipBinding, root_bone: Option<usize>) -> Option<AnimGrap
                 entry: 0,
                 weight: 1.0,
                 mask: None,
+                blend: LayerBlend::Replace,
             },
             LayerDef {
                 states: vec![
@@ -371,6 +386,9 @@ pub fn graph(binding: &ClipBinding, root_bone: Option<usize>) -> Option<AnimGrap
                 entry: 0,
                 weight: 0.0,
                 mask: Some(vec!["upper_arm_r".into()]),
+                // F7-04: the wave adds its delta over the locomotion arm swing
+                // instead of replacing the arm pose.
+                blend: LayerBlend::Additive,
             },
         ],
     };

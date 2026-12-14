@@ -26,6 +26,6 @@ pub use graph_binding::{
 pub use ik::{apply_two_bone_ik, solve_two_bone_ik};
 pub use inertialization::{InertialBoneDiff, Inertializer};
 pub use skeleton::{
-    AnimationClip, Bone, BoneTransform, Keyframe, LocalPose, Pose, Skeleton, SkinnedMesh,
+    AnimationClip, Bone, BoneTransform, ClipEvent, Keyframe, LocalPose, Pose, Skeleton, SkinnedMesh,
 };
 pub use skinning::{MorphTarget, SkinnedGeometry};

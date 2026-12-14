@@ -60,6 +60,11 @@ pub enum BindingError {
         /// The offending clip index.
         index: usize,
     },
+    /// A blend-space grid's clip count does not match `xs.len() * ys.len()`.
+    BlendSpaceGridSize {
+        /// Name of the state carrying the malformed grid.
+        state: String,
+    },
 }
 
 /// Matches each role to a clip of the model and returns all unmatched required roles at once.
@@ -141,6 +146,14 @@ pub fn validate_binding(
                 Motion::Blend1D { entries, .. } => {
                     entries.iter().map(|(_, index)| *index).collect()
                 }
+                Motion::BlendSpace2D { xs, ys, clips, .. } => {
+                    if clips.len() != xs.len() * ys.len() {
+                        errors.push(BindingError::BlendSpaceGridSize {
+                            state: state.name.clone(),
+                        });
+                    }
+                    clips.clone()
+                }
             };
             for index in indices.into_iter().filter(|index| *index >= clips_len) {
                 errors.push(BindingError::ClipIndexOutOfRange {
@@ -165,6 +178,7 @@ pub fn validate_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::LayerBlend;
     use crate::{AnimationClip, LayerDef, StateDef};
     use redox_math::Mat4;
 
@@ -212,6 +226,7 @@ mod tests {
                 entry: 0,
                 weight: 1.0,
                 mask,
+                blend: LayerBlend::Replace,
             }],
             root_bone: None,
         }

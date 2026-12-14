@@ -91,6 +91,33 @@ pub enum Motion {
         /// `(threshold, clip index)` pairs, ascending.
         entries: Vec<(f32, usize)>,
     },
+    /// Clips mixed bilinearly over two float parameters (F7-03): direction
+    /// (x, typically -1..1) by speed (y, typically 0..1).
+    BlendSpace2D {
+        /// Parameter for the horizontal axis.
+        x_param: String,
+        /// Parameter for the vertical axis.
+        y_param: String,
+        /// Ascending x coordinates of the grid columns.
+        xs: Vec<f32>,
+        /// Ascending y coordinates of the grid rows.
+        ys: Vec<f32>,
+        /// Clip indices in row-major `[iy][ix]` order; length is
+        /// `xs.len() * ys.len()` (validated, missing entries bind-pose).
+        clips: Vec<usize>,
+    },
+}
+
+/// How a layer combines with the accumulated pose below it (F7-04).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerBlend {
+    /// Absolute pose lerp towards the layer pose (the historical behavior).
+    #[default]
+    Replace,
+    /// Delta over the bind pose added on top: at weight 1 on a bind-pose
+    /// base the result is exactly the layer pose, and removing the layer
+    /// returns the base untouched (no drift accumulation).
+    Additive,
 }
 
 /// Comparison used by a float condition.
@@ -189,6 +216,9 @@ pub struct LayerDef {
     pub weight: f32,
     /// Bone names (with their children) the layer drives; `None` = the whole skeleton.
     pub mask: Option<Vec<String>>,
+    /// How this layer combines with the accumulation below (F7-04).
+    #[serde(default)]
+    pub blend: LayerBlend,
 }
 
 /// A complete graph. Layer 0 is the base layer and the only one that produces root motion.
@@ -242,6 +272,8 @@ pub struct GraphPlayer {
     pub params: Params,
     layers: Vec<LayerState>,
     events: Vec<String>,
+    /// Bind pose cached at construction, the additive layers' reference (F7-04).
+    bind_pose: LocalPose,
 }
 
 fn motion_duration(motion: &Motion, params: &Params, clips: &[AnimationClip]) -> f32 {
@@ -252,7 +284,64 @@ fn motion_duration(motion: &Motion, params: &Params, clips: &[AnimationClip]) ->
             let (a, b, t) = blend_pair(entries, params.float(param));
             clip_len(a) + (clip_len(b) - clip_len(a)) * t
         }
+        Motion::BlendSpace2D {
+            x_param,
+            y_param,
+            xs,
+            ys,
+            clips: grid,
+        } => {
+            let corners =
+                blend_space_corners(xs, ys, grid, params.float(x_param), params.float(y_param));
+            corners.iter().map(|(index, w)| clip_len(*index) * w).sum()
+        }
     }
+}
+
+/// Segment `(index_lo, index_hi, t)` of `value` over ascending `axis`
+/// coordinates (clamped at both ends), for blend-space sampling.
+fn axis_segment(axis: &[f32], value: f32) -> (usize, usize, f32) {
+    match axis.len() {
+        0 | 1 => (0, 0, 0.0),
+        _ => {
+            let next = axis.partition_point(|x| *x <= value);
+            if next == 0 {
+                (0, 0, 0.0)
+            } else if next >= axis.len() {
+                let last = axis.len() - 1;
+                (last, last, 0.0)
+            } else {
+                let t0 = axis[next - 1];
+                let t1 = axis[next];
+                (
+                    next - 1,
+                    next,
+                    ((value - t0) / (t1 - t0).max(f32::EPSILON)).clamp(0.0, 1.0),
+                )
+            }
+        }
+    }
+}
+
+/// Bilinear corners of a blend space: `[(clip index, weight); 4]` in
+/// `(x0,y0), (x1,y0), (x0,y1), (x1,y1)` order. Out-of-grid entries read as
+/// `usize::MAX` (bind pose via `sample_clip`'s fallback).
+fn blend_space_corners(
+    xs: &[f32],
+    ys: &[f32],
+    grid: &[usize],
+    x: f32,
+    y: f32,
+) -> [(usize, f32); 4] {
+    let (x0, x1, u) = axis_segment(xs, x);
+    let (y0, y1, v) = axis_segment(ys, y);
+    let at = |ix: usize, iy: usize| grid.get(iy * xs.len() + ix).copied().unwrap_or(usize::MAX);
+    [
+        (at(x0, y0), (1.0 - u) * (1.0 - v)),
+        (at(x1, y0), u * (1.0 - v)),
+        (at(x0, y1), (1.0 - u) * v),
+        (at(x1, y1), u * v),
+    ]
 }
 
 /// The two clips around `value` and the weight of the second.
@@ -310,6 +399,46 @@ fn sample_motion(
                 pose_a
             } else {
                 pose_a.blend(&sample_clip(clips, b, skeleton, phase, looping), t)
+            }
+        }
+        Motion::BlendSpace2D {
+            x_param,
+            y_param,
+            xs,
+            ys,
+            clips: grid,
+        } => {
+            let corners =
+                blend_space_corners(xs, ys, grid, params.float(x_param), params.float(y_param));
+            // Bilinear via nested blends (slerp chain): bottom row, top row, then across.
+            let blend2 = |a: usize, b: usize, t: f32| {
+                let pose_a = sample_clip(clips, a, skeleton, phase, looping);
+                if t <= 0.0 || a == b {
+                    pose_a
+                } else {
+                    pose_a.blend(&sample_clip(clips, b, skeleton, phase, looping), t)
+                }
+            };
+            let (_c00, w00) = corners[0];
+            let (_c10, w10) = corners[1];
+            let (_c01, w01) = corners[2];
+            let (_c11, _w11) = corners[3];
+            let u = if w00 + w10 > f32::EPSILON {
+                w10 / (w00 + w10)
+            } else {
+                0.0
+            };
+            let v = if w00 + w01 > f32::EPSILON {
+                w01 / (w00 + w01)
+            } else {
+                0.0
+            };
+            let bottom = blend2(corners[0].0, corners[1].0, u);
+            let top = blend2(corners[2].0, corners[3].0, u);
+            if v <= 0.0 || (corners[2].0 == corners[0].0 && corners[3].0 == corners[1].0) {
+                bottom
+            } else {
+                bottom.blend(&top, v)
             }
         }
     }
@@ -378,6 +507,7 @@ impl GraphPlayer {
             params: Params::default(),
             layers,
             events,
+            bind_pose: skeleton.bind_local_pose(),
         }
     }
 
@@ -419,6 +549,13 @@ impl GraphPlayer {
             let def = &self.graph.layers[index];
             result = Some(match result {
                 None => pose,
+                Some(base) if def.blend == LayerBlend::Additive => blend_additive(
+                    &base,
+                    &pose,
+                    def.weight,
+                    &self.layers[index].bone_weights,
+                    &self.bind_pose,
+                ),
                 Some(base) => {
                     blend_masked(&base, &pose, def.weight, &self.layers[index].bone_weights)
                 }
@@ -475,6 +612,19 @@ impl GraphPlayer {
         let from_phase = state.phase;
         let (new_phase, wrapped) = advance(current_def, from_phase);
         state.phase = new_phase;
+        // F7-04: clip events crossed this advance (Clip motions only in v1).
+        if let Motion::Clip(clip_index) = &current_def.motion
+            && let Some(clip) = clips.get(*clip_index)
+        {
+            let duration = clip.duration;
+            crate::skeleton::crossed_clip_events(
+                clip,
+                from_phase * duration,
+                new_phase * duration,
+                wrapped,
+                events,
+            );
+        }
         let mut delta = root.map_or(Vec3::ZERO, |r| {
             root_delta(
                 current_def,
@@ -506,6 +656,18 @@ impl GraphPlayer {
         let target_from = fade.to_phase;
         let (target_phase, target_wrapped) = advance(target_def, target_from);
         fade.to_phase = target_phase;
+        if let Motion::Clip(clip_index) = &target_def.motion
+            && let Some(clip) = clips.get(*clip_index)
+        {
+            let duration = clip.duration;
+            crate::skeleton::crossed_clip_events(
+                clip,
+                target_from * duration,
+                target_phase * duration,
+                target_wrapped,
+                events,
+            );
+        }
         fade.elapsed += dt;
         let weight = if fade.duration <= f32::EPSILON {
             1.0
@@ -626,6 +788,53 @@ fn blend_masked(base: &LocalPose, top: &LocalPose, weight: f32, mask: &[f32]) ->
             match top.bones.get(i) {
                 Some(t) if w > 0.0 => b.lerp(*t, w),
                 _ => *b,
+            }
+        })
+        .collect();
+    LocalPose { bones }
+}
+
+/// Additive composition (F7-04): the layer pose contributes its delta over
+/// the bind pose on top of `base`. At weight 1 with `base == bind` the
+/// result is exactly `top`; at weight 0 or outside the mask it is exactly
+/// `base` (removing the layer cannot drift the base pose).
+fn blend_additive(
+    base: &LocalPose,
+    top: &LocalPose,
+    weight: f32,
+    mask: &[f32],
+    bind: &LocalPose,
+) -> LocalPose {
+    use redox_math::Quat;
+    let bones = base
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let w = weight.clamp(0.0, 1.0) * mask.get(i).copied().unwrap_or(1.0);
+            let (t, bind_bone) = match (top.bones.get(i), bind.bones.get(i)) {
+                (Some(t), Some(bind_bone)) if w > 0.0 => (t, bind_bone),
+                _ => return *b,
+            };
+            let translation = b.translation + (t.translation - bind_bone.translation) * w;
+            let delta_q = bind_bone.rotation.inverse() * t.rotation;
+            let rotation = b.rotation * Quat::IDENTITY.slerp(delta_q, w);
+            let scale_component = |base_s: f32, top_s: f32, bind_s: f32| {
+                let ratio = if bind_s.abs() > 1e-9 {
+                    top_s / bind_s
+                } else {
+                    1.0
+                };
+                base_s * (1.0 + (ratio - 1.0) * w)
+            };
+            crate::BoneTransform {
+                translation,
+                rotation,
+                scale: Vec3::new(
+                    scale_component(b.scale.x, t.scale.x, bind_bone.scale.x),
+                    scale_component(b.scale.y, t.scale.y, bind_bone.scale.y),
+                    scale_component(b.scale.z, t.scale.z, bind_bone.scale.z),
+                ),
             }
         })
         .collect();
