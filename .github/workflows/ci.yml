@@ -190,11 +190,10 @@ jobs:
         env:
           REDOX_REQUIRE_COINS_WASM: "1"
 
-  # Known red (run 47487900574): advisories failed on RustSec entries in the
-  # optional wasmtime/Cranelift stack. See README Known limitations.
+  # F6-04: deny is green again (url/serde_json bumped past their advisories,
+  # stale ignores removed; ADR 0013 — wasmi stays the default backend).
   deny:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
