@@ -179,18 +179,13 @@ impl VGSystem {
             u64::from(vertex_base) * std::mem::size_of::<CompressedVertex>() as u64,
             bytemuck::cast_slice(&compressed),
         );
-        // The cluster builder emits triangles clockwise as the visibility pass sees them (its
-        // pipeline culls back faces, counter-clockwise front): flip each triangle on upload, or
-        // the surface that faces the camera is culled and the far side shows through.
-        let facing: Vec<u32> = asset
-            .indices
-            .chunks_exact(3)
-            .flat_map(|t| [t[0], t[2], t[1]])
-            .collect();
+        // The cluster builder preserves the source winding (counter-clockwise seen from
+        // outside), exactly like the classic VG path: upload as-is. Flipping here culled
+        // every near face and shaded the far side instead (the ground showed bottom normals).
         queue.write_buffer(
             &self.index_buffer,
             u64::from(index_base) * std::mem::size_of::<u32>() as u64,
-            bytemuck::cast_slice(&facing),
+            bytemuck::cast_slice(&asset.indices),
         );
         self.vertex_watermark += vert_needed as u32;
         self.index_watermark += idx_needed as u32;
@@ -424,16 +419,11 @@ impl VGSystem {
             vertex_dest,
             bytemuck::cast_slice(&compressed),
         );
-        let facing: Vec<u32> = page
-            .indices
-            .chunks_exact(3)
-            .flat_map(|t| [t[0], t[2], t[1]])
-            .collect();
         let index_dest = (self.dag.pool_index_base + slot * self.dag.slot_indices) as u64 * 4;
         queue.write_buffer(
             &self.index_buffer,
             index_dest,
-            bytemuck::cast_slice(&facing),
+            bytemuck::cast_slice(&page.indices),
         );
 
         let mut records: Vec<(u32, crate::virtual_geometry::dag::DagClusterGpu)> = Vec::new();

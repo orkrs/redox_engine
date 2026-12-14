@@ -115,6 +115,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (scene_z <= 0.0) {
         return color;
     }
+    // No prepass surface here (sky or VG-only pixel: the classic prepass never
+    // wrote this texel, so its normal is empty/far). Reflecting from it smears
+    // mirrored images (e.g. a fox-shaped ghost) over VG geometry.
+    if (scene_z >= NORMAL_DEPTH_RANGE * 0.999 || dot(nd.rgb, nd.rgb) < 0.25) {
+        return color;
+    }
     let n = normalize((ssr.view * vec4<f32>(normalize(nd.xyz), 0.0)).xyz);
 
     // View-space position of this pixel: the far-plane point in its direction, scaled so

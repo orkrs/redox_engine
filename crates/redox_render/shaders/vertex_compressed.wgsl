@@ -9,10 +9,15 @@ struct CompressedVertIn {
 
 fn oct_decode(o: vec2<f32>) -> vec3<f32> {
     // VertexFormat::Snorm8x2 already expands to [-1, 1] in the VS input.
+    // Inverse of the CPU encoder (mesh::compress::oct_encode_f32): outside the
+    // diamond |x|+|z| <= 1 the folded southern hemisphere is unfolded by
+    // assignment, not by adding the overflow (which rotated downward normals).
     var n = vec3<f32>(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
-    let t = max(-n.y, 0.0);
-    n.x += select(-t, t, o.x >= 0.0);
-    n.z += select(-t, t, o.y >= 0.0);
+    if (n.y < 0.0) {
+        n.x = (1.0 - abs(o.y)) * select(-1.0, 1.0, o.x >= 0.0);
+        n.z = (1.0 - abs(o.x)) * select(-1.0, 1.0, o.y >= 0.0);
+        n.y = -(1.0 - abs(n.x) - abs(n.z));
+    }
     return normalize(n);
 }
 

@@ -462,8 +462,134 @@ fn shadow_sample_dither(clip_xy: vec2<f32>) -> f32 {
     return fract(noise + f32(shader_debug.frame_index % 16u) * 0.61803398875);
 }
 
-/// Directional shadow factor: VSM clipmap only (`soft_shadows == 2`), otherwise lit.
-fn get_dir_shadow(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
+const SDF_CONE_APERTURE: f32 = 0.25;
+const SDF_MAX_CONE_STEPS: u32 = 32u;
+const SDF_ATLAS_EXTENT: f32 = 128.0;
+
+fn sdf_load_atlas(coord: vec3<i32>) -> f32 {
+    let c = clamp(coord, vec3<i32>(0), vec3<i32>(i32(SDF_ATLAS_EXTENT) - 1));
+    // R32Float is non-filterable — use textureLoad (NonFiltering sampler on binding 28).
+    return textureLoad(t_sdf_bricks, c, 0).r;
+}
+
+fn sdf_sample_page(page: SdfBrickPageGpu, p: vec3<f32>) -> f32 {
+    let span = page.world_max.xyz - page.world_min.xyz;
+    let local = (p - page.world_min.xyz) / max(span, vec3<f32>(1.0e-6));
+    if (any(local < vec3<f32>(0.0)) || any(local > vec3<f32>(1.0))) {
+        return 1.0e9;
+    }
+    let res = page.atlas_origin_res.w;
+    let origin = page.atlas_origin_res.xyz;
+    let grid = origin + local * res - vec3<f32>(0.5);
+    let base = floor(grid);
+    let f = grid - base;
+    let b = vec3<i32>(base);
+    var accum = 0.0;
+    for (var z = 0; z < 2; z = z + 1) {
+        for (var y = 0; y < 2; y = y + 1) {
+            for (var x = 0; x < 2; x = x + 1) {
+                let w = select(f.x, 1.0 - f.x, x == 0)
+                    * select(f.y, 1.0 - f.y, y == 0)
+                    * select(f.z, 1.0 - f.z, z == 0);
+                accum = accum + sdf_load_atlas(b + vec3<i32>(x, y, z)) * w;
+            }
+        }
+    }
+    return accum;
+}
+
+fn sdf_aabb(p: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> f32 {
+    let c = (bmin + bmax) * 0.5;
+    let h = (bmax - bmin) * 0.5;
+    let q = abs(p - c) - h;
+    return length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+fn sdf_sample_world(p: vec3<f32>) -> f32 {
+    let count = sdf_scene.atlas_dims.x;
+    if (count == 0u) {
+        return 1.0e9;
+    }
+    if (count == 1u) {
+        // Single-brick atlases (the Courier level): outside the brick is open sky.
+        // Returning the AABB distance here made every sun ray "hit" the page
+        // boundary (sd -> 0) and self-occlude.
+        let page = sdf_scene.pages[0];
+        if (sdf_aabb(p, page.world_min.xyz, page.world_max.xyz) > 0.0) {
+            return 1.0e9;
+        }
+        return sdf_sample_page(page, p);
+    }
+    var best = 1.0e9;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let page = sdf_scene.pages[i];
+        let d_box = sdf_aabb(p, page.world_min.xyz, page.world_max.xyz);
+        if (d_box <= 0.0) {
+            best = min(best, sdf_sample_page(page, p));
+        } else {
+            // Conservative step toward this brick so traces cannot skip pages.
+            best = min(best, d_box);
+        }
+    }
+    return best;
+}
+
+fn sdf_trace_shadow(world_pos: vec3<f32>, light_dir: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
+    if (sdf_scene.atlas_dims.x == 0u) {
+        return vec2<f32>(1.0, 1.0e9);
+    }
+    let texel = sdf_scene.world_bounds_max_texel.w;
+    // Keep bias modest — stacked 2×texel normal + light push caused peter-panning.
+    let bias = 0.75 * texel;
+    let origin = world_pos + normal * bias;
+    let dir = normalize(light_dir);
+    let max_dist = length(sdf_scene.world_bounds_max_texel.xyz - sdf_scene.world_bounds_min.xyz);
+    let half_tan = tan(0.5 * SDF_CONE_APERTURE);
+    let t_min = max(0.5 * texel, 1.0e-4);
+    var visibility = 1.0;
+    var contact_dist = max_dist;
+    var min_sd = 1.0e9;
+    var t = t_min;
+    for (var step = 0u; step < SDF_MAX_CONE_STEPS; step = step + 1u) {
+        if (t >= max_dist) {
+            break;
+        }
+        let p = origin + dir * t;
+        let sd = sdf_sample_world(p);
+        min_sd = min(min_sd, sd);
+        let r = half_tan * t;
+        let occ = select(
+            clamp((r - sd) / max(r, 1.0e-6), 0.0, 1.0),
+            1.0,
+            sd <= 0.0,
+        );
+        let dt = select(
+            clamp(abs(sd), t_min, max(r, t_min)),
+            t_min,
+            sd > 0.0,
+        );
+        let cov = min(dt / max(r, t_min), 1.0);
+        let prev_vis = visibility;
+        visibility = visibility * (1.0 - occ * cov);
+        if (visibility < prev_vis && contact_dist > t) {
+            contact_dist = t;
+        }
+        if (visibility < 1.0e-3) {
+            break;
+        }
+        t = t + dt;
+    }
+    if (contact_dist >= max_dist) {
+        contact_dist = max(min_sd, 0.0);
+    }
+    return vec2<f32>(clamp(visibility, 0.0, 1.0), contact_dist);
+}
+
+/// Directional shadow factor, mirroring pbr.wgsl's ray-march branch: the screen-space
+/// VSM result is NOT used here because the screen trace runs before this pass on the
+/// classic-only prepass depth (no VG pixels in it), so its texels under VG surfaces
+/// hold the sky/background value. The clipmap ray march reads real geometry.
+fn get_dir_shadow(world_pos: vec3<f32>, normal: vec3<f32>, _fb_pos: vec2<f32>) -> f32 {
     if (light_u.soft_shadows != 2u) {
         return 1.0;
     }
@@ -654,7 +780,7 @@ fn vsm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>) -> 
     if (lk0.valid > 0.5) {
         // Stronger receiver offset on surfaces facing the light (flat-top acne).
         let n_dot_l = max(dot(normalize(normal), f), 0.0);
-        let push = lk0.texel_world * mix(0.25, 0.85, n_dot_l);
+        let push = lk0.texel_world * mix(0.6, 1.5, n_dot_l);
         origin = world_pos + normalize(normal) * push;
     }
 
@@ -688,10 +814,10 @@ fn vsm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>) -> 
             let contact = clamp(1.0 - dist / max(lk.texel_world * 16.0, 1e-4), 0.0, 1.0);
             // Extra bias for near-perpendicular receivers (flat faces → zebra acne).
             let face_on = max(dot(normalize(normal), f), 0.0);
-            let bias_ndc = lk.texel_world * (0.35 + 0.55 * slope + 0.9 * face_on)
+            let bias_ndc = lk.texel_world * (0.45 + 0.60 * slope + 1.0 * face_on)
                 * mix(1.0, 0.45, contact) / lk.z_world_per_ndc;
             // Minimum radius of 2 texels so texel stair-steps blend.
-            let spread = clamp(dist * tan_source / max(lk.texel_world, 1e-4), 2.0, 4.0);
+            let spread = clamp(dist * tan_source / max(lk.texel_world, 1e-4), 2.0, 8.0);
 
             let lit = vsm_pcf_lit(lk, bias_ndc, spread);
             let occ = 1.0 - lit;
@@ -951,7 +1077,7 @@ fn fs_main(in: FsInput) -> @location(0) vec4<f32> {
         return vec4<f32>(color_val, color_val * 0.5, 0.0, 1.0);
     } else if (shader_debug.debug_viz_mode == 2u) {
         let view_z = -(camera.view * vec4<f32>(world_pos, 1.0)).z;
-        let s = get_dir_shadow(world_pos, n);
+        let s = get_dir_shadow(world_pos, n, in.fb_pos.xy);
         return vec4<f32>(s, s, s, 1.0);
     }
 
@@ -963,7 +1089,13 @@ fn fs_main(in: FsInput) -> @location(0) vec4<f32> {
         let l = normalize(light_u.dir_direction.xyz);
         let n_dot_l = max(dot(n, l), 0.0);
         let view_z = -(camera.view * vec4<f32>(world_pos, 1.0)).z;
-        shadow = get_dir_shadow(world_pos, n);
+        let dir_shadow = get_dir_shadow(world_pos, n, in.fb_pos.xy);
+        let sdf_result = sdf_trace_shadow(world_pos, l, n);
+        // pbr parity blend: SDF cone for near contact, clipmap ray march elsewhere
+        // (carries dynamic casters fox/coins; the screen-space VSM texture is not
+        // used because VG pixels are absent from its classic-only prepass).
+        let blend = smoothstep(0.0, 0.3, sdf_result.y);
+        shadow = mix(sdf_result.x, dir_shadow, blend);
         if (n_dot_l > 0.0) {
             let radiance = light_u.dir_color.rgb * light_u.dir_color.w;
             lo += eval_substrate_lit(mat, n, v, l, albedo, metallic, lobe_r) * radiance * shadow;
@@ -1028,8 +1160,11 @@ fn fs_main(in: FsInput) -> @location(0) vec4<f32> {
     let diffuse_ibl = irradiance * albedo;
     let specular_ibl = prefiltered_color * (kS_ibl * env_brdf.x + env_brdf.y);
 
-    // Without GTAO the target holds nothing usable (zero or garbage): occlusion is off then, as in pbr.wgsl.
-    let ao = select(textureSample(t_ssao, s_ssao, sample_uv).r, 1.0, shader_debug.gtao_enabled == 0u);
+    // GTAO runs on the classic-only prepass: VG texels have no GBuffer surface
+    // there, so its AO around classic occluders (the fox) is garbage — a dark
+    // fox-shaped halo on VG cubes. VG surfaces get contact grounding from the
+    // SDF term instead; AO stays off for them.
+    let ao = 1.0;
 
     let ambient_factor = light_u.ambient.w;
 

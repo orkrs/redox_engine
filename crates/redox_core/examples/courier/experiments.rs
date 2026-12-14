@@ -17,11 +17,13 @@ pub struct ExperimentFlags {
 }
 
 impl ExperimentFlags {
-    /// Parses `--tsr`, `--tsr-scale <f32>`, `--vg` and `REDOX_TSR_SCALE` (implies TSR).
+    /// Parses `--tsr-scale <f32>` and `REDOX_TSR_SCALE` (implies TSR). TSR and VG are on by
+    /// default; `--no-tsr` / `--no-vg` opt out (`--tsr` / `--vg` are still accepted).
     pub fn from_args() -> Self {
         let args: Vec<String> = std::env::args().collect();
-        let tsr = args.iter().any(|a| a == "--tsr");
-        let mut tsr_scale = 0.67_f32;
+        let tsr = !args.iter().any(|a| a == "--no-tsr");
+        let vg_world = !args.iter().any(|a| a == "--no-vg");
+        let mut tsr_scale = 0.85_f32;
         for (i, a) in args.iter().enumerate() {
             if a == "--tsr-scale" {
                 if let Some(v) = args.get(i + 1) {
@@ -36,14 +38,14 @@ impl ExperimentFlags {
                 return Self {
                     tsr: true,
                     tsr_scale: s,
-                    vg_world: args.iter().any(|a| a == "--vg"),
+                    vg_world,
                 };
             }
         }
         Self {
             tsr,
             tsr_scale,
-            vg_world: args.iter().any(|a| a == "--vg"),
+            vg_world,
         }
     }
 }
@@ -156,11 +158,13 @@ pub fn maybe_log_vg_stats(ctx: &RenderContext, frame: u64) {
         if let Some(vg) = ctx.vg_system.as_ref() {
             let s = vg.stats();
             log::info!(
-                "VG stats: instances={} visible_tris={} meshlets={}/{}",
+                "VG stats: instances={} visible_tris={} meshlets={}/{} dag_instances={} dag_draws={}",
                 s.active_instances,
                 s.visible_triangles,
                 s.visible_meshlets,
                 s.total_meshlets,
+                vg.dag_instance_count(),
+                vg.dag_draw_count(),
             );
         }
     }

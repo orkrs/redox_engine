@@ -4469,6 +4469,7 @@ dependencies = [
  "image",
  "ktx2",
  "pollster 1.0.1",
+ "redox_anim",
  "redox_asset",
  "redox_audio",
  "redox_editor_assets",

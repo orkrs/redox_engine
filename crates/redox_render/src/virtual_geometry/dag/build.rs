@@ -31,12 +31,17 @@ const SPHERE_MARGIN_REL: f32 = 1e-5;
 /// Position-based welding: `weld[i]` is the canonical (first) vertex with the same position.
 /// `-0.0` and `+0.0` are the same position.
 pub fn weld_positions(vertices: &[Vertex]) -> Vec<u32> {
-    let mut seen: HashMap<[u32; 3], u32> = HashMap::with_capacity(vertices.len());
+    // The key includes the normal: welded indices reference the representative's
+    // original vertex, so hard edges (same position, different face normals —
+    // a box corner) must not weld across faces or the shaded normal is wrong.
+    let mut seen: HashMap<[u32; 6], u32> = HashMap::with_capacity(vertices.len());
     vertices
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let key = v.position.map(canonical_bits);
+            let mut key = [0u32; 6];
+            key[..3].copy_from_slice(&v.position.map(canonical_bits));
+            key[3..].copy_from_slice(&v.normal.map(canonical_bits));
             *seen.entry(key).or_insert(i as u32)
         })
         .collect()

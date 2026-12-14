@@ -160,8 +160,12 @@ impl Scene {
     ) -> Self {
         let cube = r.upload_mesh(&primitive::create_cube());
         let coin_mesh = r.upload_mesh(&primitive::create_sphere(0.25, 18));
-        let solid_ground = r.add_material(Material::solid(Vec3::new(0.30, 0.42, 0.28)));
-        let solid_crate = r.add_material(Material::solid(Vec3::new(0.55, 0.38, 0.22)));
+        let mut solid_ground_mat = Material::solid(Vec3::new(0.30, 0.42, 0.28));
+        solid_ground_mat.roughness = 0.9;
+        let solid_ground = r.add_material(solid_ground_mat);
+        let mut solid_crate_mat = Material::solid(Vec3::new(0.55, 0.38, 0.22));
+        solid_crate_mat.roughness = 0.9;
+        let solid_crate = r.add_material(solid_crate_mat);
         let mut gold = Material::solid(Vec3::new(1.0, 0.75, 0.2));
         gold.metallic = 0.9;
         gold.roughness = 0.25;
@@ -455,6 +459,27 @@ fn main() {
     sounds::register_all(&mut audio);
     let mut settings = Settings::load(&saves);
     apply_settings(&settings, &mut ctx, &mut audio);
+    // Autonomous-control hook: REDOX_VIZ=shadow|sources|cluster|normal|roughness|depth|albedo|gi|givis
+    // selects the shader debug view at startup (same modes as the editor shading menu).
+    if let Ok(raw) = std::env::var("REDOX_VIZ") {
+        use redox_render::context::ShaderDebugVizMode;
+        let mode = match raw.trim().to_ascii_lowercase().as_str() {
+            "cluster" => Some(ShaderDebugVizMode::ClusterIndex),
+            "shadow" => Some(ShaderDebugVizMode::ShadowValue),
+            "sources" => Some(ShaderDebugVizMode::ShadowSources),
+            "gi" => Some(ShaderDebugVizMode::GiIrradiance),
+            "givis" => Some(ShaderDebugVizMode::GiVisibility),
+            "normal" => Some(ShaderDebugVizMode::WorldNormal),
+            "roughness" => Some(ShaderDebugVizMode::Roughness),
+            "depth" => Some(ShaderDebugVizMode::ViewDepth),
+            "albedo" => Some(ShaderDebugVizMode::UnlitAlbedo),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            ctx.update_shader_debug_buffer(mode);
+            log::info!("REDOX_VIZ: {raw} -> {mode:?}");
+        }
+    }
     let mut settings_menu = SettingsMenu::new();
     let cues = CueLibrary::parse(sounds::CUES).expect("valid cue table");
     let mut selector = CueSelector::new();

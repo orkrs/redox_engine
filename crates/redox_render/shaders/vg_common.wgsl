@@ -67,9 +67,19 @@ fn test_hiz_occlusion(center: vec3<f32>, radius: f32, view_proj: mat4x4<f32>) ->
         }
     }
 
+    // A sphere containing the camera can never be hidden by scene depth: its
+    // nearest surface point lies at/behind the camera plane and projects
+    // inverted. Giant scaled instances (the Courier ground slab) hit this.
+    if (radius >= length(cull_params.camera_pos.xyz - center)) {
+        return true;
+    }
+
     let to_cam = normalize(cull_params.camera_pos.xyz - center);
     let nearest = center + to_cam * radius;
     let nearest_clip = view_proj * vec4<f32>(nearest, 1.0);
+    if (nearest_clip.w <= 0.0) {
+        return true;
+    }
     let nearest_ndc_z = nearest_clip.z / nearest_clip.w;
     return nearest_ndc_z <= max_hiz + 0.002;
 }

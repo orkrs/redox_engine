@@ -512,8 +512,8 @@ fn sdf_trace_shadow(world_pos: vec3<f32>, light_dir: vec3<f32>, normal: vec3<f32
         let r = half_tan * t;
         let occ = select(
             clamp((r - sd) / max(r, 1.0e-6), 0.0, 1.0),
-            select(1.0, 0.0, sd <= 0.0),
-            r > 1.0e-6,
+            1.0,
+            sd <= 0.0,
         );
         let dt = select(
             clamp(abs(sd), t_min, max(r, t_min)),
