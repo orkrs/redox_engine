@@ -25,6 +25,22 @@ The cursor sampler is bitwise-identical to `sample` (determinism test in
 headroom is the HashMap-by-name track lookup, which needs the track-storage
 migration planned with F7-07's format.
 
+## F7-07: offline clip optimization (`bake-clips`, 2026-12-14)
+
+`redox_cook bake-clips assets/foxrun/Fox.glb <out>` (tolerance 1.0 mm,
+12 quat bits): greedy key decimation under world-space error, then `.rclip`
+v1 quantization. Input bytes estimated at 44 B/key (f32 time+T/R/S).
+
+| Clip | Keys in → out | Bytes est. → `.rclip` | Max world err | px err @2m 1080p |
+|---|---|---|---|---|
+| Survey (idle) | 1660 → 1100 | 73 040 → 11 535 | 0.991 mm | 0.23 |
+| Walk | 360 → 296 | 15 840 → 6 077 | <0.001 mm | 0.00 |
+| Run | 500 → 408 | 22 000 → 6 887 | <0.001 mm | 0.00 |
+
+Walk/Run source keys sit almost exactly on linear segments (error rounds
+to zero at the reported precision); Survey is the binding case at the
+tolerance edge.
+
 Virtual geometry: `cargo bench -p redox_render --bench meshlets` (`build_vg_asset`, default 3-level LOD chain):
 
 | Benchmark | Time |
