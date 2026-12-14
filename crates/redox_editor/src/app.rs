@@ -20,7 +20,7 @@ use redox_editor_ui::{
     egui_to_viewport_coords,
 };
 use redox_editor_viewport::{
-    EditorCamera, GizmoMode, GizmoState, ViewportLinesPass, ViewportShading,
+    EditorCamera, GizmoMode, GizmoSpace, GizmoState, ViewportLinesPass, ViewportShading,
 };
 use redox_math::{Transform, Vec3};
 use redox_physics::PhysicsContext;
@@ -339,8 +339,44 @@ impl EditorApp {
                 self.camera.lock().orbit(dx, dy);
             }
         }
+        // Gizmo hover (F5-09): pick under the pointer when not dragging so the
+        // overlay can highlight the handle about to be grabbed.
+        if self.gizmo.lock().handle.is_none()
+            && let (Some(sel), Some(host), Some(rect)) = (
+                self.core.selection.lock().primary,
+                self.render_host.as_ref(),
+                *self.viewport_rect.lock(),
+            )
+            && let Some((x, y)) = egui_to_viewport_coords(
+                pos,
+                rect,
+                self.window.scale_factor() as f32,
+                host.viewport.size,
+            )
+        {
+            let vp = &host.viewport;
+            let uv =
+                redox_math::Vec2::new(x as f32 / vp.size.0 as f32, y as f32 / vp.size.1 as f32);
+            let cam = self.camera.lock().clone();
+            let (origin, dir) = redox_editor_viewport::gizmo::screen_ray(
+                uv,
+                cam.view_matrix(),
+                cam.proj_matrix(),
+                vp.size,
+            );
+            if let Some(t) = self
+                .core
+                .world
+                .lock()
+                .get_component::<Transform>(sel)
+                .copied()
+            {
+                let mut gizmo = self.gizmo.lock();
+                gizmo.hovered = gizmo.pick_handle(origin, dir, t.translation, t.rotation);
+            }
+        }
         // Gizmo drag
-        if self.gizmo.lock().axis.is_some()
+        if self.gizmo.lock().handle.is_some()
             && let (Some(sel), Some(host), Some(rect), Some(pos)) = (
                 self.core.selection.lock().primary,
                 self.render_host.as_ref(),
@@ -434,6 +470,12 @@ impl EditorApp {
                             {
                                 let forward = cam.forward();
                                 let mut gizmo_guard = self.gizmo.lock();
+                                // The dock's Local toggle is the space source of truth.
+                                gizmo_guard.space = if *self.ui_ctx.local_space.lock() {
+                                    GizmoSpace::Local
+                                } else {
+                                    GizmoSpace::World
+                                };
                                 if gizmo_guard.start_drag(origin, dir, t.translation, t, forward) {
                                     let label = match gizmo_guard.mode {
                                         GizmoMode::Translate => "Move Entity",
@@ -442,12 +484,12 @@ impl EditorApp {
                                     };
                                     self.core.undo.lock().begin(label);
                                     self.ui_ctx
-                                        .log(format!("[INFO] Gizmo drag {:?}", gizmo_guard.axis));
+                                        .log(format!("[INFO] Gizmo drag {:?}", gizmo_guard.handle));
                                 }
                             }
                         }
                     }
-                } else if !pressed && self.gizmo.lock().axis.is_some() {
+                } else if !pressed && self.gizmo.lock().handle.is_some() {
                     self.gizmo.lock().end_drag();
                     self.core.undo.lock().commit();
                     if *self.ui_ctx.surface_snap.lock()

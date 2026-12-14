@@ -12,8 +12,8 @@ use redox_editor_scene::WorldSession;
 use redox_editor_ui::{AssetKind, EditorMeshProxy, OutlinerAction, egui_to_viewport_coords};
 use redox_editor_viewport::{
     ViewportLayout, ViewportLinesPass, ViewportShading, build_editor_overlay_lines,
-    ghost_cube_lines, ghost_move_line, pick_in_quad_pane, pick_unit_cubes, place_on_surface,
-    scatter_poses,
+    build_gizmo_lines, ghost_cube_lines, ghost_move_line, pick_in_quad_pane, pick_unit_cubes,
+    place_on_surface, scatter_poses,
 };
 use redox_math::{Mat4, Transform, Vec3};
 use std::time::Instant;
@@ -646,11 +646,11 @@ impl EditorApp {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("lines_encoder"),
                         });
-                let gizmo_origin = selected_id.and_then(|id| {
+                let gizmo_pose = selected_id.and_then(|id| {
                     entities
                         .iter()
                         .find(|(eid, _)| *eid == id)
-                        .map(|(_, t)| t.translation)
+                        .map(|(_, t)| (t.translation, t.rotation))
                 });
                 let cell_size = self
                     .ui_ctx
@@ -659,7 +659,13 @@ impl EditorApp {
                     .as_ref()
                     .map(|s| s.manifest.cell_size)
                     .unwrap_or(16.0);
-                let mut overlay = build_editor_overlay_lines(gizmo_origin, cell_size);
+                let mut overlay = build_editor_overlay_lines(cell_size);
+                if let Some((origin, rotation)) = gizmo_pose {
+                    let g = self.gizmo.lock();
+                    overlay.extend(build_gizmo_lines(
+                        origin, rotation, g.space, g.mode, g.hovered, g.handle,
+                    ));
+                }
                 overlay.extend(host.wireframe_overlay.clone());
                 if *self.ui_ctx.show_git_ghosts.lock() {
                     let ghosts = self.ui_ctx.git.lock().ghosts.clone();
@@ -690,7 +696,7 @@ impl EditorApp {
         let alt = self.egui_ctx.input(|i| i.modifiers.alt);
         if is_click
             && !alt
-            && self.gizmo.lock().axis.is_none()
+            && self.gizmo.lock().handle.is_none()
             && let (Some(pos), Some(rect), Some(host)) = (
                 hover_pos,
                 *self.viewport_rect.lock(),

@@ -37,6 +37,7 @@ fn proxy_path_when_no_mesh_ref() {
         transform: Transform::default(),
         mesh_path: None,
         mesh_ref: None,
+        material_overrides: Vec::new(),
     };
     assert!(cache.missing_entities().is_empty());
     let _ = item;
@@ -82,6 +83,7 @@ fn headless_viewport_mesh_fixture_does_not_panic() {
         transform: Transform::default(),
         mesh_path: None,
         mesh_ref: None,
+        material_overrides: Vec::new(),
     };
     let _cache = ViewportMeshCache::new();
     assert!(item.mesh_path.is_none());

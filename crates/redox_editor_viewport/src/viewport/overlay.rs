@@ -1,12 +1,10 @@
 //! CPU-side overlay geometry and coordinate helpers for the viewport.
 
-use redox_math::Vec3;
+use crate::gizmo::{GizmoHandle, GizmoMode, GizmoSpace};
+use redox_math::{Quat, Vec3};
 
-/// Build grid + world axes + translate gizmo at `gizmo_origin`.
-pub fn build_editor_overlay_lines(
-    gizmo_origin: Option<Vec3>,
-    cell_size: f32,
-) -> Vec<(Vec3, Vec3, [f32; 4])> {
+/// Build grid + world axes lines (gizmo handles are [`build_gizmo_lines`]).
+pub fn build_editor_overlay_lines(cell_size: f32) -> Vec<(Vec3, Vec3, [f32; 4])> {
     let mut lines = Vec::new();
     let half = 3.0 * cell_size;
     let grid_col = [0.25, 0.28, 0.32, 0.85];
@@ -20,30 +18,124 @@ pub fn build_editor_overlay_lines(
         lines.push((Vec3::new(p, 0.0, -half), Vec3::new(p, 0.0, half), col));
     }
     lines.push((Vec3::ZERO, Vec3::Y * half * 0.35, [0.25, 0.9, 0.35, 1.0]));
+    lines
+}
 
-    if let Some(o) = gizmo_origin {
-        let len = 1.35;
-        let tip = 0.18;
-        lines.push((o, o + Vec3::X * len, [1.0, 0.2, 0.2, 1.0]));
-        lines.push((
-            o + Vec3::X * len,
-            o + Vec3::X * (len - tip) + Vec3::Y * tip * 0.5,
-            [1.0, 0.2, 0.2, 1.0],
-        ));
-        lines.push((o, o + Vec3::Y * len, [0.25, 1.0, 0.35, 1.0]));
-        lines.push((
-            o + Vec3::Y * len,
-            o + Vec3::Y * (len - tip) + Vec3::X * tip * 0.5,
-            [0.25, 1.0, 0.35, 1.0],
-        ));
-        lines.push((o, o + Vec3::Z * len, [0.3, 0.55, 1.0, 1.0]));
-        lines.push((
-            o + Vec3::Z * len,
-            o + Vec3::Z * (len - tip) + Vec3::Y * tip * 0.5,
-            [0.3, 0.55, 1.0, 1.0],
-        ));
+/// Gizmo handle lines at `origin`, oriented by entity `rotation` in
+/// `space` (F5-09): axis arrows for every mode, coordinate-plane outlines
+/// in translate mode, and the uniform-scale center cube in scale mode.
+/// `hovered`/`active` handles render brighter (lines are 1px, so color is
+/// the hover affordance).
+pub fn build_gizmo_lines(
+    origin: Vec3,
+    rotation: Quat,
+    space: GizmoSpace,
+    mode: GizmoMode,
+    hovered: Option<GizmoHandle>,
+    active: Option<GizmoHandle>,
+) -> Vec<(Vec3, Vec3, [f32; 4])> {
+    let dirs = match space {
+        GizmoSpace::World => (Vec3::X, Vec3::Y, Vec3::Z),
+        GizmoSpace::Local => (rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z),
+    };
+    let axes = [
+        (GizmoHandle::X, dirs.0, [1.0, 0.2, 0.2, 1.0]),
+        (GizmoHandle::Y, dirs.1, [0.25, 1.0, 0.35, 1.0]),
+        (GizmoHandle::Z, dirs.2, [0.3, 0.55, 1.0, 1.0]),
+    ];
+    let color_for = |handle: GizmoHandle, base: [f32; 4]| -> [f32; 4] {
+        if active == Some(handle) {
+            [1.0, 1.0, 1.0, 1.0]
+        } else if hovered == Some(handle) {
+            base.map(|c| (c * 1.5).min(1.0))
+        } else {
+            base
+        }
+    };
+    let mut lines = Vec::new();
+    let len = 1.35;
+    let tip = 0.18;
+    for (handle, dir, base) in axes {
+        let col = color_for(handle, base);
+        let tip_pos = origin + dir * len;
+        lines.push((origin, tip_pos, col));
+        // Arrowhead: two ticks leaning back toward the second axis.
+        let lean = match handle {
+            GizmoHandle::X => dirs.1,
+            GizmoHandle::Y => dirs.0,
+            _ => dirs.1,
+        };
+        let back = tip_pos - dir * tip + lean * tip * 0.5;
+        lines.push((tip_pos, back, col));
+    }
+
+    if mode == GizmoMode::Translate {
+        let half = 0.9;
+        for (handle, u, v) in [
+            (GizmoHandle::XY, dirs.0, dirs.1),
+            (GizmoHandle::YZ, dirs.1, dirs.2),
+            (GizmoHandle::XZ, dirs.0, dirs.2),
+        ] {
+            let col = color_for(handle, [0.55, 0.55, 0.55, 0.9]);
+            let corners = [
+                origin - u * half - v * half,
+                origin + u * half - v * half,
+                origin + u * half + v * half,
+                origin - u * half + v * half,
+            ];
+            for i in 0..4 {
+                lines.push((corners[i], corners[(i + 1) % 4], col));
+            }
+        }
+    }
+    if mode == GizmoMode::Scale {
+        let col = color_for(GizmoHandle::Uniform, [0.9, 0.9, 0.9, 1.0]);
+        lines.extend(ghost_cube_lines_rotated(origin, rotation, space, 0.35, col));
     }
     lines
+}
+
+/// Cube outline rotated into gizmo space (uniform-scale handle visual).
+fn ghost_cube_lines_rotated(
+    center: Vec3,
+    rotation: Quat,
+    space: GizmoSpace,
+    h: f32,
+    color: [f32; 4],
+) -> Vec<(Vec3, Vec3, [f32; 4])> {
+    let rot = match space {
+        GizmoSpace::World => Quat::IDENTITY,
+        GizmoSpace::Local => rotation,
+    };
+    let c = [
+        Vec3::new(-h, -h, -h),
+        Vec3::new(h, -h, -h),
+        Vec3::new(h, -h, h),
+        Vec3::new(-h, -h, h),
+        Vec3::new(-h, h, -h),
+        Vec3::new(h, h, -h),
+        Vec3::new(h, h, h),
+        Vec3::new(-h, h, h),
+    ]
+    .map(|p| center + rot * p);
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    edges
+        .into_iter()
+        .map(|(a, b)| (c[a], c[b], color))
+        .collect()
 }
 
 /// Triangle edge wireframe for a resolved mesh instance.

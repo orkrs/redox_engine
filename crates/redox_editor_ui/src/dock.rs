@@ -12,7 +12,7 @@ use crate::profiler_panel::ProfilerPanel;
 use crate::undo_history::UndoHistoryPanel;
 use crate::validation_panel::ValidationPanel;
 use redox_editor_assets::AssetService;
-use redox_editor_viewport::{GizmoMode, ViewportLayout, ViewportShading};
+use redox_editor_viewport::{GizmoMode, GizmoSpace, ViewportLayout, ViewportShading};
 
 /// Tabs of the editor dock.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -335,6 +335,21 @@ impl TabViewer for TabViewerImpl<'_> {
                         g.mode = GizmoMode::Scale;
                     }
                     drop(g);
+                    // F5-09: reference space + snap toggles (were a dead flag / missing).
+                    {
+                        let mut local = self.ui_ctx.local_space.lock();
+                        if ui.checkbox(&mut *local, "Local").changed() {
+                            self.ui_ctx.gizmo.lock().space = if *local {
+                                GizmoSpace::Local
+                            } else {
+                                GizmoSpace::World
+                            };
+                        }
+                    }
+                    {
+                        let mut g = self.ui_ctx.gizmo.lock();
+                        ui.checkbox(&mut g.grid.enabled, "Snap");
+                    }
                     ui.separator();
                     {
                         let mut shading = self.ui_ctx.shading.lock();
