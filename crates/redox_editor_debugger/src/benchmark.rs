@@ -1,4 +1,8 @@
-//! Benchmark runner JSON schema (headless coordinator executes frames).
+//! Benchmark report schema (F5-07): measured samples in, honest summaries out.
+//!
+//! Production reports are built with [`BenchReport::from_samples`] from real
+//! measured frames (see the editor's `--bench` host). `from_dummy_frames`
+//! survives only as a schema fixture for unit tests.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -28,10 +32,13 @@ pub struct BenchMetadata {
 pub struct BenchFrameSample {
     /// Frame index.
     pub index: u32,
-    /// Frame time ms.
+    /// Frame time ms (wall time until GPU completion in GPU mode).
     pub frame_ms: f32,
-    /// CPU total ms for the frame (sum of spans).
+    /// CPU total ms for the frame (sum of spans / renderer CPU timings).
     pub cpu_total_ms: f32,
+    /// GPU profiler total ms, when the adapter supports timestamp queries.
+    #[serde(default)]
+    pub gpu_ms: Option<f32>,
 }
 
 /// Full benchmark output file.
@@ -41,12 +48,34 @@ pub struct BenchReport {
     pub meta: BenchMetadata,
     /// Per-frame samples (dummy timings OK in unit tests).
     pub samples: Vec<BenchFrameSample>,
-    /// Summary FPS.
+    /// Summary FPS (1000 / median frame ms).
     pub avg_fps: f32,
+    /// Median frame time ms (robust central value for run-to-run compare).
+    #[serde(default)]
+    pub median_ms: f32,
 }
 
 impl BenchReport {
-    /// Builds a report from dummy profiler data (no real GPU).
+    /// Builds a report from real measured samples: FPS derives from the
+    /// median frame time, so first-frame compilation spikes (callers warm
+    /// up separately) and outliers do not skew the headline number.
+    pub fn from_samples(meta: BenchMetadata, samples: Vec<BenchFrameSample>) -> Self {
+        let median_ms = median_frame_ms(&samples);
+        let avg_fps = if median_ms > 0.0 {
+            1000.0 / median_ms
+        } else {
+            0.0
+        };
+        Self {
+            meta,
+            samples,
+            avg_fps,
+            median_ms,
+        }
+    }
+
+    /// Builds a report from dummy profiler data (schema tests only — never
+    /// use for real measurements; see [`Self::from_samples`]).
     pub fn from_dummy_frames(project: &str, frames: u32) -> Self {
         let mut profiler = FrameProfiler::new(frames as usize);
         let mut samples = Vec::with_capacity(frames as usize);
@@ -58,8 +87,10 @@ impl BenchReport {
                 index: i,
                 frame_ms: ms,
                 cpu_total_ms: cpu.total_ms(),
+                gpu_ms: None,
             });
         }
+        let median_ms = median_frame_ms(&samples);
         Self {
             meta: BenchMetadata {
                 gpu_name: "n/a".into(),
@@ -71,6 +102,7 @@ impl BenchReport {
             },
             samples,
             avg_fps: profiler.fps(),
+            median_ms,
         }
     }
 
@@ -97,6 +129,21 @@ impl BenchReport {
     }
 }
 
+/// Median of sample frame times (0.0 for an empty run).
+fn median_frame_ms(samples: &[BenchFrameSample]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut values: Vec<f32> = samples.iter().map(|s| s.frame_ms).collect();
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) * 0.5
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +166,37 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("parse");
         assert_eq!(read.meta.frames, 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_samples_reports_median_and_derived_fps() {
+        let meta = BenchMetadata {
+            gpu_name: "test-gpu".into(),
+            driver: "test".into(),
+            git_commit: None,
+            timestamp: "2026-12-14T00:00:00Z".into(),
+            frames: 3,
+            project: "p".into(),
+        };
+        let sample = |index, frame_ms| BenchFrameSample {
+            index,
+            frame_ms,
+            cpu_total_ms: frame_ms * 0.5,
+            gpu_ms: Some(frame_ms * 0.8),
+        };
+        let report = BenchReport::from_samples(
+            meta,
+            vec![sample(0, 30.0), sample(1, 10.0), sample(2, 20.0)],
+        );
+        assert_eq!(report.median_ms, 20.0);
+        assert_eq!(report.avg_fps, 50.0);
+
+        let even =
+            BenchReport::from_samples(report.meta.clone(), vec![sample(0, 10.0), sample(1, 20.0)]);
+        assert_eq!(even.median_ms, 15.0);
+
+        let empty = BenchReport::from_samples(report.meta, vec![]);
+        assert_eq!(empty.median_ms, 0.0);
+        assert_eq!(empty.avg_fps, 0.0);
     }
 }

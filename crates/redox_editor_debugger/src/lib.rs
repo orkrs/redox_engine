@@ -29,7 +29,7 @@ pub mod standalone;
 /// Ring buffer of world snapshots for scrubbing back in time.
 pub mod time_travel;
 
-pub use benchmark::{BenchMetadata, BenchReport};
+pub use benchmark::{BenchFrameSample, BenchMetadata, BenchReport};
 pub use console::{ConsoleEntry, ConsoleFilter, ConsoleModel, LogLevel};
 pub use cpu_timeline::{CpuSpan, CpuTimeline};
 pub use gpu_passes::{GpuPassEntry, merge_gpu_timings, passes_from_frame_graph_report};

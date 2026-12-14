@@ -435,32 +435,244 @@ fn play_windowed(
     (pie, world, registry, Ok(()))
 }
 
-/// Headless benchmark: writes JSON with dummy frame samples (coordinator runs live GPU bench).
+/// Headless benchmark (F5-07): loads the start scene and measures real
+/// frames — GPUoffscreen through the editor render host when an adapter
+/// exists (wall time until completion per frame after a 10-frame warmup),
+/// otherwise a CPU-only loop over draw extraction (labeled in metadata).
+/// No synthetic timings are reported.
 pub(crate) fn run_bench(project: &str, frames: u32, out: &str) -> Result<(), String> {
-    let path = std::path::Path::new(project);
-    if !path.is_dir() {
-        return Err(format!("{} is not a project directory", path.display()));
+    use redox_editor_core::project::ProjectContext;
+    use redox_editor_debugger::BenchReport;
+    use redox_reflect::TypeRegistry;
+    use std::path::Path;
+
+    let root = Path::new(project);
+    if !root.is_dir() {
+        return Err(format!("{} is not a project directory", root.display()));
     }
-    let mut report = redox_editor_debugger::BenchReport::from_dummy_frames(project, frames);
-    if let Ok(hash) = std::fs::read_to_string(path.join(".git/HEAD")) {
-        report.meta.git_commit = Some(hash.trim().to_string());
-    }
-    let out_path = std::path::Path::new(out);
+    let project_ctx =
+        ProjectContext::open(root).map_err(|e| format!("project open failed: {e}"))?;
+    let scene_path = project_ctx
+        .start_scene_path()
+        .ok_or_else(|| "project has no start_scene".to_string())?;
+    let assets_root = root.join(project_ctx.manifest().assets_root.as_str());
+    let mut registry = TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let mut world = redox_ecs::World::new();
+    redox_editor_scene::SceneDocument::open_with_assets(
+        &scene_path,
+        &registry,
+        &mut world,
+        Some(&assets_root),
+    )
+    .map_err(|e| format!("scene load failed: {e}"))?;
+
+    let (samples, mut meta) = measure_bench_frames(&world, &assets_root, root, frames);
+    meta.git_commit = read_git_commit(root);
+    meta.timestamp = unix_timestamp_iso();
+    meta.frames = frames;
+    meta.project = project.to_string();
+    let report = BenchReport::from_samples(meta, samples);
+
+    let out_path = Path::new(out);
+    let wants_html = out_path.extension().is_some_and(|e| e == "html");
+    let json_path = if wants_html {
+        out_path.with_extension("json")
+    } else {
+        out_path.to_path_buf()
+    };
     report
-        .write_json(out_path)
+        .write_json(&json_path)
         .map_err(|e| format!("write bench json: {e}"))?;
-    if out_path.extension().and_then(|s| s.to_str()) == Some("html") {
+    let mut html_note = String::new();
+    if wants_html {
         report
             .write_html_stub(out_path)
             .map_err(|e| format!("write bench html: {e}"))?;
+        html_note = format!(" + {}", out_path.display());
     }
     println!(
-        "[bench] wrote {} ({} frames, avg {:.1} FPS)",
-        out_path.display(),
+        "[bench] wrote {} ({} frames, median {:.2} ms, avg {:.1} FPS){}",
+        json_path.display(),
         frames,
-        report.avg_fps
+        report.median_ms,
+        report.avg_fps,
+        html_note
     );
     Ok(())
+}
+
+/// Measures `frames` samples of the loaded scene. GPU path when an adapter
+/// is available; CPU-only extract loop otherwise (metadata says so).
+fn measure_bench_frames(
+    world: &redox_ecs::World,
+    assets_root: &std::path::Path,
+    root: &std::path::Path,
+    frames: u32,
+) -> (
+    Vec<redox_editor_debugger::BenchFrameSample>,
+    redox_editor_debugger::BenchMetadata,
+) {
+    match measure_gpu_frames(world, assets_root, root, frames) {
+        Ok(measured) => measured,
+        Err(err) => {
+            log::warn!("bench: GPU measurement unavailable ({err}); CPU-only loop");
+            let mut samples = Vec::with_capacity(frames as usize);
+            for i in 0..frames {
+                let started = std::time::Instant::now();
+                let _draws = crate::render_entities::collect_viewport_draws(world);
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                samples.push(redox_editor_debugger::BenchFrameSample {
+                    index: i,
+                    frame_ms: ms,
+                    cpu_total_ms: ms,
+                    gpu_ms: None,
+                });
+            }
+            let meta = redox_editor_debugger::BenchMetadata {
+                gpu_name: "none (cpu-only)".into(),
+                driver: "n/a".into(),
+                git_commit: None,
+                timestamp: String::new(),
+                frames,
+                project: String::new(),
+            };
+            (samples, meta)
+        }
+    }
+}
+
+/// GPU measurement: 10 warmup frames (shader/pipeline compile), then
+/// per-frame wall time bracketed by a full device poll.
+fn measure_gpu_frames(
+    world: &redox_ecs::World,
+    assets_root: &std::path::Path,
+    root: &std::path::Path,
+    frames: u32,
+) -> Result<
+    (
+        Vec<redox_editor_debugger::BenchFrameSample>,
+        redox_editor_debugger::BenchMetadata,
+    ),
+    String,
+> {
+    use redox_editor_debugger::{BenchFrameSample, BenchMetadata};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features()
+            & (wgpu::Features::PRIMITIVE_INDEX
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | wgpu::Features::TEXTURE_COMPRESSION_BC),
+        required_limits: if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            redox_render::renderer::required_device_limits(&adapter.limits())
+        } else {
+            wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .map_err(|e| format!("device request failed: {e}"))?;
+    let mut host = crate::render_host::RenderHost::new(device, queue, &adapter, 1280, 720);
+    let camera = play_camera(world);
+    let draws = crate::render_entities::collect_viewport_draws(world);
+    // Warmup: first frames pay shader/pipeline compilation.
+    for _ in 0..10 {
+        host.render(
+            &camera,
+            &draws,
+            None,
+            redox_editor_viewport::ViewportShading::Lit,
+            Some(assets_root),
+            Some(root),
+            Some(world),
+        );
+    }
+    let _ = host.device().poll(wgpu::PollType::wait_indefinitely());
+
+    let mut samples = Vec::with_capacity(frames as usize);
+    for i in 0..frames {
+        let started = std::time::Instant::now();
+        host.render(
+            &camera,
+            &draws,
+            None,
+            redox_editor_viewport::ViewportShading::Lit,
+            Some(assets_root),
+            Some(root),
+            Some(world),
+        );
+        let _ = host.device().poll(wgpu::PollType::wait_indefinitely());
+        let wall_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let (cpu_ms, gpu_ms) = match host.renderer.as_ref() {
+            Some(renderer) => {
+                let cpu = renderer.last_frame_cpu_timings().total_ms();
+                let gpu = if renderer.gpu_profiler.report() == "gpu timings unavailable" {
+                    None
+                } else {
+                    Some(renderer.gpu_profiler.total_ms())
+                };
+                (cpu, gpu)
+            }
+            None => (wall_ms, None),
+        };
+        samples.push(BenchFrameSample {
+            index: i,
+            frame_ms: wall_ms,
+            cpu_total_ms: cpu_ms,
+            gpu_ms,
+        });
+    }
+    let info = adapter.get_info();
+    let meta = BenchMetadata {
+        gpu_name: info.name.clone(),
+        driver: format!("{:?}", info.backend),
+        git_commit: None,
+        timestamp: String::new(),
+        frames,
+        project: String::new(),
+    };
+    Ok((samples, meta))
+}
+
+/// Best-effort git commit for bench metadata: resolves a symbolic HEAD ref.
+fn read_git_commit(root: &std::path::Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let path = root.join(".git").join(reference.trim());
+        let hash = std::fs::read_to_string(path).ok()?;
+        Some(hash.trim().to_string())
+    } else {
+        Some(head.to_string())
+    }
+}
+
+/// Current time as a UTC ISO-8601 string (civil conversion, no chrono dep).
+fn unix_timestamp_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
 }
 
 #[cfg(test)]
