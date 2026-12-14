@@ -585,3 +585,219 @@ mod compile_fail_tests {
         t.compile_fail("tests/compile_fail/*.rs");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4: archetype-transition cache (F4-04) and column dirty state (F4-05)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod phase4_transition_and_dirty_tests {
+    use redox_ecs::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Pos(f32);
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Vel(f32);
+
+    fn changed_entities(world: &World) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = world
+            .query_filtered::<(Entity, &Pos), Changed<Pos>>()
+            .iter(world)
+            .map(|(e, _)| e)
+            .collect();
+        entities.sort_by_key(|e| e.id());
+        entities
+    }
+
+    fn added_entities(world: &World) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = world
+            .query_filtered::<(Entity, &Pos), Added<Pos>>()
+            .iter(world)
+            .map(|(e, _)| e)
+            .collect();
+        entities.sort_by_key(|e| e.id());
+        entities
+    }
+
+    #[test]
+    fn add_transition_hits_on_second_migration() {
+        let mut world = World::new();
+        // `spawn_bundle` goes through `find_or_create_archetype` directly,
+        // so it must not touch the transition cache.
+        let e1 = world.spawn_bundle((Pos(1.0),));
+        let e2 = world.spawn_bundle((Pos(2.0),));
+        assert_eq!(world.transition_cache_stats(), (0, 0));
+
+        world.add_component(e1, Vel(10.0));
+        let (hits, misses) = world.transition_cache_stats();
+        assert_eq!((hits, misses), (0, 1), "first migration is a miss");
+
+        world.add_component(e2, Vel(20.0));
+        let (hits, misses) = world.transition_cache_stats();
+        assert!(hits >= 1, "second migration of the same pair must hit");
+        assert!(misses >= 1);
+
+        // Values survive both the miss and the hit migration.
+        assert_eq!(world.get_component::<Pos>(e1), Some(&Pos(1.0)));
+        assert_eq!(world.get_component::<Vel>(e1), Some(&Vel(10.0)));
+        assert_eq!(world.get_component::<Pos>(e2), Some(&Pos(2.0)));
+        assert_eq!(world.get_component::<Vel>(e2), Some(&Vel(20.0)));
+    }
+
+    #[test]
+    fn remove_transition_hits_on_second_migration() {
+        let mut world = World::new();
+        let e1 = world.spawn_bundle((Pos(1.0), Vel(10.0)));
+        let e2 = world.spawn_bundle((Pos(2.0), Vel(20.0)));
+
+        assert!(world.remove_component::<Vel>(e1));
+        let (hits, misses) = world.transition_cache_stats();
+        assert_eq!((hits, misses), (0, 1), "first removal migration is a miss");
+
+        assert!(world.remove_component::<Vel>(e2));
+        let (hits, misses) = world.transition_cache_stats();
+        assert!(hits >= 1, "second removal of the same pair must hit");
+        assert!(misses >= 1);
+
+        // Removing again is a no-op and does not go through the cache.
+        assert!(!world.remove_component::<Vel>(e1));
+        assert_eq!(world.transition_cache_stats(), (hits, misses));
+
+        assert_eq!(world.get_component::<Pos>(e1), Some(&Pos(1.0)));
+        assert_eq!(world.get_component::<Pos>(e2), Some(&Pos(2.0)));
+        assert_eq!(world.get_component::<Vel>(e1), None);
+        assert_eq!(world.get_component::<Vel>(e2), None);
+    }
+
+    #[test]
+    fn despawn_then_remigrate_preserves_values() {
+        let mut world = World::new();
+        let a = world.spawn_bundle((Pos(1.0),));
+        let b = world.spawn_bundle((Pos(2.0),));
+        let c = world.spawn_bundle((Pos(3.0),));
+        // Despawning `a` swap-moves `c` into row 0 of the Pos archetype.
+        world.despawn(a);
+
+        // First migration (miss) for `b`, then the cached path (hit) for
+        // the entity that was swap-moved by the despawn.
+        world.add_component(b, Vel(20.0));
+        world.add_component(c, Vel(30.0));
+        let (hits, misses) = world.transition_cache_stats();
+        assert!(hits >= 1 && misses >= 1);
+        assert_eq!(world.get_component::<Pos>(b), Some(&Pos(2.0)));
+        assert_eq!(world.get_component::<Vel>(b), Some(&Vel(20.0)));
+        assert_eq!(world.get_component::<Pos>(c), Some(&Pos(3.0)));
+        assert_eq!(world.get_component::<Vel>(c), Some(&Vel(30.0)));
+
+        // Same behavioural check on the removal side: despawn swap-moves
+        // one entity, then removing a component must keep its other values.
+        // (Cache-hit removals are covered by
+        // `remove_transition_hits_on_second_migration` above.)
+        let d = world.spawn_bundle((Pos(4.0), Vel(40.0)));
+        let e = world.spawn_bundle((Pos(5.0), Vel(50.0)));
+        world.despawn(d);
+        assert!(world.remove_component::<Vel>(e));
+        assert_eq!(world.get_component::<Pos>(e), Some(&Pos(5.0)));
+        assert_eq!(world.get_component::<Vel>(e), None);
+        // Removing the only remaining component still despawns (unchanged).
+        assert!(world.remove_component::<Pos>(e));
+        assert_eq!(world.get_component::<Pos>(e), None);
+        assert_eq!(world.get_component::<Pos>(b), Some(&Pos(2.0)));
+    }
+
+    #[test]
+    fn mark_changed_and_dirty_fast_reject() {
+        let mut world = World::new();
+        let a = world.spawn_bundle((Pos(1.0),));
+        let b = world.spawn_bundle((Pos(2.0),));
+        let tick_before = world.component_tick::<Pos>(a).expect("a has Pos");
+
+        world.begin_frame();
+        // No writes since `begin_frame`: the column-level fast reject must
+        // skip the archetype and the query yields nothing.
+        assert!(changed_entities(&world).is_empty());
+
+        // Absent components / component-less entities are not stamped.
+        assert!(!world.mark_changed::<Vel>(a));
+        let bare = world.spawn();
+        assert!(!world.mark_changed::<Pos>(bare));
+
+        // `mark_changed` stamps only `a`, in the same frame.
+        assert!(world.mark_changed::<Pos>(a));
+        assert!(world.component_tick::<Pos>(a).unwrap() > tick_before);
+        assert_eq!(changed_entities(&world), vec![a]);
+
+        // Next frame with no writes: empty again (no false negatives stuck on).
+        world.begin_frame();
+        assert!(changed_entities(&world).is_empty());
+
+        // Mutation through `get_component_mut` is visible to `Changed`, and
+        // again exactly one entity of the shared archetype is yielded — the
+        // fast reject must not hide it.
+        world.get_component_mut::<Pos>(b).unwrap().0 = 22.0;
+        assert_eq!(changed_entities(&world), vec![b]);
+        assert_eq!(world.get_component::<Pos>(b), Some(&Pos(22.0)));
+    }
+
+    #[test]
+    fn component_ticks_increase_and_added_tick_is_stable() {
+        let mut world = World::new();
+        let a = world.spawn_bundle((Pos(1.0),));
+
+        let added = world.component_added_tick::<Pos>(a).expect("a has Pos");
+        let changed0 = world.component_tick::<Pos>(a).expect("a has Pos");
+        assert_eq!(changed0, added, "insertion stamps both ticks");
+        assert_eq!(world.component_tick::<Vel>(a), None);
+        assert_eq!(world.component_added_tick::<Vel>(a), None);
+        let bare = world.spawn();
+        assert_eq!(world.component_tick::<Pos>(bare), None);
+
+        world.begin_frame();
+        world.get_component_mut::<Pos>(a).unwrap().0 = 2.0;
+        let changed1 = world.component_tick::<Pos>(a).unwrap();
+        assert!(changed1 > changed0, "mutation must bump the change tick");
+        assert_eq!(
+            world.component_added_tick::<Pos>(a),
+            Some(added),
+            "mutation must not move the added tick"
+        );
+
+        // Overwrite via `add_component` (replace path) likewise.
+        world.add_component(a, Pos(3.0));
+        let changed2 = world.component_tick::<Pos>(a).unwrap();
+        assert!(changed2 > changed1);
+        assert_eq!(world.component_added_tick::<Pos>(a), Some(added));
+
+        // Explicit stamp bumps the change tick once more.
+        assert!(world.mark_changed::<Pos>(a));
+        assert!(world.component_tick::<Pos>(a).unwrap() > changed2);
+    }
+
+    #[test]
+    fn added_fast_reject_and_replace_is_not_an_addition() {
+        let mut world = World::new();
+        let a = world.spawn_bundle((Pos(1.0),));
+
+        world.begin_frame();
+        assert!(added_entities(&world).is_empty());
+
+        // Overwrite is a change but not an addition.
+        world.add_component(a, Pos(9.0));
+        assert_eq!(changed_entities(&world), vec![a]);
+        assert!(
+            added_entities(&world).is_empty(),
+            "replace must not update the added stamp / column added summary"
+        );
+
+        // A genuine insertion this frame is visible to `Added`, while the
+        // overwritten row still only shows up in `Changed`.
+        let c = world.spawn_bundle((Pos(7.0),));
+        assert_eq!(added_entities(&world), vec![c]);
+        let mut both = changed_entities(&world);
+        both.sort_by_key(|e| e.id());
+        let mut expected = vec![a, c];
+        expected.sort_by_key(|e| e.id());
+        assert_eq!(both, expected);
+    }
+}

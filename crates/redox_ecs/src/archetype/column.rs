@@ -17,6 +17,20 @@ pub struct Column {
     cap: usize,
     ticks: Vec<u32>,
     added_ticks: Vec<u32>,
+    /// Highest tick at which any row was written (`push`/`replace`/`set_tick`).
+    ///
+    /// Column-level dirty summary used to fast-reject whole archetypes in
+    /// `Changed<T>` filters. `0` means "never written": `change_tick` starts
+    /// at 1 and `next_tick` never returns 0, so a written column always has a
+    /// non-zero value. `swap_remove` deliberately does not lower it (the
+    /// moved rows keep their own stamps; staying dirty is a false positive,
+    /// never a false negative).
+    last_write_tick: u32,
+    /// Highest tick at which any row was inserted (`push` only).
+    ///
+    /// `replace` overwrites a value without changing its added stamp, so it
+    /// does not update this field; `swap_remove` likewise leaves it alone.
+    last_added_tick: u32,
 }
 
 // SAFETY: `Column` uniquely owns its heap allocation (no aliasing handles escape),
@@ -43,6 +57,8 @@ impl Column {
             cap: 0,
             ticks: Vec::new(),
             added_ticks: Vec::new(),
+            last_write_tick: 0,
+            last_added_tick: 0,
         }
     }
 
@@ -70,6 +86,11 @@ impl Column {
         }
         self.ticks.push(tick);
         self.added_ticks.push(tick);
+        // `max` (rather than assignment) keeps the summary conservative if a
+        // caller ever stamps an older tick after a newer one: the column must
+        // never look clean while some row still carries a newer stamp.
+        self.last_write_tick = self.last_write_tick.max(tick);
+        self.last_added_tick = self.last_added_tick.max(tick);
         self.len += 1;
     }
 
@@ -113,6 +134,9 @@ impl Column {
             }
         }
         self.ticks[index] = tick;
+        // Overwriting is a write, not an addition: `last_added_tick` and the
+        // row's added stamp stay untouched. `max` as in `push`.
+        self.last_write_tick = self.last_write_tick.max(tick);
     }
 
     /// Removes the element at `index` by swapping with the last element.
@@ -128,6 +152,11 @@ impl Column {
     /// - If `drop` is clear, the caller must already have moved the value at `index`
     ///   out (or accept that it is never dropped), to avoid double drops.
     pub unsafe fn swap_remove(&mut self, index: usize, drop: bool) -> bool {
+        // NOTE: `last_write_tick` / `last_added_tick` are intentionally not
+        // lowered here. The column may still hold rows written at those ticks
+        // (and the moved last row keeps its own stamps), so staying dirty is
+        // conservative: a false positive for archetype-level fast-reject,
+        // never a false negative.
         debug_assert!(index < self.len);
         let size = self.info.size;
         let last_index = self.len - 1;
@@ -223,6 +252,9 @@ impl Column {
     pub fn set_tick(&mut self, index: usize, tick: u32) {
         if let Some(slot) = self.ticks.get_mut(index) {
             *slot = tick;
+            // `max` as in `push`: a stale stamp must not clean the column
+            // while another row still carries a newer tick.
+            self.last_write_tick = self.last_write_tick.max(tick);
         }
     }
 
@@ -234,6 +266,37 @@ impl Column {
     /// Added tick of the row at `index`.
     pub fn added_tick(&self, index: usize) -> Option<u32> {
         self.added_ticks.get(index).copied()
+    }
+
+    /// Highest tick at which any row in this column was written.
+    ///
+    /// `0` for a column that was never written.
+    pub fn last_write_tick(&self) -> u32 {
+        self.last_write_tick
+    }
+
+    /// Highest tick at which any row was inserted into this column.
+    ///
+    /// `0` for a column that was never written. Overwrites (`replace` /
+    /// `set_tick`) do not move this value.
+    pub fn last_added_tick(&self) -> u32 {
+        self.last_added_tick
+    }
+
+    /// Returns `true` if any row was written after `tick`.
+    ///
+    /// A never-written column (`last_write_tick == 0`) reports `false` even
+    /// for `tick == 0`; a column written at any real tick (`>= 1`, since
+    /// `World::next_tick` never returns 0) reports `true` for `tick == 0`.
+    pub fn changed_since(&self, tick: u32) -> bool {
+        self.last_write_tick != 0 && self.last_write_tick > tick
+    }
+
+    /// Returns `true` if any row was inserted after `tick`.
+    ///
+    /// Same tick-0 convention as [`Column::changed_since`].
+    pub fn added_since(&self, tick: u32) -> bool {
+        self.last_added_tick != 0 && self.last_added_tick > tick
     }
 }
 
@@ -257,5 +320,77 @@ impl Drop for Column {
                 alloc::dealloc(self.data.as_ptr(), layout);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_ticks_track_push_replace_set_tick() {
+        let mut col = Column::new(ComponentInfo::of::<i32>());
+        assert_eq!(col.last_write_tick(), 0);
+        assert_eq!(col.last_added_tick(), 0);
+        assert!(!col.changed_since(0));
+        assert!(!col.added_since(0));
+
+        let v = 7i32;
+        // SAFETY: `v` is a live `i32` readable for `size_of::<i32>()` bytes and does
+        // not overlap the (empty) column storage; ownership of its bytes moves into
+        // the column (it is `Copy`, so no forget/drop concern).
+        unsafe { col.push(&v as *const i32 as *const u8, 3) };
+        assert_eq!(col.last_write_tick(), 3);
+        assert_eq!(col.last_added_tick(), 3);
+        assert!(col.changed_since(0));
+        assert!(col.changed_since(2));
+        assert!(!col.changed_since(3));
+        assert!(col.added_since(2));
+        assert!(!col.added_since(3));
+
+        // `replace` is a write, not an addition.
+        let w = 8i32;
+        // SAFETY: as for `push`, plus row 0 is live (`len == 1`).
+        unsafe { col.replace(0, &w as *const i32 as *const u8, 5) };
+        assert_eq!(col.tick(0), Some(5));
+        assert_eq!(col.added_tick(0), Some(3));
+        assert_eq!(col.last_write_tick(), 5);
+        assert_eq!(col.last_added_tick(), 3);
+        assert!(col.changed_since(4));
+        assert!(!col.added_since(4));
+
+        // `set_tick` is a write, not an addition.
+        col.set_tick(0, 9);
+        assert_eq!(col.last_write_tick(), 9);
+        assert_eq!(col.last_added_tick(), 3);
+
+        // A stale (older) stamp must not clean the column while row stamps
+        // elsewhere may still be newer.
+        col.set_tick(0, 4);
+        assert_eq!(col.last_write_tick(), 9);
+        assert!(col.changed_since(8));
+    }
+
+    #[test]
+    fn dirty_ticks_survive_swap_remove() {
+        let mut col = Column::new(ComponentInfo::of::<i32>());
+        for (i, tick) in [(10i32, 2u32), (20, 4), (30, 6)] {
+            // SAFETY: `i` is a live `i32` readable for `size_of::<i32>()` bytes and
+            // does not overlap column storage; `i32` is `Copy`.
+            unsafe { col.push(&i as *const i32 as *const u8, tick) };
+        }
+        assert_eq!(col.last_write_tick(), 6);
+
+        // Removing the row holding the newest stamp must not lower the
+        // column-level summary (conservative dirtiness).
+        // SAFETY: row 2 is live (`len == 3`); `drop = false` because `i32` needs
+        // no drop glue and the bytes are simply discarded.
+        let moved = unsafe { col.swap_remove(2, false) };
+        assert!(!moved);
+        assert_eq!(col.len(), 2);
+        assert_eq!(col.last_write_tick(), 6);
+        assert_eq!(col.last_added_tick(), 6);
+        assert!(col.changed_since(5));
+        assert!(col.added_since(5));
     }
 }

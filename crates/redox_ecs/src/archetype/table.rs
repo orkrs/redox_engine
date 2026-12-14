@@ -125,4 +125,22 @@ impl Table {
     pub fn has_component(&self, type_id: TypeId) -> bool {
         self.columns.contains_key(&type_id)
     }
+
+    /// Returns `true` if the column for `type_id` was written after `tick`.
+    ///
+    /// `false` when the table has no column for `type_id`.
+    pub fn column_changed_since(&self, type_id: TypeId, tick: u32) -> bool {
+        self.columns
+            .get(&type_id)
+            .is_some_and(|col| col.changed_since(tick))
+    }
+
+    /// Returns `true` if the column for `type_id` gained a row after `tick`.
+    ///
+    /// `false` when the table has no column for `type_id`.
+    pub fn column_added_since(&self, type_id: TypeId, tick: u32) -> bool {
+        self.columns
+            .get(&type_id)
+            .is_some_and(|col| col.added_since(tick))
+    }
 }

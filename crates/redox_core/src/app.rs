@@ -32,6 +32,11 @@ pub struct AppBuilder {
 
 impl AppBuilder {
     /// Creates a new `AppBuilder` configured with the supplied settings.
+    ///
+    /// The dispatcher is created with per-system timing enabled
+    /// (`set_system_timing_enabled(true)`), so frame timings and the
+    /// per-system history are populated for applications built this way.
+    /// A bare `Dispatcher::new()` keeps timing off by default.
     pub fn new(config: EngineConfig) -> Self {
         let mut this = Self {
             config,
@@ -39,6 +44,7 @@ impl AppBuilder {
             setup_hooks: Vec::new(),
             post_render_hooks: Vec::new(),
         };
+        this.dispatcher.set_system_timing_enabled(true);
         crate::plugin::CorePlugin.build(&mut this);
         this
     }

@@ -7,6 +7,7 @@ use crate::render_entities::collect_viewport_draws;
 use crate::render_host::{RenderHost, SharedGpu};
 use redox_editor_core::builtin_commands::record_spawn;
 use redox_editor_core::settings::{EditorSettings, SETTINGS_FILE};
+use redox_editor_debugger::CpuSpan;
 use redox_editor_scene::WorldSession;
 use redox_editor_ui::{AssetKind, EditorMeshProxy, OutlinerAction, egui_to_viewport_coords};
 use redox_editor_viewport::{
@@ -19,6 +20,7 @@ use std::time::Instant;
 
 impl EditorApp {
     pub(super) fn on_redraw(&mut self) {
+        let frame_start = Instant::now();
         self.tick_camera_and_background();
         self.drain_asset_spawn_requests();
         self.tick_autosave();
@@ -28,6 +30,7 @@ impl EditorApp {
         self.ensure_gpu();
         self.handle_world_status_requests();
         self.handle_outliner_actions();
+        let after_requests = Instant::now();
 
         let draws = collect_viewport_draws(&self.core.world.lock());
         let entities: Vec<(u32, Transform)> =
@@ -47,7 +50,9 @@ impl EditorApp {
                 *self.ui_ctx.vram_label.lock() = host.last_stats.lines().join(" | ");
             }
         }
+        let after_render = Instant::now();
         let full_output = self.build_ui();
+        let after_ui = Instant::now();
         self.pick_on_click(&entities);
         {
             let mut world_guard = self.core.world.lock();
@@ -57,7 +62,32 @@ impl EditorApp {
                 undo_guard.apply_hotkey(hotkey, &mut world_guard, &registry_guard);
             }
         }
+        let after_pick = Instant::now();
         self.present(full_output);
+        let after_present = Instant::now();
+        let span_ms = |from: Instant, to: Instant| to.duration_since(from).as_secs_f32() * 1000.0;
+        self.ui_ctx.cpu_timeline.lock().spans = vec![
+            CpuSpan {
+                name: "editor.requests".to_owned(),
+                ms: span_ms(frame_start, after_requests),
+            },
+            CpuSpan {
+                name: "editor.viewport_render".to_owned(),
+                ms: span_ms(after_requests, after_render),
+            },
+            CpuSpan {
+                name: "editor.ui".to_owned(),
+                ms: span_ms(after_render, after_ui),
+            },
+            CpuSpan {
+                name: "editor.pick".to_owned(),
+                ms: span_ms(after_ui, after_pick),
+            },
+            CpuSpan {
+                name: "editor.present".to_owned(),
+                ms: span_ms(after_pick, after_present),
+            },
+        ];
     }
 
     fn tick_camera_and_background(&mut self) {

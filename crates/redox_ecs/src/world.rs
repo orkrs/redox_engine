@@ -16,6 +16,28 @@ pub struct World {
     pub(crate) archetypes: Vec<Archetype>,
     type_to_archetype: HashMap<Vec<TypeId>, usize>,
 
+    /// Archetype-transition cache for additions:
+    /// `(source archetype, added component)` → target archetype index.
+    ///
+    /// Archetypes are never removed or mutated in their component set, so a
+    /// cached transition stays valid for the lifetime of the world and never
+    /// needs invalidation.
+    add_transitions: HashMap<(usize, TypeId), usize>,
+    /// Same cache as `add_transitions`, for removals:
+    /// `(source archetype, removed component)` → target archetype index.
+    remove_transitions: HashMap<(usize, TypeId), usize>,
+    /// `(from, to)` → component types moved during the migration, in source
+    /// archetype order. For an addition this is every source type; for a
+    /// removal it is every source type except the removed one. A given
+    /// `(from, to)` pair can only be reached one way (the target differs
+    /// from the source by exactly one type), so add/remove plans never clash.
+    copy_plans: HashMap<(usize, usize), Vec<TypeId>>,
+    /// Cache hits/misses across both transition caches. Plain `u64`s mutated
+    /// only under `&mut World` keep `World: Sync` (shared `&World` iteration
+    /// never touches them).
+    transition_cache_hits: u64,
+    transition_cache_misses: u64,
+
     // Хранилище глобальных ресурсов
     resources: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 
@@ -42,6 +64,11 @@ impl World {
             entity_locations: HashMap::new(),
             archetypes: Vec::new(),
             type_to_archetype: HashMap::new(),
+            add_transitions: HashMap::new(),
+            remove_transitions: HashMap::new(),
+            copy_plans: HashMap::new(),
+            transition_cache_hits: 0,
+            transition_cache_misses: 0,
             resources: HashMap::new(),
             on_add_hooks: HashMap::new(),
             on_remove_hooks: HashMap::new(),
@@ -136,6 +163,63 @@ impl World {
             col.set_tick(row, tick);
             Some(&mut *(col.get(row) as *mut T))
         }
+    }
+
+    /// Stamps the entity's component `T` as written now, without handing out
+    /// a reference to it.
+    ///
+    /// Useful when a component was mutated through a raw pointer or an
+    /// interior-mutable wrapper and `get_component_mut` cannot be used.
+    /// Returns `true` iff the entity currently has a `T` (only then is the
+    /// global tick bumped).
+    pub fn mark_changed<T: Component>(&mut self, entity: Entity) -> bool {
+        let Some(&(arch_idx, row)) = self.entity_locations.get(&entity) else {
+            return false;
+        };
+        let type_id = TypeId::of::<T>();
+        if !self.archetypes[arch_idx].table.has_component(type_id) {
+            return false;
+        }
+        let tick = self.next_tick();
+        match self.archetypes[arch_idx].table.column_mut(type_id) {
+            Some(col) => {
+                // `set_tick` stamps the row and the column-level dirty summary.
+                col.set_tick(row, tick);
+                true
+            }
+            // `has_component` above confirmed the column exists.
+            None => false,
+        }
+    }
+
+    /// Change stamp of the entity's component `T`, if it has one.
+    pub fn component_tick<T: Component>(&self, entity: Entity) -> Option<u32> {
+        let (arch_idx, row) = *self.entity_locations.get(&entity)?;
+        self.archetypes[arch_idx]
+            .table
+            .column(TypeId::of::<T>())?
+            .tick(row)
+    }
+
+    /// Insertion stamp of the entity's component `T`, if it has one.
+    ///
+    /// Overwriting `T` (via `add_component` on an existing component or
+    /// `get_component_mut`) does not move this stamp.
+    pub fn component_added_tick<T: Component>(&self, entity: Entity) -> Option<u32> {
+        let (arch_idx, row) = *self.entity_locations.get(&entity)?;
+        self.archetypes[arch_idx]
+            .table
+            .column(TypeId::of::<T>())?
+            .added_tick(row)
+    }
+
+    /// `(hits, misses)` of the archetype-transition cache
+    /// ([`World::add_component`] / [`World::remove_component`] migrations).
+    ///
+    /// Fresh-entity insertions and `spawn_bundle` do not involve a transition
+    /// and are not counted.
+    pub fn transition_cache_stats(&self) -> (u64, u64) {
+        (self.transition_cache_hits, self.transition_cache_misses)
     }
 
     // --- РЕСУРСЫ ---
@@ -240,57 +324,101 @@ impl World {
         let component_info = ComponentInfo::of::<T>();
         let location = self.entity_locations.get(&entity).copied();
 
-        let mut new_infos = if let Some((arch_idx, _)) = location {
-            self.archetypes[arch_idx].component_infos.clone()
-        } else {
-            Vec::new()
-        };
-
-        if new_infos
-            .iter()
-            .any(|i| i.type_id == component_info.type_id)
+        // Overwrite in place when the entity already has `T`. Checking the
+        // table directly avoids cloning the source archetype's infos on the
+        // (common) migration path below.
+        if let Some((arch_idx, row)) = location
+            && self.archetypes[arch_idx]
+                .table
+                .has_component(component_info.type_id)
         {
-            // Overwrite in place; drop the previous value first. The new value's bytes
-            // are copied into the column, so the caller-side value is wrapped in
-            // `ManuallyDrop` up front: if the old value's destructor panics, unwinding
-            // must not drop the new value a second time.
-            if let Some((arch_idx, row)) = location {
-                let tick = self.next_tick();
-                let mut component = std::mem::ManuallyDrop::new(component);
-                // SAFETY: the column for `T` exists (type is in the archetype) and
-                // `row` is the entity's live row. `ptr` points to the local
-                // `component`, a valid `T` that cannot overlap column storage; its
-                // ownership moves into the column and it is never dropped here.
-                unsafe {
-                    let table = &mut self.archetypes[arch_idx].table;
-                    if let Some(col) = table.column_mut(component_info.type_id) {
-                        let ptr = &*component as *const T as *const u8;
-                        col.replace(row, ptr, tick);
-                    } else {
-                        // No such column (cannot happen: the type is in the archetype):
-                        // the value was not moved, so drop it normally.
-                        std::mem::ManuallyDrop::drop(&mut component);
-                    }
+            let tick = self.next_tick();
+            // The new value's bytes are copied into the column, so the caller-side
+            // value is wrapped in `ManuallyDrop` up front: if the old value's
+            // destructor panics, unwinding must not drop the new value a second time.
+            let mut component = std::mem::ManuallyDrop::new(component);
+            // SAFETY: the column for `T` exists (checked above via
+            // `has_component`) and `row` is the entity's live row. `ptr` points
+            // to the local `component`, a valid `T` that cannot overlap column
+            // storage; its ownership moves into the column and it is never
+            // dropped here.
+            unsafe {
+                let table = &mut self.archetypes[arch_idx].table;
+                if let Some(col) = table.column_mut(component_info.type_id) {
+                    let ptr = &*component as *const T as *const u8;
+                    col.replace(row, ptr, tick);
+                } else {
+                    // No such column (cannot happen: `has_component` above
+                    // confirmed it): the value was not moved, so drop it
+                    // normally.
+                    std::mem::ManuallyDrop::drop(&mut component);
                 }
             }
             return;
         }
 
-        new_infos.push(component_info);
-        let target_arch_idx = self.find_or_create_archetype(new_infos);
+        // Resolve the target archetype and the copy plan (source types moved,
+        // in source order). For a located entity this goes through the
+        // transition cache: a hit skips the infos clone, the sort and the
+        // `type_to_archetype` hash lookup entirely.
+        let (target_arch_idx, copy_plan): (usize, Vec<TypeId>) =
+            if let Some((old_arch_idx, _)) = location {
+                if let Some(target) = self
+                    .add_transitions
+                    .get(&(old_arch_idx, component_info.type_id))
+                    .copied()
+                {
+                    self.transition_cache_hits += 1;
+                    let plan = self
+                        .copy_plans
+                        .get(&(old_arch_idx, target))
+                        .expect("add transition cache and copy-plan cache are written together")
+                        .clone();
+                    debug_assert_eq!(
+                        plan.len() + 1,
+                        self.archetypes[target].component_infos.len(),
+                        "cached add plan must move every source component"
+                    );
+                    (target, plan)
+                } else {
+                    self.transition_cache_misses += 1;
+                    let mut new_infos = self.archetypes[old_arch_idx].component_infos.clone();
+                    let plan: Vec<TypeId> = new_infos.iter().map(|i| i.type_id).collect();
+                    new_infos.push(component_info);
+                    let target = self.find_or_create_archetype(new_infos);
+                    self.add_transitions
+                        .insert((old_arch_idx, component_info.type_id), target);
+                    self.copy_plans.insert((old_arch_idx, target), plan.clone());
+                    (target, plan)
+                }
+            } else {
+                // Fresh entity (reserved id, no location): direct creation, no
+                // transition and no cache accounting.
+                let target = self.find_or_create_archetype(vec![component_info]);
+                (target, Vec::new())
+            };
         let tick = self.next_tick();
 
         // SAFETY:
         // - `old_arch_idx != target_arch_idx` (the target has one more component type),
-        //   and no archetype is pushed after `find_or_create_archetype`, so the two
-        //   `&mut` derived from `archetypes_ptr` are to distinct, valid elements.
-        // - `old_row` is the entity's live row; every old column exists in the new
-        //   archetype (superset), so each `get_component_ptr(..).unwrap()` succeeds
-        //   and each copied value's ownership moves to the new table. The old row is
-        //   then removed with `drop = false`, so nothing is dropped twice.
-        // - `component` is a valid `T` pushed into the freshly created `T` column and
+        //   and no archetype is pushed after `find_or_create_archetype`/the cache
+        //   lookup, so the two `&mut` derived from `archetypes_ptr` are to distinct,
+        //   valid elements.
+        // - `old_row` is the entity's live row; the copy plan lists exactly the
+        //   source archetype's types (in source order) and every source column
+        //   exists in the new archetype (superset), so each
+        //   `get_component_ptr(..).expect(..)` succeeds (on a cache hit the
+        //   plan is the clone of the plan built from the source archetype when
+        //   the transition was cached; archetype component sets are immutable,
+        //   so it still lists exactly the source types) and each copied value's
+        //   ownership moves to the new table. The old row is then removed with
+        //   `drop = false`, so nothing is dropped twice.
+        // - `component` is a valid `T` pushed into the target's `T` column and
         //   then forgotten, transferring ownership. Source and destination are
         //   separate allocations, so copies never overlap.
+        // - `copy_plan` is an owned clone taken before this block, so iterating
+        //   it does not borrow `self` while the archetypes are accessed through
+        //   the raw pointer.
         unsafe {
             if let Some((old_arch_idx, old_row)) = location {
                 let archetypes_ptr = self.archetypes.as_mut_ptr();
@@ -299,14 +427,12 @@ impl World {
 
                 new_arch.table.push_entity(entity);
 
-                for info in &old_arch.component_infos {
+                for &type_id in &copy_plan {
                     let src_ptr = old_arch
                         .table
-                        .get_component_ptr(info.type_id, old_row)
+                        .get_component_ptr(type_id, old_row)
                         .expect("the old archetype holds every component being migrated");
-                    new_arch
-                        .table
-                        .push_component_raw(info.type_id, src_ptr, tick);
+                    new_arch.table.push_component_raw(type_id, src_ptr, tick);
                 }
 
                 if let Some(moved_entity) = old_arch.table.swap_remove(old_row, false) {
@@ -356,29 +482,72 @@ impl World {
             return false;
         }
 
-        let old_infos = &self.archetypes[arch_idx].component_infos;
-        let new_infos: Vec<_> = old_infos
-            .iter()
-            .filter(|info| info.type_id != component_info.type_id)
-            .cloned()
-            .collect();
-
-        if new_infos.is_empty() {
+        // Removing the entity's last component despawns it (existing
+        // semantics): keep that path uncached rather than migrating into an
+        // empty archetype. `has_component` above plus a single-component
+        // source archetype means that one component is `T`.
+        if self.archetypes[arch_idx].component_infos.len() == 1 {
             self.despawn_inner(entity);
             return true;
         }
 
-        let target_arch_idx = self.find_or_create_archetype(new_infos);
+        // Resolve target + copy plan through the transition cache, as in
+        // `add_component_inner`. On a miss the plan is the source types minus
+        // `T`, in source order.
+        let (target_arch_idx, copy_plan): (usize, Vec<TypeId>) = if let Some(target) = self
+            .remove_transitions
+            .get(&(arch_idx, component_info.type_id))
+            .copied()
+        {
+            self.transition_cache_hits += 1;
+            let plan = self
+                .copy_plans
+                .get(&(arch_idx, target))
+                .expect("remove transition cache and copy-plan cache are written together")
+                .clone();
+            debug_assert_eq!(
+                plan.len() + 1,
+                self.archetypes[arch_idx].component_infos.len(),
+                "cached remove plan must move every source component except the removed one"
+            );
+            (target, plan)
+        } else {
+            self.transition_cache_misses += 1;
+            let old_infos = self.archetypes[arch_idx].component_infos.clone();
+            let plan: Vec<TypeId> = old_infos
+                .iter()
+                .filter(|info| info.type_id != component_info.type_id)
+                .map(|info| info.type_id)
+                .collect();
+            let new_infos: Vec<_> = old_infos
+                .into_iter()
+                .filter(|info| info.type_id != component_info.type_id)
+                .collect();
+            let target = self.find_or_create_archetype(new_infos);
+            self.remove_transitions
+                .insert((arch_idx, component_info.type_id), target);
+            self.copy_plans.insert((arch_idx, target), plan.clone());
+            (target, plan)
+        };
         let tick = self.next_tick();
 
         // SAFETY: `arch_idx != target_arch_idx` (target lacks `T`) and both are valid
-        // indices with no reallocation of `archetypes` in between, so the two `&mut`
-        // are to distinct elements. `row` is the entity's live row; the new
-        // archetype's columns are a subset of the old one's, so every moved component
-        // exists at `row`. Moved values transfer ownership to the new table and the old
-        // row is removed with `drop = false` (no double drop).
+        // indices with no reallocation of `archetypes` in between (the cache lookup
+        // above may clone the plan but never pushes an archetype), so the two `&mut`
+        // are to distinct elements. `row` is the entity's live row; the copy plan
+        // lists exactly the target archetype's types — a subset of the old one's, in
+        // source order — so every moved component exists at `row` (the previous
+        // code's defensive `if let Some(...)` on `get_component_ptr` is upgraded to
+        // an `expect`, since the plan is built from the source archetype itself
+        // (on a cache hit it is the clone of that same plan, cached together
+        // with the transition; archetype component sets are immutable).
+        // Moved values transfer ownership to the new table and the old row is
+        // removed with `drop = false` (no double drop).
         // The removed `T` is read out first and dropped after the tables are
         // consistent again, so a panicking destructor cannot corrupt storage.
+        // `copy_plan` is an owned clone taken before this block, so iterating it
+        // does not borrow `self` while the archetypes are accessed through the
+        // raw pointer.
         let removed = unsafe {
             let archetypes_ptr = self.archetypes.as_mut_ptr();
             let old_arch = &mut *archetypes_ptr.add(arch_idx);
@@ -386,12 +555,12 @@ impl World {
 
             new_arch.table.push_entity(entity);
 
-            for info in &new_arch.component_infos {
-                if let Some(src_ptr) = old_arch.table.get_component_ptr(info.type_id, row) {
-                    new_arch
-                        .table
-                        .push_component_raw(info.type_id, src_ptr, tick);
-                }
+            for &type_id in &copy_plan {
+                let src_ptr = old_arch
+                    .table
+                    .get_component_ptr(type_id, row)
+                    .expect("the old archetype holds every component being migrated");
+                new_arch.table.push_component_raw(type_id, src_ptr, tick);
             }
 
             let removed = old_arch

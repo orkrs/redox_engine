@@ -41,6 +41,7 @@ pub mod hlod_load;
 pub mod hlod_system;
 pub mod level_boot;
 pub mod material_graph;
+pub mod metrics;
 pub mod nav_load;
 pub mod net_plugin;
 pub mod plugin;
@@ -55,10 +56,12 @@ pub use app::AppBuilder;
 pub use commands::{SharedCommands, flush_commands};
 pub use config::{EngineConfig, LightingMode};
 pub use dispatcher::{
-    Dispatcher, Stage, SystemMeta, SystemTiming, access_compatible, parallel_layers,
+    Dispatcher, Stage, SystemHistoryEntry, SystemMeta, SystemTiming, access_compatible,
+    parallel_layers,
 };
 pub use level_boot::{boot_navigation, boot_reflection_probes};
 pub use material_graph::{GraphBinding, MaterialGraphBindings, MaterialGraphPlugin};
+pub use metrics::{DEFAULT_WINDOW, MetricsSnapshot, SystemMetrics, WindowStats};
 pub use nav_load::{insert_nav_from_path, load_nav_world};
 pub use net_plugin::{NetMode, NetPlugin};
 pub use plugin::{

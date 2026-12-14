@@ -123,8 +123,14 @@ pub struct Changed<T: Component>(PhantomData<T>);
 
 impl<T: Component> QueryFilter for Changed<T> {
     #[inline]
-    fn matches(archetype: &Archetype, _ctx: TickCtx) -> bool {
-        archetype.table.has_component(TypeId::of::<T>())
+    fn matches(archetype: &Archetype, ctx: TickCtx) -> bool {
+        // Fast reject: if the `T` column was not written since the frame
+        // began, no row can pass `row_matches`. This is only an archetype
+        // pre-filter — row-level stamps still decide the final result, and
+        // the column summary is conservative on `swap_remove`.
+        archetype
+            .table
+            .column_changed_since(TypeId::of::<T>(), ctx.frame_tick)
     }
 
     #[inline]
@@ -143,8 +149,13 @@ pub struct Added<T: Component>(PhantomData<T>);
 
 impl<T: Component> QueryFilter for Added<T> {
     #[inline]
-    fn matches(archetype: &Archetype, _ctx: TickCtx) -> bool {
-        archetype.table.has_component(TypeId::of::<T>())
+    fn matches(archetype: &Archetype, ctx: TickCtx) -> bool {
+        // Fast reject as in `Changed<T>`: insertion ticks only grow via
+        // `push`, so a column with nothing inserted since the frame began
+        // cannot contain a passing row. `row_matches` stays authoritative.
+        archetype
+            .table
+            .column_added_since(TypeId::of::<T>(), ctx.frame_tick)
     }
 
     #[inline]

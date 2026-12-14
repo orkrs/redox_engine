@@ -5,20 +5,29 @@
 //! non-conflicting writers are batched and executed with `rayon`.
 
 use std::any::TypeId;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
 use redox_ecs::World;
 
+use crate::metrics::WindowStats;
 use crate::time::Time;
+
+/// Stage planning helpers ([`resolve_system_order`], [`parallel_layers`]).
+pub mod plan;
+
+pub use plan::{OrderCycle, access_compatible, parallel_layers, resolve_system_order};
 
 /// Maximum fixed steps executed per frame before the accumulator is reset.
 ///
 /// Prevents the spiral of death: a slow frame cannot queue unbounded physics
 /// work that makes the next frame slower still.
 pub const MAX_FIXED_STEPS: u32 = 5;
+
+/// Number of per-frame samples kept per system in the timing history.
+const SYSTEM_HISTORY_CAPACITY: usize = 120;
 
 /// CPU time attributed to one dispatcher system invocation in a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +38,25 @@ pub struct SystemTiming {
     pub name: String,
     /// Wall time in nanoseconds.
     pub duration_ns: u64,
+}
+
+/// Aggregated CPU-time history of one system over recent frames.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemHistoryEntry {
+    /// Pipeline stage the system runs in.
+    pub stage: Stage,
+    /// System label or synthetic name.
+    pub name: String,
+    /// Number of frames in the retained window.
+    pub samples: usize,
+    /// Mean duration in nanoseconds over the retained window.
+    pub mean_ns: f64,
+    /// Median duration in nanoseconds over the retained window.
+    pub p50_ns: u64,
+    /// 95th-percentile duration in nanoseconds over the retained window.
+    pub p95_ns: u64,
+    /// Largest duration in nanoseconds over the retained window.
+    pub peak_ns: u64,
 }
 
 /// Stages defining the execution order of systems.
@@ -134,84 +162,6 @@ impl SystemOrder {
     }
 }
 
-/// The ordering constraints of a stage contain a cycle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrderCycle {
-    /// Labels (or `#index` for unlabelled systems) of the systems that could not be placed.
-    pub involved: Vec<String>,
-}
-
-impl std::fmt::Display for OrderCycle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "system ordering cycle among: {}",
-            self.involved.join(", ")
-        )
-    }
-}
-
-impl std::error::Error for OrderCycle {}
-
-/// Computes the execution order (a permutation of `0..orders.len()`) that satisfies all
-/// `before`/`after` constraints. Among systems that are free to run, the one registered
-/// first goes first, so unconstrained systems keep their registration order. Constraints
-/// that name an unknown label are ignored.
-pub fn resolve_system_order(orders: &[SystemOrder]) -> Result<Vec<usize>, OrderCycle> {
-    let n = orders.len();
-    let by_label: HashMap<&str, usize> = orders
-        .iter()
-        .enumerate()
-        .filter_map(|(i, o)| o.label.map(|l| (l, i)))
-        .collect();
-    let mut indegree = vec![0usize; n];
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut add_edge = |from: usize, to: usize| {
-        if from != to && !edges[from].contains(&to) {
-            edges[from].push(to);
-            indegree[to] += 1;
-        }
-    };
-    for (i, o) in orders.iter().enumerate() {
-        for l in &o.after {
-            if let Some(&j) = by_label.get(l) {
-                add_edge(j, i);
-            }
-        }
-        for l in &o.before {
-            if let Some(&j) = by_label.get(l) {
-                add_edge(i, j);
-            }
-        }
-    }
-    let mut ready: std::collections::BTreeSet<usize> =
-        (0..n).filter(|&i| indegree[i] == 0).collect();
-    let mut out = Vec::with_capacity(n);
-    while let Some(i) = ready.pop_first() {
-        out.push(i);
-        for &next in &edges[i] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                ready.insert(next);
-            }
-        }
-    }
-    if out.len() == n {
-        return Ok(out);
-    }
-    let placed: HashSet<usize> = out.into_iter().collect();
-    Err(OrderCycle {
-        involved: (0..n)
-            .filter(|i| !placed.contains(i))
-            .map(|i| {
-                orders[i]
-                    .label
-                    .map_or_else(|| format!("#{i}"), str::to_owned)
-            })
-            .collect(),
-    })
-}
-
 enum SystemSlot<Context> {
     Sequential(Box<dyn FnMut(&mut World, &mut Context)>),
     Parallel {
@@ -234,68 +184,8 @@ pub struct Dispatcher<Context> {
     /// Optional per-system CPU timings for the current frame (default off).
     system_timing_enabled: bool,
     frame_system_timings: Vec<SystemTiming>,
-}
-
-/// Returns true when two parallel systems may run concurrently.
-pub fn access_compatible(a: &SystemMeta, b: &SystemMeta) -> bool {
-    let a_writes: HashSet<TypeId> = a.writes.iter().copied().collect();
-    let b_writes: HashSet<TypeId> = b.writes.iter().copied().collect();
-    if !a_writes.is_disjoint(&b_writes) {
-        return false;
-    }
-    // Writer vs reader conflict.
-    let a_reads: HashSet<TypeId> = a.reads.iter().copied().collect();
-    let b_reads: HashSet<TypeId> = b.reads.iter().copied().collect();
-    a_writes.is_disjoint(&b_reads) && b_writes.is_disjoint(&a_reads)
-}
-
-/// Topological layers of parallel systems within one stage (each layer runs in parallel).
-pub fn parallel_layers(metas: &[SystemMeta]) -> Vec<Vec<usize>> {
-    let n = metas.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    let mut indegree = vec![0usize; n];
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if !access_compatible(&metas[i], &metas[j]) {
-                // i must finish before j when they conflict (stable registration order).
-                edges[i].push(j);
-                indegree[j] += 1;
-            }
-        }
-    }
-
-    let mut layers = Vec::new();
-    let mut ready: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-    let mut processed = 0usize;
-
-    while !ready.is_empty() {
-        let mut layer = Vec::new();
-        let batch_len = ready.len();
-        for _ in 0..batch_len {
-            let idx = ready.pop_front().expect("ready queue");
-            layer.push(idx);
-            processed += 1;
-            for &next in &edges[idx] {
-                indegree[next] -= 1;
-                if indegree[next] == 0 {
-                    ready.push_back(next);
-                }
-            }
-        }
-        layers.push(layer);
-    }
-
-    if processed != n {
-        // Cycle or unresolved conflict — fall back to sequential layers of size 1.
-        return (0..n).map(|i| vec![i]).collect();
-    }
-
-    layers
+    /// Per-system duration history (last 120 frames), fed only while timing is enabled.
+    system_history: HashMap<(Stage, String), WindowStats>,
 }
 
 impl<Context> Dispatcher<Context>
@@ -303,6 +193,10 @@ where
     Context: Send + Sync,
 {
     /// Initializes an empty dispatcher.
+    ///
+    /// Per-system timing is off by default (zero timing overhead); enable it
+    /// with [`set_system_timing_enabled`](Self::set_system_timing_enabled).
+    /// `AppBuilder` turns it on for applications it creates.
     pub fn new() -> Self {
         Self {
             systems: HashMap::new(),
@@ -311,6 +205,7 @@ where
             frame_end_hooks: Vec::new(),
             system_timing_enabled: false,
             frame_system_timings: Vec::new(),
+            system_history: HashMap::new(),
         }
     }
 
@@ -335,6 +230,41 @@ where
     /// Takes timings after the editor has read them.
     pub fn take_frame_system_timings(&mut self) -> Vec<SystemTiming> {
         std::mem::take(&mut self.frame_system_timings)
+    }
+
+    /// Snapshot of the per-system duration history fed by [`Self::run`]
+    /// while timing is enabled (empty while it never ran enabled).
+    ///
+    /// Sorted by stage, then name.
+    pub fn system_history(&self) -> Vec<SystemHistoryEntry> {
+        let mut entries: Vec<SystemHistoryEntry> = self
+            .system_history
+            .iter()
+            .map(|((stage, name), window)| SystemHistoryEntry {
+                stage: *stage,
+                name: name.clone(),
+                samples: window.len(),
+                mean_ns: window.mean(),
+                p50_ns: window.p50(),
+                p95_ns: window.p95(),
+                peak_ns: window.max(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.stage.cmp(&b.stage).then_with(|| a.name.cmp(&b.name)));
+        entries
+    }
+
+    /// The `n` systems with the largest p95 duration, slowest first.
+    pub fn top_systems(&self, n: usize) -> Vec<SystemHistoryEntry> {
+        let mut entries = self.system_history();
+        entries.sort_by(|a, b| {
+            b.p95_ns
+                .cmp(&a.p95_ns)
+                .then_with(|| a.stage.cmp(&b.stage))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries.truncate(n);
+        entries
     }
 
     /// Registers a sequential system (default, preserves existing behaviour).
@@ -653,6 +583,12 @@ where
         }
         if collect_timings {
             self.frame_system_timings = local_timings;
+            for timing in &self.frame_system_timings {
+                self.system_history
+                    .entry((timing.stage, timing.name.clone()))
+                    .or_insert_with(|| WindowStats::new(SYSTEM_HISTORY_CAPACITY))
+                    .push(timing.duration_ns);
+            }
         }
     }
 }
@@ -675,40 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn unconstrained_systems_keep_registration_order() {
-        let orders = vec![SystemOrder::new(); 4];
-        assert_eq!(resolve_system_order(&orders).unwrap(), vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn after_and_before_move_systems() {
-        let orders = vec![
-            labelled("a").after("c"),
-            labelled("b"),
-            labelled("c"),
-            labelled("d").before("b"),
-        ];
-        let order = resolve_system_order(&orders).unwrap();
-        let pos = |i: usize| order.iter().position(|&x| x == i).unwrap();
-        assert!(pos(2) < pos(0), "c before a");
-        assert!(pos(3) < pos(1), "d before b");
-    }
-
-    #[test]
-    fn unknown_labels_are_ignored() {
-        let orders = vec![labelled("a").after("missing"), labelled("b")];
-        assert_eq!(resolve_system_order(&orders).unwrap(), vec![0, 1]);
-    }
-
-    #[test]
-    fn cycles_are_reported() {
-        let orders = vec![labelled("a").after("b"), labelled("b").after("a")];
-        let err = resolve_system_order(&orders).unwrap_err();
-        assert_eq!(err.involved, vec!["a".to_string(), "b".to_string()]);
-        assert!(err.to_string().contains("cycle"));
-    }
-
-    #[test]
     fn dispatcher_runs_ordered_systems_and_skips_false_conditions() {
         let mut dispatcher: Dispatcher<Vec<&'static str>> = Dispatcher::new();
         dispatcher.add_system_ordered(Stage::Update, labelled("late").after("early"), |_, log| {
@@ -722,64 +624,6 @@ mod tests {
         let mut log = Vec::new();
         dispatcher.run(&mut world, &mut log);
         assert_eq!(log, vec!["early", "late", "ran"]);
-    }
-
-    #[test]
-    fn access_compatible_disjoint_writes() {
-        let a = SystemMeta::default().writes(&[TypeId::of::<u32>()]);
-        let b = SystemMeta::default().writes(&[TypeId::of::<i32>()]);
-        assert!(access_compatible(&a, &b));
-    }
-
-    #[test]
-    fn access_compatible_rejects_write_write_overlap() {
-        let a = SystemMeta::default().writes(&[TypeId::of::<u32>()]);
-        let b = SystemMeta::default().writes(&[TypeId::of::<u32>()]);
-        assert!(!access_compatible(&a, &b));
-    }
-
-    #[test]
-    fn access_compatible_rejects_write_read_overlap() {
-        let writer = SystemMeta::default().writes(&[TypeId::of::<u32>()]);
-        let reader = SystemMeta::default().reads(&[TypeId::of::<u32>()]);
-        assert!(!access_compatible(&writer, &reader));
-    }
-
-    #[test]
-    fn parallel_layers_orders_conflicts() {
-        let metas = vec![
-            SystemMeta::default()
-                .writes(&[TypeId::of::<u32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .writes(&[TypeId::of::<u32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .writes(&[TypeId::of::<i32>()])
-                .parallel(true),
-        ];
-        let layers = parallel_layers(&metas);
-        assert_eq!(layers.len(), 2);
-        assert_eq!(layers[0], vec![0, 2]);
-        assert_eq!(layers[1], vec![1]);
-    }
-
-    #[test]
-    fn parallel_layers_independent_systems_single_layer() {
-        let metas = vec![
-            SystemMeta::default()
-                .writes(&[TypeId::of::<u32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .writes(&[TypeId::of::<i32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .writes(&[TypeId::of::<f32>()])
-                .parallel(true),
-        ];
-        let layers = parallel_layers(&metas);
-        assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].len(), 3);
     }
 
     #[test]
@@ -810,21 +654,60 @@ mod tests {
     }
 
     #[test]
-    fn parallel_layers_reader_waits_for_writer() {
-        let metas = vec![
-            SystemMeta::default()
-                .writes(&[TypeId::of::<u32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .writes(&[TypeId::of::<i32>()])
-                .parallel(true),
-            SystemMeta::default()
-                .reads(&[TypeId::of::<u32>()])
-                .parallel(true),
-        ];
-        let layers = parallel_layers(&metas);
-        assert_eq!(layers.len(), 2);
-        assert_eq!(layers[0], vec![0, 1]);
-        assert_eq!(layers[1], vec![2]);
+    fn history_accumulates_across_runs() {
+        let mut dispatcher: Dispatcher<()> = Dispatcher::new();
+        dispatcher.add_system_ordered(Stage::Update, labelled("a"), |_, ()| {});
+        dispatcher.add_system_ordered(Stage::Update, labelled("b"), |_, ()| {});
+        dispatcher.set_system_timing_enabled(true);
+        let mut world = World::new();
+        dispatcher.run(&mut world, &mut ());
+        dispatcher.run(&mut world, &mut ());
+
+        let history = dispatcher.system_history();
+        assert_eq!(history.len(), 2);
+        for entry in &history {
+            assert_eq!(entry.stage, Stage::Update);
+            assert_eq!(entry.samples, 2, "{}", entry.name);
+            assert!(entry.p95_ns >= entry.p50_ns, "{entry:?}");
+            assert!(entry.peak_ns >= entry.p95_ns, "{entry:?}");
+            assert!(entry.mean_ns <= entry.peak_ns as f64, "{entry:?}");
+        }
+        assert!(history.iter().any(|e| e.name == "a"));
+        assert!(history.iter().any(|e| e.name == "b"));
+    }
+
+    #[test]
+    fn top_systems_sorted_desc_by_p95() {
+        let mut dispatcher: Dispatcher<()> = Dispatcher::new();
+        dispatcher.add_system_ordered(Stage::Update, labelled("busy"), |_, ()| {
+            for _ in 0..200_000 {
+                std::hint::spin_loop();
+            }
+        });
+        dispatcher.add_system_ordered(Stage::Update, labelled("idle"), |_, ()| {});
+        dispatcher.set_system_timing_enabled(true);
+        let mut world = World::new();
+        dispatcher.run(&mut world, &mut ());
+        dispatcher.run(&mut world, &mut ());
+
+        let top = dispatcher.top_systems(2);
+        assert_eq!(top.len(), 2);
+        assert!(
+            top.windows(2).all(|pair| pair[0].p95_ns >= pair[1].p95_ns),
+            "{top:?}"
+        );
+        assert_eq!(dispatcher.top_systems(1).len(), 1);
+        assert_eq!(dispatcher.top_systems(1)[0].name, top[0].name);
+        assert_eq!(dispatcher.top_systems(0).len(), 0);
+    }
+
+    #[test]
+    fn history_empty_when_timing_disabled() {
+        let mut dispatcher: Dispatcher<()> = Dispatcher::new();
+        dispatcher.add_system_ordered(Stage::Update, labelled("a"), |_, ()| {});
+        let mut world = World::new();
+        dispatcher.run(&mut world, &mut ());
+        assert!(dispatcher.system_history().is_empty());
+        assert!(dispatcher.top_systems(4).is_empty());
     }
 }
