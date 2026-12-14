@@ -865,6 +865,7 @@ impl Renderer {
             dropped_objects_last_frame: 0,
             material_graph_params: Vec::new(),
             registered_graphs: std::collections::HashMap::new(),
+            override_material_slots: std::collections::HashMap::new(),
             unknown_graph_logged: std::collections::HashSet::new(),
             shadow_pass,
             normal_pass,

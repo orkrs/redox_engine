@@ -920,15 +920,16 @@ fn push_draw_items(
             if plan.wireframe_overlay {
                 wire_lines.extend(mesh_wireframe_lines(&r.cpu_mesh, model, wire_color));
             }
-            (
-                r.mesh_slot,
-                if selected_id == Some(item.entity_id) {
-                    selected_mat
-                } else {
-                    r.material_slot
-                },
-                r.local_bounds.transform(model),
-            )
+            // Selection highlight wins; otherwise per-entity overrides (F5-03)
+            // resolve to a cached managed slot over the glTF material slot.
+            let material_slot = if selected_id == Some(item.entity_id) {
+                selected_mat
+            } else if item.material_overrides.is_empty() {
+                r.material_slot
+            } else {
+                renderer.material_slot_with_overrides(r.material_slot, &item.material_overrides)
+            };
+            (r.mesh_slot, material_slot, r.local_bounds.transform(model))
         } else {
             let mat = if selected_id == Some(item.entity_id) {
                 selected_mat

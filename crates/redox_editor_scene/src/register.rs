@@ -6,7 +6,10 @@ use redox_editor_core::selection::Visibility;
 use redox_gameplay::AttributeSet;
 use redox_physics::Velocity;
 use redox_reflect::{ReflectValue, TypeRegistry, register_engine_defaults};
-use redox_render::{Camera, DirectionalLight, MaterialHandle, MeshHandle, PointLight, SpotLight};
+use redox_render::{
+    Camera, DirectionalLight, MaterialHandle, MaterialParamOverrides, MeshHandle, PointLight,
+    SpotLight,
+};
 use redox_scene::{AssetRefs, Name, Tag};
 
 fn read_handle_value(
@@ -48,6 +51,7 @@ pub fn register_scene_components(registry: &mut TypeRegistry) {
     registry.register::<Camera>();
     registry.register::<MeshHandle>();
     registry.register::<MaterialHandle>();
+    registry.register::<MaterialParamOverrides>();
     registry.register::<AssetRefs>();
     registry.register::<Velocity>();
     registry.register::<AttributeSet>();

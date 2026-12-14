@@ -180,6 +180,10 @@ pub struct Renderer {
     /// Registered graph sources keyed by [`crate::material::MaterialGraphId`].
     pub(crate) registered_graphs:
         std::collections::HashMap<crate::material::MaterialGraphId, redox_matgraph::MaterialGraph>,
+    /// Override slots minted by `material_slot_with_overrides` (F5-03), keyed by
+    /// (base slot, resolved parameter bits). Never evicted in v1 — bounded by the
+    /// number of distinct override sets used in the session.
+    pub(crate) override_material_slots: std::collections::HashMap<(usize, Vec<u32>), usize>,
     /// Unknown graph ids already warned once this session.
     pub(crate) unknown_graph_logged: std::collections::HashSet<crate::material::MaterialGraphId>,
     /// Shadow depth pass.

@@ -22,7 +22,7 @@ pub mod hlod_gpu;
 pub mod light;
 pub mod lightmap;
 pub mod material;
-mod material_instance;
+pub mod material_instance;
 pub mod material_layers;
 /// Shader modules of material graph variants (MAT-02 step 5).
 pub mod matgraph_cache;
@@ -75,7 +75,8 @@ pub use renderer::{
 pub use skinning::{SkinnedMeshBinding, SkinningMode};
 pub use surface::{SurfaceError, acquire_surface_texture};
 pub use systems::{
-    FrameRenderObjects, MaterialHandle, MeshHandle, PreviousTransform, RenderObject, Transform,
+    FrameRenderObjects, MaterialHandle, MaterialParamOverride, MaterialParamOverrides, MeshHandle,
+    PreviousTransform, RenderObject, Transform,
 };
 // TAA public surface
 pub use pass::taa::{TaaUniform, halton_jitter_ndc};

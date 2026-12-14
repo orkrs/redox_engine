@@ -5,6 +5,7 @@
 
 use redox_asset::{GltfMeshData, GltfSceneData, load_scene_from_path};
 use redox_math::{Aabb, Vec3};
+use redox_render::systems::MaterialParamOverride;
 use redox_render::{Material, Mesh, Renderer, mesh::Vertex, mesh::tangent};
 use redox_scene::AssetRef;
 use std::collections::HashMap;
@@ -55,6 +56,8 @@ pub struct ViewportDrawItem {
     pub mesh_path: Option<PathBuf>,
     /// Persisted GUID/path from scene [`AssetRefs`].
     pub mesh_ref: Option<ViewportSceneAssetRef>,
+    /// Per-entity material parameter overrides (F5-03); empty = shared slot.
+    pub material_overrides: Vec<MaterialParamOverride>,
 }
 
 /// Resolved GPU resources for one cached file.

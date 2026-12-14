@@ -15,7 +15,8 @@ use redox_editor_core::inspector_model::{InspectorModel, Row, RowValue};
 use redox_editor_core::{EditorLog, UndoCommand, UndoStack};
 use redox_gameplay::AttributeSet;
 use redox_reflect::meta::FieldError;
-use redox_reflect::{ReflectValue, TypeRegistry};
+use redox_reflect::{Reflect, ReflectValue, TypeRegistry};
+use redox_render::systems::{MaterialHandle, MaterialParamOverride, MaterialParamOverrides};
 
 /// Panel state kept between frames.
 #[derive(Clone, Default)]
@@ -23,6 +24,8 @@ struct PanelState {
     filter: String,
     show_advanced: bool,
     add_filter: String,
+    /// New material override name being typed (F5-03 section).
+    override_name: String,
     /// Component type waiting for a dependency prompt answer.
     pending_add: Option<(&'static str, DependencyPromptAnswer)>,
 }
@@ -180,6 +183,17 @@ fn draw(
                 }
             });
     }
+
+    material_overrides_section(
+        ui,
+        registry,
+        world_ref,
+        entities,
+        &model,
+        state,
+        log,
+        &mut pending,
+    );
 
     ui.separator();
     let mut add_request: Option<&'static str> = None;
@@ -355,6 +369,97 @@ fn push_result(
 }
 
 /// Applies the commands and records them as one undo step.
+/// Per-entity material parameter overrides (F5-03) for the primary entity.
+///
+/// Shown when the primary entity carries a `MaterialHandle` or existing
+/// overrides. Edits go through `InspectorModel::edit` on the component's
+/// `values` field, so they undo/commit exactly like ordinary inspector rows
+/// (and apply to the whole selection, like row edits do).
+#[allow(clippy::too_many_arguments)]
+fn material_overrides_section(
+    ui: &mut Ui,
+    registry: &TypeRegistry,
+    world_ref: &World,
+    entities: &[Entity],
+    model: &InspectorModel,
+    state: &mut PanelState,
+    log: &EditorLog,
+    pending: &mut Vec<UndoCommand>,
+) {
+    let primary = entities[0];
+    let current = world_ref
+        .get_component::<MaterialParamOverrides>(primary)
+        .cloned();
+    let has_material = world_ref.get_component::<MaterialHandle>(primary).is_some();
+    if current.is_none() && !has_material {
+        return;
+    }
+    egui::CollapsingHeader::new("Material param overrides")
+        .default_open(false)
+        .show(ui, |ui| {
+            let Some(mut edited) = current.clone() else {
+                ui.label("No overrides yet — add MaterialParamOverrides via Add Component.");
+                return;
+            };
+            let mut changed = false;
+            let mut remove_idx: Option<usize> = None;
+            for (i, ov) in edited.values.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(&ov.name);
+                    for (axis, channel) in ['x', 'y', 'z', 'w'].iter().zip(ov.value.iter_mut()) {
+                        let response = ui.add(
+                            egui::DragValue::new(channel)
+                                .speed(0.05)
+                                .prefix(format!("{axis} ")),
+                        );
+                        if response.changed() {
+                            changed = true;
+                        }
+                    }
+                    if ui.small_button("✕").clicked() {
+                        remove_idx = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove_idx {
+                edited.values.remove(i);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Param name:");
+                ui.text_edit_singleline(&mut state.override_name);
+                if ui.button("Add override").clicked() {
+                    let name = state.override_name.trim().to_owned();
+                    if !name.is_empty() && edited.get(&name).is_none() {
+                        edited.values.push(MaterialParamOverride {
+                            name,
+                            value: [0.0, 0.0, 0.0, 1.0],
+                        });
+                        state.override_name.clear();
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                let value = edited
+                    .to_value()
+                    .field("values")
+                    .cloned()
+                    .unwrap_or(ReflectValue::Null);
+                match model.edit(
+                    registry,
+                    world_ref,
+                    "MaterialParamOverrides",
+                    "values",
+                    value,
+                ) {
+                    Ok(commands) => pending.extend(commands),
+                    Err(error) => log.warn(format!("Material overrides: {error}")),
+                }
+            }
+        });
+}
+
 fn commit(
     registry: &TypeRegistry,
     world: &mut World,

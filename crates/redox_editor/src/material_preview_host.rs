@@ -9,8 +9,10 @@ use redox_render::camera::Camera;
 use redox_render::frame::FrameView;
 use redox_render::light::{DirectionalLight, LightScene};
 use redox_render::material::MaterialGraphId;
+use redox_render::material_instance::resolve_instance_params;
 use redox_render::mesh::primitive::{create_cube, create_sphere};
 use redox_render::shadow::ShadowClass;
+use redox_render::systems::MaterialParamOverride;
 use redox_render::{Material, RenderObject, Renderer};
 
 use crate::render_host::RenderHost;
@@ -24,6 +26,9 @@ pub struct MaterialPreviewRig {
     cube_mesh: usize,
     plane_mesh: usize,
     last_revision: u64,
+    /// Overrides applied at the last sync (F5-03); the revision gate alone
+    /// would miss override-only changes from the inspector.
+    last_overrides: Vec<MaterialParamOverride>,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
 }
@@ -59,6 +64,7 @@ pub fn init_material_preview(renderer: &mut Renderer) -> MaterialPreviewRig {
         cube_mesh,
         plane_mesh,
         last_revision: u64::MAX,
+        last_overrides: Vec::new(),
         color_view: color_tex.create_view(&Default::default()),
         color_tex,
     }
@@ -69,6 +75,7 @@ impl RenderHost {
         &mut self,
         session: Option<&MaterialEditorSession>,
         registry: &mut MaterialGraphRegistry,
+        overrides: &[MaterialParamOverride],
     ) {
         let Some(rig) = self.material_preview.as_mut() else {
             return;
@@ -79,7 +86,10 @@ impl RenderHost {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if session.preview_revision == rig.last_revision || !session.compile.errors.is_empty() {
+        if (session.preview_revision == rig.last_revision
+            && overrides == rig.last_overrides.as_slice())
+            || !session.compile.errors.is_empty()
+        {
             return;
         }
         let graph = session.document.graph.clone();
@@ -92,8 +102,11 @@ impl RenderHost {
                 UNTITLED_GRAPH_ID
             });
         renderer.register_material_graph(MaterialGraphId(graph_id), graph);
-        let _ = renderer.set_material_graph(rig.material_slot, &session.document.graph, &[]);
+        // F5-03: per-entity overrides resolve by name over the graph defaults.
+        let params = resolve_instance_params(&session.document.graph, overrides);
+        let _ = renderer.set_material_graph(rig.material_slot, &session.document.graph, &params);
         rig.last_revision = session.preview_revision;
+        rig.last_overrides = overrides.to_vec();
         self.draw_material_preview(session);
     }
 

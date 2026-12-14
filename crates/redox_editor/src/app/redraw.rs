@@ -518,10 +518,26 @@ impl EditorApp {
     /// Resize the RTT to last frame's dock viewport rect; re-register the egui texture.
     fn sync_material_preview_gpu(&mut self) {
         let session_snapshot = self.ui_ctx.material.lock().clone();
+        // F5-03: the preview shows the selected entity's overrides over the
+        // open graph's defaults, resolved by name in the sync call.
+        let preview_overrides: Vec<redox_render::MaterialParamOverride> = {
+            let selection = self.core.selection.lock();
+            match selection.primary {
+                Some(entity) => {
+                    let world = self.core.world.lock();
+                    world
+                        .get_component::<redox_render::MaterialParamOverrides>(entity)
+                        .map(|o| o.values.clone())
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            }
+        };
         if let Some(host) = self.render_host.as_mut() {
             host.sync_material_preview(
                 session_snapshot.as_ref(),
                 &mut self.material_graph_registry,
+                &preview_overrides,
             );
             if let (Some(view), Some(gpu_renderer), Some(engine)) = (
                 host.material_preview_view(),

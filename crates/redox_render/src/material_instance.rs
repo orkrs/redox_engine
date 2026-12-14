@@ -115,4 +115,164 @@ impl crate::renderer::Renderer {
         }
         result
     }
+
+    /// Returns the material slot that renders `base_slot` with per-entity
+    /// parameter overrides applied (F5-03), minting and caching a managed
+    /// instance slot on first use.
+    ///
+    /// Overrides resolve by parameter *name* against the base slot's graph
+    /// (see [`resolve_instance_params`]); slots are cached by
+    /// `(base_slot, resolved parameter bits)`, so identical override sets
+    /// share one slot and no slot is created per frame. Returns `base_slot`
+    /// unchanged when there is nothing to override: empty overrides, an
+    /// out-of-range slot, a slot without a graph, or a graph that is not
+    /// registered on this renderer.
+    pub fn material_slot_with_overrides(
+        &mut self,
+        base_slot: usize,
+        overrides: &[crate::systems::MaterialParamOverride],
+    ) -> usize {
+        if overrides.is_empty() {
+            return base_slot;
+        }
+        let Some(instance) = self.material_instances.get(base_slot).cloned() else {
+            return base_slot;
+        };
+        let Some(graph_id) = instance.graph else {
+            return base_slot;
+        };
+        let Some(graph) = self.registered_graphs.get(&graph_id) else {
+            return base_slot;
+        };
+        let params = resolve_instance_params(graph, overrides);
+        let key: Vec<u32> = params
+            .iter()
+            .flat_map(|p| p.iter().map(|v| v.to_bits()))
+            .collect();
+        let cache_key = (base_slot, key);
+        if let Some(&slot) = self.override_material_slots.get(&cache_key) {
+            return slot;
+        }
+        let slot = self.add_material(instance.material.clone());
+        self.set_material_instance_slot(slot, instance, params);
+        self.override_material_slots.insert(cache_key, slot);
+        slot
+    }
+}
+
+/// Resolves named per-entity overrides against a graph's `Param` nodes, in
+/// graph node order (the order `set_material_graph` consumes parameters):
+/// each `Param` takes the override with its name (last entry wins), or its
+/// graph default when no override names it. Overrides naming no `Param` are
+/// ignored.
+pub fn resolve_instance_params(
+    graph: &MaterialGraph,
+    overrides: &[crate::systems::MaterialParamOverride],
+) -> Vec<[f32; 4]> {
+    let mut params = Vec::new();
+    for node in &graph.nodes {
+        if let redox_matgraph::NodeKind::Param { name, default, .. } = &node.kind {
+            let value = overrides
+                .iter()
+                .rev()
+                .find(|o| &o.name == name)
+                .map(|o| o.value)
+                .unwrap_or(*default);
+            params.push(value);
+        }
+    }
+    params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::systems::{MaterialParamOverride, MaterialParamOverrides};
+    use redox_matgraph::{Node, NodeKind};
+
+    fn graph_with_params() -> MaterialGraph {
+        MaterialGraph {
+            version: 1,
+            name: "test".into(),
+            nodes: vec![
+                Node {
+                    id: 1,
+                    kind: NodeKind::Param {
+                        name: "tint".into(),
+                        ty: redox_matgraph::Ty::Vec3,
+                        default: [0.5, 0.5, 0.5, 0.0],
+                    },
+                    inputs: vec![],
+                },
+                Node {
+                    id: 2,
+                    kind: NodeKind::Param {
+                        name: "scale".into(),
+                        ty: redox_matgraph::Ty::F32,
+                        default: [1.0, 0.0, 0.0, 0.0],
+                    },
+                    inputs: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn overrides_resolve_by_name_in_graph_order() {
+        let graph = graph_with_params();
+        let overrides = vec![
+            MaterialParamOverride {
+                name: "scale".into(),
+                value: [3.0, 0.0, 0.0, 0.0],
+            },
+            MaterialParamOverride {
+                name: "tint".into(),
+                value: [1.0, 0.0, 0.0, 0.0],
+            },
+            // Unknown names are ignored, not an error.
+            MaterialParamOverride {
+                name: "nope".into(),
+                value: [9.0; 4],
+            },
+        ];
+        let params = resolve_instance_params(&graph, &overrides);
+        assert_eq!(params, vec![[1.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn missing_override_falls_back_to_the_graph_default() {
+        let graph = graph_with_params();
+        let params = resolve_instance_params(&graph, &[]);
+        assert_eq!(params, vec![[0.5, 0.5, 0.5, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn override_setter_replaces_by_name() {
+        let mut overrides = MaterialParamOverrides::default();
+        overrides.set("tint", [1.0, 0.0, 0.0, 0.0]);
+        overrides.set("tint", [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(overrides.values.len(), 1);
+        assert_eq!(overrides.get("tint"), Some(&[0.0, 1.0, 0.0, 0.0]));
+        assert_eq!(overrides.get("absent"), None);
+    }
+
+    #[test]
+    fn overrides_reflect_roundtrip() {
+        use redox_reflect::Reflect;
+        let original = MaterialParamOverrides::new(vec![
+            MaterialParamOverride {
+                name: "tint".into(),
+                value: [1.0, 0.25, 0.0, 1.0],
+            },
+            MaterialParamOverride {
+                name: "scale".into(),
+                value: [2.0, 0.0, 0.0, 0.0],
+            },
+        ]);
+        let mut restored = MaterialParamOverrides::default();
+        restored
+            .apply(&original.to_value())
+            .expect("reflect apply succeeds");
+        assert_eq!(restored, original);
+    }
 }

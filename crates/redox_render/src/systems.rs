@@ -104,6 +104,153 @@ impl Reflect for MaterialHandle {
     }
 }
 
+/// One named material-graph parameter override (F5-03): the entity-local
+/// value for the graph `Param` node with this name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialParamOverride {
+    /// Graph `Param` node name this value binds to.
+    pub name: String,
+    /// Parameter value (vec4 channels; graph types read what they need).
+    pub value: [f32; 4],
+}
+
+impl Reflect for MaterialParamOverride {
+    fn type_name() -> &'static str {
+        "MaterialParamOverride"
+    }
+
+    fn to_value(&self) -> ReflectValue {
+        ReflectValue::Struct {
+            type_name: Self::type_name().into(),
+            fields: vec![
+                ("name".into(), ReflectValue::String(self.name.clone())),
+                (
+                    "value".into(),
+                    ReflectValue::List(
+                        self.value
+                            .iter()
+                            .map(|v| ReflectValue::F64(f64::from(*v)))
+                            .collect(),
+                    ),
+                ),
+            ],
+        }
+    }
+
+    fn apply(&mut self, value: &ReflectValue) -> Result<(), ReflectError> {
+        if let Some(name) = value.field("name").and_then(ReflectValue::as_string) {
+            self.name = name.to_string();
+        }
+        if let Some(ReflectValue::List(parts)) = value.field("value") {
+            for (i, part) in parts.iter().enumerate().take(4) {
+                if let Some(v) = part.as_f32() {
+                    self.value[i] = v;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-entity material parameter overrides (F5-03), layered over the
+/// asset-level graph `Param` defaults of the entity's material.
+///
+/// Overrides are keyed by parameter *name*, so reordering graph nodes does
+/// not rebind them; unknown names are ignored at resolve time. Entities
+/// sharing one material handle but carrying different overrides render
+/// through different managed material slots (see
+/// `Renderer::material_slot_with_overrides`); entities without this
+/// component (or with an empty one) use the shared base slot unchanged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialParamOverrides {
+    /// Overrides in user order (later entries win on duplicate names).
+    pub values: Vec<MaterialParamOverride>,
+}
+
+impl MaterialParamOverrides {
+    /// Creates an override set from explicit entries.
+    pub fn new(values: Vec<MaterialParamOverride>) -> Self {
+        Self { values }
+    }
+
+    /// Whether no overrides are present.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Value bound to `name`, if any (last entry wins).
+    pub fn get(&self, name: &str) -> Option<&[f32; 4]> {
+        self.values
+            .iter()
+            .rev()
+            .find(|o| o.name == name)
+            .map(|o| &o.value)
+    }
+
+    /// Sets the override for `name`, replacing any existing entry.
+    pub fn set(&mut self, name: impl Into<String>, value: [f32; 4]) {
+        let name = name.into();
+        if let Some(existing) = self.values.iter_mut().rev().find(|o| o.name == name) {
+            existing.value = value;
+        } else {
+            self.values.push(MaterialParamOverride { name, value });
+        }
+    }
+}
+
+impl Reflect for MaterialParamOverrides {
+    fn type_name() -> &'static str {
+        "MaterialParamOverrides"
+    }
+
+    fn reflect_schema() -> redox_reflect::ReflectSchema {
+        use redox_reflect::meta::{FieldMeta, TypeMeta};
+        use redox_reflect::{ReflectField, ReflectSchema};
+        ReflectSchema {
+            type_name: Self::type_name(),
+            fields: vec![ReflectField {
+                name: "values",
+                type_name: "Vec<MaterialParamOverride>",
+                meta: FieldMeta {
+                    label: Some("Overrides"),
+                    tooltip: Some("Per-entity material graph parameter overrides, by name"),
+                    ..Default::default()
+                },
+            }],
+            meta: TypeMeta {
+                category: Some("Material"),
+                tooltip: Some("Overrides this entity's material graph parameters"),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn to_value(&self) -> ReflectValue {
+        ReflectValue::Struct {
+            type_name: Self::type_name().into(),
+            fields: vec![(
+                "values".into(),
+                ReflectValue::List(self.values.iter().map(Reflect::to_value).collect()),
+            )],
+        }
+    }
+
+    fn apply(&mut self, value: &ReflectValue) -> Result<(), ReflectError> {
+        if let Some(ReflectValue::List(items)) = value.field("values") {
+            self.values.clear();
+            for item in items {
+                let mut entry = MaterialParamOverride {
+                    name: String::new(),
+                    value: [0.0; 4],
+                };
+                entry.apply(item)?;
+                self.values.push(entry);
+            }
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-frame render data
 // ---------------------------------------------------------------------------
@@ -185,14 +332,34 @@ fn build_render_object(
     }
 }
 
+/// Resolves the material slot for one entity: the shared base slot for its
+/// material handle, or a cached override slot when the entity carries
+/// non-empty [`MaterialParamOverrides`] (F5-03). `None` when the handle has
+/// not been uploaded yet.
+fn resolve_material_slot(
+    world: &World,
+    renderer: &mut Renderer,
+    entity: Entity,
+    material: &MaterialHandle,
+) -> Option<usize> {
+    let base = renderer.get_material_index(material.0)?;
+    match world.get_component::<MaterialParamOverrides>(entity) {
+        Some(overrides) if !overrides.is_empty() => {
+            Some(renderer.material_slot_with_overrides(base, &overrides.values))
+        }
+        _ => Some(base),
+    }
+}
+
 /// Extracts render data into `out`, clearing it first.
 ///
 /// Uses an archetype query over `(Transform, MeshHandle, MaterialHandle)` so
-/// work scales with renderables, not total entity count. Accepts a
-/// `&Renderer` (a `&RenderContext` deref-coerces to it).
+/// work scales with renderables, not total entity count. Takes `&mut
+/// Renderer` because per-entity material overrides may create/cache GPU
+/// slots (F5-03); a `&RenderContext` deref-mut coerces to it.
 pub fn extract_render_objects_into(
     world: &World,
-    renderer: &Renderer,
+    renderer: &mut Renderer,
     out: &mut Vec<RenderObject>,
 ) {
     out.clear();
@@ -206,7 +373,7 @@ pub fn extract_render_objects_into(
         let Some(mesh_index) = renderer.get_mesh_index(mesh.0) else {
             continue;
         };
-        let Some(material_index) = renderer.get_material_index(material.0) else {
+        let Some(material_index) = resolve_material_slot(world, renderer, entity, material) else {
             continue;
         };
         out.push(build_render_object(
@@ -223,7 +390,7 @@ pub fn extract_render_objects_into(
 /// Extracts render data from the ECS world. Entities with [`MeshHandle`] and
 /// [`MaterialHandle`] are included only if the render context has already
 /// uploaded those assets (e.g. after [`sync_assets_to_render`]).
-pub fn extract_render_objects(world: &World, renderer: &Renderer) -> Vec<RenderObject> {
+pub fn extract_render_objects(world: &World, renderer: &mut Renderer) -> Vec<RenderObject> {
     let mut render_objects = Vec::new();
     extract_render_objects_into(world, renderer, &mut render_objects);
     render_objects
@@ -237,6 +404,7 @@ struct CachedEntry {
     material: MaterialHandle,
     transform_tick: u32,
     global_tick: u32,
+    overrides_tick: u32,
     mesh_index: usize,
     material_index: usize,
 }
@@ -290,7 +458,7 @@ impl RenderExtractCache {
     /// Extracts into `out` (cleared first), reusing unchanged entries.
     /// Entries for entities no longer yielded (despawned, deactivated, or
     /// unresolvable) are pruned.
-    pub fn extract(&mut self, world: &World, renderer: &Renderer, out: &mut Vec<RenderObject>) {
+    pub fn extract(&mut self, world: &World, renderer: &mut Renderer, out: &mut Vec<RenderObject>) {
         out.clear();
         let mut yielded: HashSet<Entity> = HashSet::new();
 
@@ -304,13 +472,17 @@ impl RenderExtractCache {
             let Some(mesh_index) = renderer.get_mesh_index(mesh.0) else {
                 continue;
             };
-            let Some(material_index) = renderer.get_material_index(material.0) else {
+            let Some(material_index) = resolve_material_slot(world, renderer, entity, material)
+            else {
                 continue;
             };
             yielded.insert(entity);
 
             let transform_tick = world.component_tick::<Transform>(entity).unwrap_or(0);
             let global_tick = world.component_tick::<GlobalTransform>(entity).unwrap_or(0);
+            let overrides_tick = world
+                .component_tick::<MaterialParamOverrides>(entity)
+                .unwrap_or(0);
             let color = legacy_color(renderer, material_index);
 
             let valid = self.entries.get(&entity).is_some_and(|c| {
@@ -318,6 +490,7 @@ impl RenderExtractCache {
                     && c.material == *material
                     && c.transform_tick == transform_tick
                     && c.global_tick == global_tick
+                    && c.overrides_tick == overrides_tick
                     && c.mesh_index == mesh_index
                     && c.material_index == material_index
                     && c.object.color == color
@@ -345,6 +518,7 @@ impl RenderExtractCache {
                     material: *material,
                     transform_tick,
                     global_tick,
+                    overrides_tick,
                     mesh_index,
                     material_index,
                 },

@@ -4,6 +4,7 @@ use redox_ecs::World;
 use redox_editor_ui::EditorMeshProxy;
 use redox_editor_viewport::{ViewportDrawItem, ViewportSceneAssetRef};
 use redox_math::Transform;
+use redox_render::MaterialParamOverrides;
 use redox_scene::AssetRefs;
 
 /// Collects every visible entity with a transform for viewport rendering.
@@ -23,11 +24,16 @@ pub fn collect_viewport_draws(world: &World) -> Vec<ViewportDrawItem> {
             .get_component::<AssetRefs>(entity)
             .and_then(|refs| refs.get("MeshHandle"))
             .and_then(ViewportSceneAssetRef::from_scene_ref);
+        let material_overrides = world
+            .get_component::<MaterialParamOverrides>(entity)
+            .map(|o| o.values.clone())
+            .unwrap_or_default();
         out.push(ViewportDrawItem {
             entity_id: entity.id(),
             transform,
             mesh_path,
             mesh_ref,
+            material_overrides,
         });
     }
     out

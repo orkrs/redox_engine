@@ -52,14 +52,14 @@ fn extract_cache_reuses_unchanged_objects() {
     let mut cache = RenderExtractCache::new();
     let mut out = Vec::new();
 
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(out.len(), 3);
     assert_eq!(cache.rebuilds(), 3);
     assert_eq!(cache.reuses(), 0);
     assert_eq!(cache.cached(), 3);
 
     // Unchanged world: everything is a reuse, nothing rebuilt.
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(out.len(), 3);
     assert_eq!(cache.rebuilds(), 3, "no rebuilds expected");
     assert_eq!(cache.reuses(), 3);
@@ -72,7 +72,7 @@ fn extract_cache_reuses_unchanged_objects() {
         .translation
         .x = 42.0;
     let before: Vec<f32> = out.iter().map(|o| translation_x(&o.model_matrix)).collect();
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(cache.rebuilds(), 4, "only the mutated object rebuilds");
     assert_eq!(cache.reuses(), 5);
     let after: Vec<f32> = out.iter().map(|o| translation_x(&o.model_matrix)).collect();
@@ -85,7 +85,7 @@ fn extract_cache_reuses_unchanged_objects() {
 
     // Despawn prunes the cache entry.
     world.despawn(entities[0]);
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(out.len(), 2);
     assert_eq!(cache.cached(), 2);
     assert_eq!(cache.rebuilds(), 4, "despawn must not rebuild survivors");
@@ -118,12 +118,12 @@ fn extract_cache_reacts_to_component_removal() {
 
     let mut cache = RenderExtractCache::new();
     let mut out = Vec::new();
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(out.len(), 1);
 
     // Removing MaterialHandle makes the entity unresolvable for extraction.
     assert!(world.remove_component::<MaterialHandle>(e));
-    cache.extract(&world, &renderer, &mut out);
+    cache.extract(&world, &mut renderer, &mut out);
     assert_eq!(out.len(), 0);
     assert_eq!(cache.cached(), 0, "unresolvable entry pruned");
 }
