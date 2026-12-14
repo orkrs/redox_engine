@@ -17,3 +17,9 @@ path = "src/lib.rs"
 name = "coins"
 path = "examples/coins.rs"
 crate-type = ["cdylib"]
+
+# Named-action input example (F6-02), built the same way for wasm32.
+[[example]]
+name = "actions"
+path = "examples/actions.rs"
+crate-type = ["cdylib"]

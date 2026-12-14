@@ -55,6 +55,10 @@ pub struct ApiPermissions {
     /// `sys.set_active`), which the host applies after the call. Other commands are game commands
     /// and are not affected by this switch.
     pub commands_system: bool,
+    /// Allows importing the action-input queries `env.input_action`, `env.input_pressed`
+    /// and `env.input_released` (F6-02). Named f32 inputs (`env.get_f32`) are the older
+    /// `state` switch and stay available in every profile that permits `state`.
+    pub input_actions: bool,
 }
 
 impl ApiPermissions {
@@ -68,6 +72,7 @@ impl ApiPermissions {
             entity_values: true,
             nav: true,
             commands_system: true,
+            input_actions: true,
         }
     }
 
@@ -83,6 +88,7 @@ impl ApiPermissions {
             entity_values: false,
             nav: false,
             commands_system: false,
+            input_actions: false,
         }
     }
 
@@ -96,6 +102,7 @@ impl ApiPermissions {
             entity_values: false,
             nav: false,
             commands_system: false,
+            input_actions: false,
         }
     }
 }

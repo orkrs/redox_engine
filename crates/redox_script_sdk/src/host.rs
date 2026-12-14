@@ -21,6 +21,21 @@ pub(crate) fn set_f32(name: &str, value: f32) {
     imp::set_f32(name, value);
 }
 
+/// Level of named action `name` (0.0 when never set).
+pub(crate) fn input_action(name: &str) -> f32 {
+    imp::input_action(name)
+}
+
+/// 1 while action `name`'s pressed edge lives (-pulse, see `redox_script`).
+pub(crate) fn input_pressed(name: &str) -> i32 {
+    imp::input_pressed(name)
+}
+
+/// 1 while action `name`'s released edge lives.
+pub(crate) fn input_released(name: &str) -> i32 {
+    imp::input_released(name)
+}
+
 /// Emits event `name` with `value`.
 pub(crate) fn emit_event(name: &str, value: f32) {
     imp::emit_event(name, value);
@@ -92,6 +107,12 @@ mod imp {
         fn raw_get_f32(name: i32, name_len: i32) -> f32;
         #[link_name = "set_f32"]
         fn raw_set_f32(name: i32, name_len: i32, value: f32);
+        #[link_name = "input_action"]
+        fn raw_input_action(name: i32, name_len: i32) -> f32;
+        #[link_name = "input_pressed"]
+        fn raw_input_pressed(name: i32, name_len: i32) -> i32;
+        #[link_name = "input_released"]
+        fn raw_input_released(name: i32, name_len: i32) -> i32;
         #[link_name = "emit_event"]
         fn raw_emit_event(name: i32, name_len: i32, value: f32);
         #[link_name = "emit_command"]
@@ -153,6 +174,21 @@ mod imp {
                 value,
             )
         }
+    }
+
+    pub(super) fn input_action(name: &str) -> f32 {
+        // SAFETY: as in `get_f32`.
+        unsafe { raw_input_action(addr_of_slice(name.as_bytes()), len_of(name.as_bytes())) }
+    }
+
+    pub(super) fn input_pressed(name: &str) -> i32 {
+        // SAFETY: as in `get_f32`.
+        unsafe { raw_input_pressed(addr_of_slice(name.as_bytes()), len_of(name.as_bytes())) }
+    }
+
+    pub(super) fn input_released(name: &str) -> i32 {
+        // SAFETY: as in `get_f32`.
+        unsafe { raw_input_released(addr_of_slice(name.as_bytes()), len_of(name.as_bytes())) }
     }
 
     pub(super) fn emit_event(name: &str, value: f32) {
@@ -303,6 +339,15 @@ mod imp {
         0.0
     }
     pub(super) fn set_f32(_name: &str, _value: f32) {}
+    pub(super) fn input_action(_name: &str) -> f32 {
+        0.0
+    }
+    pub(super) fn input_pressed(_name: &str) -> i32 {
+        0
+    }
+    pub(super) fn input_released(_name: &str) -> i32 {
+        0
+    }
     pub(super) fn emit_event(_name: &str, _value: f32) {}
     pub(super) fn emit_command(_name: &str, _args: [f32; 3]) {}
     pub(super) fn raycast(_origin: [f32; 3], _direction: [f32; 3], _max: f32) -> f32 {
@@ -346,8 +391,17 @@ mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
+    /// One preset action state in the fake host (F6-02 tests).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct FakeAction {
+        pub(crate) value: f32,
+        pub(crate) pressed: bool,
+        pub(crate) released: bool,
+    }
+
     pub(crate) struct FakeHost {
         pub(crate) inputs: HashMap<String, f32>,
+        pub(crate) actions: HashMap<String, FakeAction>,
         pub(crate) outputs: HashMap<String, f32>,
         pub(crate) events: Vec<(String, f32)>,
         pub(crate) commands: Vec<(String, [f32; 3])>,
@@ -366,6 +420,7 @@ mod imp {
         fn default() -> Self {
             Self {
                 inputs: HashMap::new(),
+                actions: HashMap::new(),
                 outputs: HashMap::new(),
                 events: Vec::new(),
                 commands: Vec::new(),
@@ -398,6 +453,18 @@ mod imp {
         with(|h| {
             h.outputs.insert(name.to_string(), value);
         });
+    }
+
+    pub(super) fn input_action(name: &str) -> f32 {
+        with(|h| h.actions.get(name).map_or(0.0, |a| a.value))
+    }
+
+    pub(super) fn input_pressed(name: &str) -> i32 {
+        with(|h| i32::from(h.actions.get(name).is_some_and(|a| a.pressed)))
+    }
+
+    pub(super) fn input_released(name: &str) -> i32 {
+        with(|h| i32::from(h.actions.get(name).is_some_and(|a| a.released)))
     }
 
     pub(super) fn emit_event(name: &str, value: f32) {
@@ -492,3 +559,7 @@ pub(crate) fn fake_reset() {
 pub(crate) fn fake_with<R>(f: impl FnOnce(&mut imp::FakeHost) -> R) -> R {
     imp::with(f)
 }
+
+/// The fake host's per-action state record (test builds only).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use imp::FakeAction;

@@ -18,6 +18,26 @@ pub fn output(name: &str, value: f32) {
     host::set_f32(name, value);
 }
 
+/// Level of the named input action `name` (0.0 when never set). Digital
+/// actions read 0.0/1.0; analog actions read their axis value.
+pub fn action(name: &str) -> f32 {
+    host::input_action(name)
+}
+
+/// Whether action `name` became active since the previous guest call.
+///
+/// Edges are pulses: the host clears them after the first call that follows
+/// the set, so `action_pressed` is true for exactly one update per press.
+pub fn action_pressed(name: &str) -> bool {
+    host::input_pressed(name) != 0
+}
+
+/// Whether action `name` became inactive since the previous guest call
+/// (pulse semantics as in [`action_pressed`]).
+pub fn action_released(name: &str) -> bool {
+    host::input_released(name) != 0
+}
+
 /// Emits the event `name` with `value`. The host collects events of this call (at most 256).
 pub fn emit(name: &str, value: f32) {
     host::emit_event(name, value);
@@ -108,5 +128,38 @@ mod tests {
         assert_eq!(raycast([0.0; 3], [0.0, 0.0, -1.0], 10.0), None);
         fake_with(|h| h.raycast = 2.5);
         assert_eq!(raycast([0.0; 3], [0.0, 0.0, -1.0], 10.0), Some(2.5));
+    }
+
+    #[test]
+    fn actions_read_level_and_edges_with_unknown_defaults() {
+        fake_reset();
+        assert_eq!(action("jump"), 0.0);
+        assert!(!action_pressed("jump"));
+        assert!(!action_released("jump"));
+
+        fake_with(|h| {
+            h.actions.insert(
+                "jump".into(),
+                crate::host::FakeAction {
+                    value: 1.0,
+                    pressed: true,
+                    released: false,
+                },
+            );
+            h.actions.insert(
+                "move".into(),
+                crate::host::FakeAction {
+                    value: -0.5,
+                    pressed: false,
+                    released: true,
+                },
+            );
+        });
+        assert_eq!(action("jump"), 1.0);
+        assert!(action_pressed("jump"));
+        assert!(!action_released("jump"));
+        assert_eq!(action("move"), -0.5);
+        assert!(!action_pressed("move"));
+        assert!(action_released("move"));
     }
 }

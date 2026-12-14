@@ -1,6 +1,8 @@
 //! The private engine abstraction: a backend compiles modules into instances.
 
-use crate::{ScriptCommand, ScriptError, ScriptEvent, WorldQueries, config::ScriptConfig};
+use crate::{
+    ScriptActionState, ScriptCommand, ScriptError, ScriptEvent, WorldQueries, config::ScriptConfig,
+};
 
 /// A WebAssembly engine able to turn module bytes into runnable instances.
 pub(crate) trait ScriptBackend {
@@ -26,6 +28,12 @@ pub(crate) trait BackendInstance {
     fn read_global_f32(&self, name: &str) -> Option<f32>;
     /// Sets a named input readable by the script.
     fn set_input(&mut self, name: &str, value: f32);
+    /// Sets the full state (level + edges) of a named input action.
+    fn set_action_state(&mut self, name: &str, state: ScriptActionState);
+    /// Clears pressed/released edges on every action (levels persist).
+    fn clear_action_edges(&mut self);
+    /// Copies every action state set so far (used when the module is reloaded).
+    fn actions(&self) -> Vec<(String, ScriptActionState)>;
     /// Copies every input set so far (used when the module is reloaded).
     fn inputs(&self) -> Vec<(String, f32)>;
     /// Latest value the script stored under `name`.

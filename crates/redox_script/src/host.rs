@@ -234,6 +234,9 @@ pub(crate) struct HostData {
     pub(crate) clock: f32,
     logs: VecDeque<String>,
     inputs: HashMap<String, f32>,
+    /// Named action states (F6-02): level persists until overwritten,
+    /// pressed/released edges are cleared by the runtime after each call.
+    actions: HashMap<String, crate::ScriptActionState>,
     outputs: HashMap<String, f32>,
     events: Vec<ScriptEvent>,
     commands: Vec<ScriptCommand>,
@@ -439,6 +442,36 @@ impl HostData {
             .iter()
             .map(|(name, value)| (name.clone(), *value))
             .collect()
+    }
+
+    /// Sets the full state of named action `name` (level + edges), readable
+    /// through `env.input_action`/`input_pressed`/`input_released`.
+    pub(crate) fn set_action(&mut self, name: &str, state: crate::ScriptActionState) {
+        self.actions.insert(name.to_owned(), state);
+    }
+
+    /// Current state of action `name` (default zero state when never set).
+    pub(crate) fn action(&self, name: &str) -> crate::ScriptActionState {
+        self.actions.get(name).copied().unwrap_or_default()
+    }
+
+    /// Copies every action state set so far, so a replacement module can
+    /// receive the levels (edges are pulses and do not migrate, F6-03).
+    pub(crate) fn actions_snapshot(&self) -> Vec<(String, crate::ScriptActionState)> {
+        self.actions
+            .iter()
+            .map(|(name, state)| (name.clone(), *state))
+            .collect()
+    }
+
+    /// Clears pressed/released edges on every action; levels persist. The
+    /// runtime calls this after each guest call so an edge is visible to
+    /// exactly the first call that follows its set.
+    pub(crate) fn clear_action_edges(&mut self) {
+        for state in self.actions.values_mut() {
+            state.pressed = false;
+            state.released = false;
+        }
     }
 
     /// Stores an output; a new name is dropped once [`MAX_OUTPUTS`] names exist.

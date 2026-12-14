@@ -44,6 +44,23 @@ pub struct ScriptCommand {
     pub args: [f32; 3],
 }
 
+/// Full state of one named input action for a script (F6-02).
+///
+/// The host sets this before a call; the script reads it through
+/// `env.input_action` (level), `env.input_pressed` and `env.input_released`
+/// (edges). Edges are pulses: the runtime clears `pressed`/`released`
+/// after the first guest call that follows the set, while `value`
+/// persists until overwritten (like plain named inputs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScriptActionState {
+    /// Analog/level value of the action (0.0..=1.0 for digital actions).
+    pub value: f32,
+    /// Became active since the previous guest call.
+    pub pressed: bool,
+    /// Became inactive since the previous guest call.
+    pub released: bool,
+}
+
 /// Handle of an instance created by [`ScriptRuntime::instantiate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InstanceId(pub u32);

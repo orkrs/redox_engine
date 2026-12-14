@@ -27,7 +27,10 @@ mod api;
 mod host;
 mod world;
 
-pub use api::{MAX_NAME_BYTES, command, emit, input, output, raycast, system_command};
+pub use api::{
+    MAX_NAME_BYTES, action, action_pressed, action_released, command, emit, input, output, raycast,
+    system_command,
+};
 pub use world::{
     EntityId, find_by_name, find_by_tag, get_value_of, nav_path, overlap_box, overlap_sphere,
     position_of, raycast_entity,

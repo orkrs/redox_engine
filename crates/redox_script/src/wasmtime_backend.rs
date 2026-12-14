@@ -103,6 +103,17 @@ fn build_linker(engine: &Engine, config: &ScriptConfig) -> Result<Linker<State>,
             .func_wrap("env", "set_f32", host_set_f32)
             .map_err(link_err)?;
     }
+    if api.input_actions {
+        linker
+            .func_wrap("env", "input_action", host_input_action)
+            .map_err(link_err)?;
+        linker
+            .func_wrap("env", "input_pressed", host_input_pressed)
+            .map_err(link_err)?;
+        linker
+            .func_wrap("env", "input_released", host_input_released)
+            .map_err(link_err)?;
+    }
     if api.events {
         linker
             .func_wrap("env", "emit_event", host_emit_event)
@@ -396,6 +407,30 @@ fn host_set_f32(mut caller: Caller<'_, State>, ptr: i32, len: i32, value: f32) {
     }
 }
 
+/// `env.input_action(name_ptr, name_len) -> f32`: action level, 0.0 when unset.
+fn host_input_action(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> f32 {
+    match read_name(&mut caller, ptr, len) {
+        Some(name) => caller.data().host.action(&name).value,
+        None => 0.0,
+    }
+}
+
+/// `env.input_pressed(name_ptr, name_len) -> i32`: 1 while the pressed edge lives.
+fn host_input_pressed(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> i32 {
+    match read_name(&mut caller, ptr, len) {
+        Some(name) => i32::from(caller.data().host.action(&name).pressed),
+        None => 0,
+    }
+}
+
+/// `env.input_released(name_ptr, name_len) -> i32`: 1 while the released edge lives.
+fn host_input_released(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> i32 {
+    match read_name(&mut caller, ptr, len) {
+        Some(name) => i32::from(caller.data().host.action(&name).released),
+        None => 0,
+    }
+}
+
 /// `env.emit_event(name_ptr, name_len, value)`: invalid names are ignored.
 fn host_emit_event(mut caller: Caller<'_, State>, ptr: i32, len: i32, value: f32) {
     if let Some(name) = read_name(&mut caller, ptr, len) {
@@ -503,6 +538,29 @@ impl BackendInstance for WasmtimeInstance {
             .data_mut()
             .host
             .set_input(name, value);
+    }
+
+    fn set_action_state(&mut self, name: &str, state: crate::ScriptActionState) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .set_action(name, state);
+    }
+
+    fn clear_action_edges(&mut self) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .clear_action_edges();
+    }
+
+    fn actions(&self) -> Vec<(String, crate::ScriptActionState)> {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .data()
+            .host
+            .actions_snapshot()
     }
 
     fn read_output(&self, name: &str) -> Option<f32> {

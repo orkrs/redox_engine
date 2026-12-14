@@ -138,6 +138,44 @@ impl ScriptRuntime {
         true
     }
 
+    /// Sets the full state (level + pressed/released edges) of one named
+    /// input action, readable through `env.input_action` /
+    /// `env.input_pressed` / `env.input_released`; false for an unknown
+    /// instance. Edges are pulses: they stay visible to exactly the first
+    /// guest call after this set, then the runtime clears them (the level
+    /// persists until overwritten). Set state immediately before the call
+    /// that should consume the edge.
+    pub fn set_action_state(
+        &mut self,
+        id: InstanceId,
+        name: &str,
+        state: crate::ScriptActionState,
+    ) -> bool {
+        match self.slot_mut(id) {
+            Some(slot) => {
+                slot.instance.set_action_state(name, state);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets many named action states at once, as [`Self::set_action_state`]
+    /// does for each pair; false for an unknown instance (nothing is set).
+    pub fn set_action_states<'a>(
+        &mut self,
+        id: InstanceId,
+        values: impl IntoIterator<Item = (&'a str, crate::ScriptActionState)>,
+    ) -> bool {
+        if self.slot(id).is_none() {
+            return false;
+        }
+        for (name, state) in values {
+            self.set_action_state(id, name, state);
+        }
+        true
+    }
+
     /// The latest value the script stored under `name` with `set_f32`.
     pub fn read_output(&self, id: InstanceId, name: &str) -> Option<f32> {
         self.slot(id)?.instance.read_output(name)
@@ -171,19 +209,23 @@ impl ScriptRuntime {
 
     /// Adds `dt` to the instance clock, then calls `on_update(dt)` with a fresh fuel budget.
     ///
-    /// A trap or running out of fuel disables the instance.
+    /// A trap or running out of fuel disables the instance. Action edges set
+    /// before the call are cleared right after it (pulse semantics, F6-02).
     pub fn update(&mut self, id: InstanceId, dt: f32) -> Result<(), ScriptError> {
         let slot = self.live_slot(id)?;
         let result = slot.instance.update(dt);
+        slot.instance.clear_action_edges();
         Self::disable_on_failure(slot, result)
     }
 
     /// Calls an exported function `() -> i32` with a fresh fuel budget.
     ///
     /// An unknown export is an error but does not disable the instance.
+    /// Action edges are cleared after the call, as in [`Self::update`].
     pub fn call_i32(&mut self, id: InstanceId, name: &str) -> Result<i32, ScriptError> {
         let slot = self.live_slot(id)?;
         let result = slot.instance.call_i32(name);
+        slot.instance.clear_action_edges();
         Self::disable_on_failure(slot, result)
     }
 
