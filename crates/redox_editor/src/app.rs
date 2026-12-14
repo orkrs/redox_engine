@@ -104,7 +104,12 @@ impl EditorApp {
         let settings = EditorSettings::load_or_default(Path::new(SETTINGS_FILE), &core.log);
         let level_name = autosave::level_name_of(&cli.world_root);
         let mut autosave = autosave::create_service(&cli.world_root, &settings, &core.log);
-        let prompt = autosave::startup_prompt(autosave.as_ref(), &level_name, &core.log);
+        let prompt = autosave::startup_prompt(
+            autosave.as_ref(),
+            &level_name,
+            &core.log,
+            &core.registry.lock(),
+        );
         let recovery = RecoveryDialog::new(prompt.clone());
         if prompt.is_none() {
             autosave::begin_session(&mut autosave, &core, &level_name);

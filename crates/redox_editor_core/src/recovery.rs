@@ -1,9 +1,10 @@
 //! Session lock and crash recovery.
 //!
 //! `<project>/.redox/session.lock` records who edits a project and when its heartbeat last moved.
-//! When a project opens and the lock is stale while a newer autosave exists, the autosave is
-//! offered for recovery. A fresh lock means another session may be running; the editor then asks
-//! for an explicit confirmation. Liveness of the pid is not checked (no `unsafe`, no new crates).
+//! When a project opens and the lock's pid is dead while a newer autosave exists, the autosave is
+//! offered for recovery (F5-11: pid liveness is the primary signal; the heartbeat age is only a
+//! fallback where liveness cannot be determined). A live pid means another session may be
+//! running; the editor then asks for an explicit confirmation.
 
 use crate::autosave::{autosave_dir, file_stem_for, list_autosaves};
 use crate::log::EditorLog;
@@ -125,6 +126,96 @@ pub fn stale_threshold_secs(interval_secs: u32) -> u64 {
     (u64::from(interval_secs) * 2).max(MIN_STALE_SECS)
 }
 
+/// What can be known about the process behind a session lock's pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PidLiveness {
+    /// A process with this pid exists (pid reuse can rarely spoof this; the
+    /// heartbeat remains as a secondary signal where liveness is unknown).
+    Alive,
+    /// No process with this pid exists, or it is a zombie / invalid pid.
+    Dead,
+    /// Liveness cannot be determined on this platform (e.g. Windows, where
+    /// the heartbeat age decides instead).
+    Unknown,
+}
+
+/// Determines whether `pid` currently belongs to a live process.
+///
+/// - `pid == 0` is never a user process: [`PidLiveness::Dead`].
+/// - The current process is always [`PidLiveness::Alive`].
+/// - Linux: `/proc/<pid>` presence plus zombie state from `/proc/<pid>/stat`
+///   (std-only, no unsafe). A missing entry is `Dead`; unreadable entries
+///   are `Unknown`.
+/// - Other Unix: `libc::kill(pid, 0)` — 0/`EPERM` is `Alive`, `ESRCH` is
+///   `Dead`, anything else `Unknown`. Pids above `i32::MAX` are `Dead`
+///   (they can never be a `pid_t`; casting them could signal a process
+///   group).
+/// - Windows: no cheap std-only probe without `windows-sys`; returns
+///   `Unknown` and the heartbeat rule applies.
+pub fn pid_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Dead;
+    }
+    if pid == std::process::id() {
+        return PidLiveness::Alive;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux_pid_liveness(pid);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        return unix_pid_liveness(pid);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        PidLiveness::Unknown
+    }
+}
+
+/// Linux pid liveness via `/proc` (std-only).
+#[cfg(target_os = "linux")]
+fn linux_pid_liveness(pid: u32) -> PidLiveness {
+    let stat = Path::new("/proc").join(pid.to_string()).join("stat");
+    match fs::read_to_string(stat) {
+        Ok(text) => {
+            // Field 3 (state) follows the parenthesised comm, which may itself
+            // contain spaces and parens: split after the LAST ')'.
+            let Some(close) = text.rfind(')') else {
+                return PidLiveness::Unknown;
+            };
+            match text[close + 1..].split_whitespace().next() {
+                Some("Z") => PidLiveness::Dead,
+                Some(_) => PidLiveness::Alive,
+                None => PidLiveness::Unknown,
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PidLiveness::Dead,
+        Err(_) => PidLiveness::Unknown,
+    }
+}
+
+/// Non-Linux Unix pid liveness via `kill(pid, 0)`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_pid_liveness(pid: u32) -> PidLiveness {
+    if pid > i32::MAX as u32 {
+        return PidLiveness::Dead;
+    }
+    // SAFETY: `kill` with signal 0 only probes existence; `pid` fits `pid_t`
+    // (checked above) and is not 0 (handled by the caller), so this cannot
+    // signal a process group. Signal 0 delivers nothing to any process.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return PidLiveness::Alive;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == libc::ESRCH => PidLiveness::Dead,
+        Some(code) if code == libc::EPERM => PidLiveness::Alive,
+        _ => PidLiveness::Unknown,
+    }
+}
+
 /// Moves one file into `<dir>/discarded/<now>/`, keeping its name.
 fn move_to_discarded(dir: &Path, file: &Path, now: u64) -> io::Result<()> {
     let Some(name) = file.file_name() else {
@@ -152,9 +243,20 @@ pub fn check_recovery(
             return RecoveryCheck::Clean;
         }
     };
-    let age = query.now.saturating_sub(lock.heartbeat);
-    if age < stale_threshold_secs(query.interval_secs) {
-        return RecoveryCheck::LockedByOtherSession(lock);
+    // F5-11: pid liveness is the primary signal. A dead pid means the owning
+    // session crashed (even if its heartbeat is still fresh); a live pid
+    // means a concurrent session may own the project no matter how old the
+    // heartbeat is. Only when liveness is undeterminable does the heartbeat
+    // age decide, as before.
+    match pid_liveness(lock.pid) {
+        PidLiveness::Alive => return RecoveryCheck::LockedByOtherSession(lock),
+        PidLiveness::Dead => {}
+        PidLiveness::Unknown => {
+            let age = query.now.saturating_sub(lock.heartbeat);
+            if age < stale_threshold_secs(query.interval_secs) {
+                return RecoveryCheck::LockedByOtherSession(lock);
+            }
+        }
     }
     let dir = autosave_dir(query.project_root);
     let mut autosaves = list_autosaves(&dir, &file_stem_for(query.level));

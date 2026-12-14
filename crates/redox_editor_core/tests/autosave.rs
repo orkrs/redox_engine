@@ -234,13 +234,31 @@ fn background_writes_are_on_disk_after_flush_even_when_the_session_closes() {
 
 /// A lock whose heartbeat was last moved at `heartbeat`.
 fn lock_with_heartbeat(heartbeat: u64) -> SessionLock {
+    lock_with_pid(dead_pid(), heartbeat)
+}
+
+fn lock_with_pid(pid: u32, heartbeat: u64) -> SessionLock {
     SessionLock {
-        pid: 4242,
+        pid,
         started: heartbeat,
         project: "project".to_string(),
         level: "main".to_string(),
         heartbeat,
     }
+}
+
+/// A pid that certainly belongs to no live process: spawn the test binary in
+/// `--list` mode (exits immediately), wait for it, and reuse its pid.
+fn dead_pid() -> u32 {
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(exe)
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("helper process spawns");
+    let pid = child.id();
+    child.wait().expect("helper process exits");
+    pid
 }
 
 /// Recovery query for level `main` at time `now` with the default interval (120 s).
@@ -358,6 +376,9 @@ fn discarding_recovery_moves_the_autosaves_and_removes_the_lock() {
 fn a_fresh_lock_reports_another_session_and_offers_nothing() {
     let root = temp_project("fresh");
     let level_path = crashed_session(&root, 1_000, b"(state)");
+    // F5-11: freshness is now about the pid being alive, not the heartbeat
+    // age — this process stands in for the other live session.
+    write_lock(&root, &lock_with_pid(std::process::id(), 1_000)).expect("live lock is written");
     let log = EditorLog::new();
 
     let check = check_recovery(
@@ -466,5 +487,64 @@ fn the_heartbeat_moves_forward_while_the_session_is_active() {
     assert_eq!(lock.heartbeat, 1_006);
     assert_eq!(lock.started, 1_000);
     assert_eq!(lock.level, "main");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// F5-11: pid liveness decides, heartbeat is only the fallback.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pid_liveness_classifies_dead_alive_and_zero() {
+    use redox_editor_core::recovery::{PidLiveness, pid_liveness};
+    assert_eq!(pid_liveness(0), PidLiveness::Dead);
+    assert_eq!(pid_liveness(std::process::id()), PidLiveness::Alive);
+    assert_ne!(
+        pid_liveness(dead_pid()),
+        PidLiveness::Alive,
+        "a reaped child pid must not read as alive"
+    );
+}
+
+#[test]
+fn a_dead_pid_with_a_fresh_heartbeat_still_offers_recovery() {
+    // The crash-just-happened case: heartbeat seconds old, but the owning
+    // process is gone, so the autosave must be offered immediately.
+    let root = temp_project("dead_fresh");
+    let level_path = crashed_session(&root, 1_000, b"(recovered state)");
+    let log = EditorLog::new();
+
+    let check = check_recovery(
+        &query(&root, Some(&level_path), 1_005),
+        &looks_like_ron,
+        &log,
+    );
+
+    assert!(
+        matches!(check, RecoveryCheck::Offer(_)),
+        "dead pid overrides the fresh heartbeat: {check:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_alive_pid_with_a_stale_heartbeat_still_locks() {
+    // A hung-but-live editor keeps its lock: pid liveness outranks heartbeat
+    // age, so a second session is told to confirm explicitly.
+    let root = temp_project("alive_stale");
+    let level_path = crashed_session(&root, 1_000, b"(state)");
+    write_lock(&root, &lock_with_pid(std::process::id(), 1_000)).expect("live lock");
+    let log = EditorLog::new();
+
+    let check = check_recovery(
+        &query(&root, Some(&level_path), 9_999),
+        &looks_like_ron,
+        &log,
+    );
+
+    assert!(
+        matches!(check, RecoveryCheck::LockedByOtherSession(_)),
+        "live pid overrides the stale heartbeat: {check:?}"
+    );
     let _ = fs::remove_dir_all(&root);
 }

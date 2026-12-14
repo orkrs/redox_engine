@@ -21,3 +21,8 @@ serde = { workspace = true }
 ron = { workspace = true }
 thiserror = { workspace = true }
 flume = { workspace = true }
+
+# kill(pid, 0) liveness probe for session locks on non-Linux Unix (F5-11);
+# Linux uses std-only /proc; Windows falls back to the heartbeat rule.
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = "0.2"

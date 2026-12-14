@@ -78,10 +78,14 @@ pub(crate) fn create_service(
 }
 
 /// The question for the start of this session, if a crashed or concurrent session left one.
+///
+/// `registry` validates the newest autosave by really parsing it into a scratch world (F5-11)
+/// instead of accepting anything that merely looks like RON.
 pub(crate) fn startup_prompt(
     service: Option<&AutosaveService>,
     level: &str,
     log: &EditorLog,
+    registry: &redox_reflect::TypeRegistry,
 ) -> Option<RecoveryPrompt> {
     let service = service?;
     let query = RecoveryQuery {
@@ -91,13 +95,51 @@ pub(crate) fn startup_prompt(
         now: SystemClock.now_secs(),
         interval_secs: service.policy().interval_secs,
     };
-    // Until scene files exist, an autosave counts as valid when it looks like a RON tuple.
-    let is_valid = |bytes: &[u8]| bytes.starts_with(b"(");
+    let is_valid = |bytes: &[u8]| {
+        std::str::from_utf8(bytes).is_ok_and(|text| {
+            registry
+                .from_ron(&mut redox_ecs::World::new(), text)
+                .is_ok()
+        })
+    };
     match check_recovery(&query, &is_valid, log) {
         RecoveryCheck::Clean => None,
         RecoveryCheck::Offer(offer) => Some(RecoveryPrompt::Offer(offer)),
         RecoveryCheck::LockedByOtherSession(lock) => Some(RecoveryPrompt::Locked(lock)),
     }
+}
+
+/// Replaces the editor world with the contents of a recovered autosave
+/// snapshot (F5-11), returning the number of restored entities.
+///
+/// The snapshot is first validated against a scratch world; only a clean
+/// parse clears the current world (seed demo content included). On success
+/// the document is marked dirty, so the next save/autosave cycle persists
+/// the recovered state; the undo history is left as-is (the load itself is
+/// not an undoable command — recovery is a fresh start, not an edit).
+pub(crate) fn load_recovered_into(core: &EditorContext, bytes: &[u8]) -> Result<usize, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| format!("autosave is not text: {err}"))?;
+    // Lock order world -> registry, matching `OpenLevel::snapshot_bytes`.
+    let mut world = core.world.lock();
+    let registry = core.registry.lock();
+
+    let mut scratch = redox_ecs::World::new();
+    registry
+        .from_ron(&mut scratch, text)
+        .map_err(|err| format!("autosave does not parse as a level: {err}"))?;
+    let restored = scratch.all_entities().count();
+
+    let existing: Vec<redox_ecs::Entity> = world.all_entities().collect();
+    for entity in existing {
+        world.despawn(entity);
+    }
+    registry
+        .from_ron(&mut world, text)
+        .map_err(|err| format!("autosave failed to load after validation: {err}"))?;
+    drop(registry);
+    drop(world);
+    core.undo.lock().mark_dirty();
+    Ok(restored)
 }
 
 /// Takes the session lock for `level`. Failures are logged; the editor keeps running.
@@ -160,8 +202,9 @@ impl EditorApp {
 
     /// Carries out the answer of the recovery dialog.
     ///
-    /// Recover: the autosave is read, and loading it into the level waits for the scene format
-    /// (the limit of EDT-A4 for OFPA worlds). Discard: the autosaves move to `discarded/`.
+    /// Recover: the autosave is loaded into the level world (F5-11) and the
+    /// document is marked dirty, so saving persists the recovered state.
+    /// Discard: the autosaves move to `discarded/`.
     /// Cancel: the editor runs without autosave for this start, so no existing autosave or lock
     /// is touched.
     pub(super) fn apply_recovery_answer(&mut self, answer: RecoveryAnswer) {
@@ -195,11 +238,18 @@ impl EditorApp {
             SystemClock.now_secs(),
         );
         match result {
-            Ok(Some(bytes)) => self.core.log.warn(format!(
-                "autosave of {} read ({} bytes); loading it waits for the scene format (EDT-A4 📌)",
-                offer.level,
-                bytes.len()
-            )),
+            Ok(Some(bytes)) => match load_recovered_into(&self.core, &bytes) {
+                Ok(count) => self.core.log.info(format!(
+                    "recovered autosave of {} loaded ({count} entities, {} bytes); document marked dirty",
+                    offer.level,
+                    bytes.len()
+                )),
+                // The autosave file stays on disk: a later start can retry.
+                Err(err) => self.core.log.error(format!(
+                    "recovered autosave of {} could not be loaded and is kept for a later retry: {err}",
+                    offer.level
+                )),
+            },
             Ok(None) => self
                 .core
                 .log
@@ -220,5 +270,86 @@ impl EditorApp {
         if let Some(service) = self.autosave.as_mut() {
             service.set_policy(policy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redox_math::{Transform, Vec3};
+    use redox_reflect::{TypeRegistry, register_engine_defaults};
+
+    fn test_core() -> EditorContext {
+        let mut registry = TypeRegistry::new();
+        register_engine_defaults(&mut registry);
+        EditorContext::new(registry)
+    }
+
+    fn seed_transform(core: &EditorContext, x: f32) -> redox_ecs::Entity {
+        let mut world = core.world.lock();
+        let e = world.spawn();
+        world.add_component(e, Transform::from_translation(Vec3::new(x, 0.0, 0.0)));
+        e
+    }
+
+    #[test]
+    fn recovered_snapshot_replaces_the_world_and_marks_dirty() {
+        let core = test_core();
+        seed_transform(&core, 5.0);
+        let bytes = {
+            let registry = core.registry.lock();
+            let world = core.world.lock();
+            registry
+                .to_ron(&world)
+                .expect("snapshot serializes")
+                .into_bytes()
+        };
+
+        // Trash the world: recovery must replace, not append.
+        {
+            let mut world = core.world.lock();
+            for e in world.all_entities().collect::<Vec<_>>() {
+                world.despawn(e);
+            }
+        }
+        seed_transform(&core, -9.0);
+        seed_transform(&core, 7.0);
+        assert!(!core.is_dirty(), "fresh undo history starts clean");
+
+        let restored = load_recovered_into(&core, &bytes).expect("recovery loads");
+        assert_eq!(restored, 1);
+
+        let world = core.world.lock();
+        let entities: Vec<_> = world.all_entities().collect();
+        assert_eq!(entities.len(), 1, "only the recovered entity remains");
+        let t = world
+            .get_component::<Transform>(entities[0])
+            .expect("transform restored");
+        assert_eq!(t.translation, Vec3::new(5.0, 0.0, 0.0));
+        drop(world);
+        assert!(
+            core.is_dirty(),
+            "recovered state is unsaved until next save"
+        );
+    }
+
+    #[test]
+    fn damaged_snapshot_is_rejected_without_touching_the_world() {
+        let core = test_core();
+        seed_transform(&core, 3.0);
+
+        let err =
+            load_recovered_into(&core, b"<<< not a level").expect_err("damaged bytes must fail");
+        assert!(
+            err.contains("does not parse") || err.contains("not text"),
+            "unexpected error: {err}"
+        );
+
+        let world = core.world.lock();
+        assert_eq!(
+            world.all_entities().count(),
+            1,
+            "world untouched on failure"
+        );
     }
 }

@@ -470,6 +470,13 @@ impl UndoStack {
         self.saved_at = Some(self.done.len());
     }
 
+    /// Forgets the saved state, so [`Self::is_dirty`] reports unsaved changes
+    /// until the next [`Self::mark_saved`]. Used when the world is replaced
+    /// wholesale outside the command flow (crash-recovery load, F5-11).
+    pub fn mark_dirty(&mut self) {
+        self.saved_at = None;
+    }
+
     /// Whether the current state differs from the last saved one.
     pub fn is_dirty(&self) -> bool {
         self.saved_at != Some(self.done.len())
