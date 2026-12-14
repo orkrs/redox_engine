@@ -39,6 +39,7 @@ struct CardPoint {
 @group(0) @binding(9) var t_prev_irradiance: texture_2d<f32>;
 @group(0) @binding(10) var<storage, read> probe_offset: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> points: array<CardPoint>;
+@group(0) @binding(12) var t_prev_visibility: texture_2d<f32>;
 
 const EMISSION_SCALE: f32 = 16.0;
 const SHADOW_STEPS: u32 = 32u;
@@ -154,7 +155,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = select(card_face_normal(face), normalize(raw), length(raw) > 1.0e-4);
 
     let alb = textureLoad(t_card_albedo, texel, 0);
-    let emission = alb.a * EMISSION_SCALE;
+    let emission = alb.a * EMISSION_SCALE * cards[object].emissive.rgb;
     let sun = params.sun_dir.xyz;
     var direct = vec3<f32>(0.0);
     let ndl = max(dot(n, sun), 0.0);
@@ -164,6 +165,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     direct = direct + nearest_points(p, n);
     let indirect = prev_irradiance(p, n);
-    let radiance = vec3<f32>(emission) + alb.rgb / PI * (direct + indirect);
+    let radiance = emission + alb.rgb / PI * (direct + indirect);
     textureStore(t_radiance, texel, vec4<f32>(radiance, 1.0));
 }

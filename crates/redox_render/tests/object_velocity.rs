@@ -211,6 +211,7 @@ struct Readings {
 /// `camera_x` between the frames. `skip` sets the debug flag before any frame is rendered.
 fn two_frames(skip: bool, camera_x: f32) -> Option<Readings> {
     let mut rig = rig()?;
+    rig.renderer.set_velocity_in_forward(false);
     rig.renderer.debug_skip_object_velocity(skip);
     let moving_before = rig.object(Vec3::new(-0.25, 0.0, 0.0), Vec3::ONE);
     let moving_after = rig.object(Vec3::new(0.25, 0.0, 0.0), Vec3::ONE);
@@ -231,6 +232,29 @@ fn two_frames(skip: bool, camera_x: f32) -> Option<Readings> {
         forward_calls: rig.renderer.forward_draw_calls(),
         object_draws: rig.renderer.debug_object_velocity_draws(),
     })
+}
+
+#[test]
+fn forward_velocity_carries_object_motion() {
+    let Some(mut rig) = rig() else {
+        return;
+    };
+    rig.renderer.set_velocity_in_forward(true);
+    let size = Vec3::ONE;
+    let before = rig.object(Vec3::new(-0.25, 0.0, 0.0), size);
+    rig.draw(&[before], None);
+    let after = rig.object(Vec3::new(0.25, 0.0, 0.0), size);
+    rig.draw(&[after], None);
+
+    let (px, py) = pixel_of(0.25);
+    let (vx, vy) = rig.velocity_at(px, py);
+    assert!((vx - 0.115).abs() < JITTER, "forward motion {vx}");
+    assert!(vy.abs() < JITTER, "no vertical motion {vy}");
+    let (sx, sy) = rig.velocity_at(8, 8);
+    assert!(
+        sx.abs() < JITTER && sy.abs() < JITTER,
+        "sky motion {sx},{sy}"
+    );
 }
 
 #[test]

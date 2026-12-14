@@ -174,11 +174,17 @@ pub struct SurfaceOutputs {
     pub roughness: u32,
     /// Emissive colour (`vec3`).
     pub emissive: u32,
+    /// Clearcoat weight 0..1 (`f32`, spec F3-04).
+    pub coat: u32,
+    /// Clearcoat roughness (`f32`).
+    pub coat_roughness: u32,
+    /// Anisotropy amount, 0 = isotropic (`f32`).
+    pub anisotropy: u32,
 }
 
 impl SurfaceOutputs {
-    /// The six op ids in port order.
-    pub fn as_array(&self) -> [u32; 6] {
+    /// The nine op ids in port order.
+    pub fn as_array(&self) -> [u32; 9] {
         [
             self.base_color,
             self.opacity,
@@ -186,6 +192,9 @@ impl SurfaceOutputs {
             self.metallic,
             self.roughness,
             self.emissive,
+            self.coat,
+            self.coat_roughness,
+            self.anisotropy,
         ]
     }
 
@@ -198,6 +207,9 @@ impl SurfaceOutputs {
             metallic: f(self.metallic),
             roughness: f(self.roughness),
             emissive: f(self.emissive),
+            coat: f(self.coat),
+            coat_roughness: f(self.coat_roughness),
+            anisotropy: f(self.anisotropy),
         }
     }
 }
@@ -225,7 +237,10 @@ fn surface_default(port: usize) -> (OpKind, Ty) {
         2 => (OpKind::Normal, Ty::Vec3),
         3 => (OpKind::Const([0.0; 4]), Ty::F32),
         4 => (OpKind::Const([0.5, 0.0, 0.0, 0.0]), Ty::F32),
-        _ => (OpKind::Const([0.0; 4]), Ty::Vec3),
+        5 => (OpKind::Const([0.0; 4]), Ty::Vec3),
+        6 => (OpKind::Const([0.0; 4]), Ty::F32),
+        7 => (OpKind::Const([0.1, 0.0, 0.0, 0.0]), Ty::F32),
+        _ => (OpKind::Const([0.0; 4]), Ty::F32),
     }
 }
 
@@ -261,6 +276,9 @@ pub fn lower(graph: &MaterialGraph) -> Result<Ir, Vec<GraphError>> {
         metallic: args[3],
         roughness: args[4],
         emissive: args[5],
+        coat: args[6],
+        coat_roughness: args[7],
+        anisotropy: args[8],
     };
     let mut offset = None;
     let mut wpo_max = 0.0;
@@ -590,6 +608,9 @@ pub fn opacity_only(ir: &Ir) -> Ir {
         metallic: opacity,
         roughness: opacity,
         emissive: opacity,
+        coat: opacity,
+        coat_roughness: opacity,
+        anisotropy: opacity,
     };
     prune(Ir {
         ops: ir.ops.clone(),

@@ -9,14 +9,18 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Texture slots a graph may reference (`tex0..tex3` in generated code).
 pub const GRAPH_TEXTURE_SLOTS: u8 = 4;
 
-/// Names of the six inputs of [`NodeKind::SurfaceOutput`], in port order.
-pub const SURFACE_PORT_NAMES: [&str; 6] = [
+/// Names of the nine inputs of [`NodeKind::SurfaceOutput`], in port order. Ports 0–5 are
+/// the original set; 6–8 (clearcoat, spec F3-04) were appended so older graphs keep loading.
+pub const SURFACE_PORT_NAMES: [&str; 9] = [
     "base_color",
     "opacity",
     "normal",
     "metallic",
     "roughness",
     "emissive",
+    "coat",
+    "coat_roughness",
+    "anisotropy",
 ];
 
 /// Value types of graph ports.
@@ -282,13 +286,16 @@ impl GraphError {
 }
 
 /// Input types of the surface output, in port order.
-const SURFACE_INPUTS: [Option<Ty>; 6] = [
+const SURFACE_INPUTS: [Option<Ty>; 9] = [
     Some(Ty::Vec3),
     Some(Ty::F32),
     Some(Ty::Vec3),
     Some(Ty::F32),
     Some(Ty::F32),
     Some(Ty::Vec3),
+    Some(Ty::F32),
+    Some(Ty::F32),
+    Some(Ty::F32),
 ];
 
 /// Number of input ports of a node kind.

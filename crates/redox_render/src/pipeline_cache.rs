@@ -59,9 +59,12 @@ pub fn get() -> Option<&'static wgpu::PipelineCache> {
 }
 
 /// Creates the cache for `device` (seeded from disk) and makes it current. Returns `false`
-/// and changes nothing when the device lacks [`wgpu::Features::PIPELINE_CACHE`].
+/// and clears any previously installed cache when the device lacks
+/// [`wgpu::Features::PIPELINE_CACHE`] (a stale cache from another device must not leak).
 pub fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> bool {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *CURRENT_PATH.write().unwrap_or_else(|e| e.into_inner()) = None;
         return false;
     }
     let path = cache_path(info);

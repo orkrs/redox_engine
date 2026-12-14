@@ -199,6 +199,32 @@ struct SdfSceneGpu {
 @group(1) @binding(16) var<uniform> gi_grid: GiGridGpu;
 @group(1) @binding(17) var t_gi_irradiance: texture_2d<f32>;
 @group(1) @binding(23) var t_gi_visibility: texture_2d<f32>;
+// Global-SDF segment occlusion for GI probe weighting (spec F3-05): true when the
+// open segment probe->biased point passes through geometry (negative distance at an
+// interior sample). Mirrors segment_occluded in gi_common.wgsl (bounce path).
+struct GiSdfInfo {
+    origin_voxel: vec4<f32>,
+    dims: vec4<u32>,
+}
+@group(1) @binding(26) var t_gi_sdf_distance: texture_3d<f32>;
+@group(1) @binding(27) var<uniform> gi_sdf: GiSdfInfo;
+
+fn gi_sdf_distance(p: vec3<f32>) -> f32 {
+    let extent = vec3<f32>(gi_sdf.dims.xyz) * gi_sdf.origin_voxel.w;
+    let uvw = (p - gi_sdf.origin_voxel.xyz) / extent;
+    return textureSampleLevel(t_gi_sdf_distance, s_sdf_bricks, uvw, 0.0).r;
+}
+
+fn gi_segment_occluded(a: vec3<f32>, b: vec3<f32>) -> bool {
+    for (var k = 1; k <= 3; k = k + 1) {
+        let p = mix(a, b, f32(k) * 0.25);
+        if (gi_sdf_distance(p) < 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Relocated probe offsets (gi_relocate.wgsl), one vec4 per atlas index.
 @group(1) @binding(24) var<storage, read> gi_probe_offset: array<vec4<f32>>;
 @group(1) @binding(18) var<uniform> sdf_scene: SdfSceneGpu;
@@ -784,13 +810,17 @@ fn gi_sample_cascade(c: u32, world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
                 let to_probe = probe_pos - world_pos;
                 let dir_to_probe = to_probe / max(length(to_probe), 1.0e-5);
                 let facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-                let backface = facing * facing + 0.2;
+                // Sharpened backface (spec F3-05): a probe across a thin wall sits
+                // sideways from the surface (facing ~0.5); the old facing²+0.2 floor
+                // let it contribute ~45% weight. Cubed with a 0.05 floor it is ~17%.
+                let backface = facing * facing * facing + 0.05;
                 let to_point = biased - probe_pos;
                 let dist = length(to_point);
                 let vis_dir = to_point / max(dist, 1.0e-5);
                 let moments = gi_tile_fetch(t_gi_visibility, index, vis_dir, GI_STRIDE_VIS, GI_INNER_VIS).rg;
                 let visibility = gi_visibility_bound(moments, dist);
-                let w = trilinear * backface * max(visibility, 1.0e-3);
+                let seg_vis = select(1.0, 0.02, gi_segment_occluded(probe_pos, biased));
+                let w = trilinear * backface * max(visibility, 1.0e-3) * seg_vis;
                 let stored = gi_tile_fetch(t_gi_irradiance, index, n, GI_STRIDE_IRR, GI_INNER_IRR).rgb;
                 accum = accum + pow(max(stored, vec3<f32>(0.0)), vec3<f32>(5.0)) * w;
                 wsum = wsum + w;

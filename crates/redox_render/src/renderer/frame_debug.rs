@@ -291,6 +291,12 @@ impl FrameDebugState {
     }
 
     /// Remember the textures TAA and post sample after the pool rebind.
+    /// Drops the lazily created GPU pass so the next paint rebuilds it from the
+    /// (possibly edited) shader source (shader hot-reload, spec F2-10).
+    pub fn reset_gpu(&mut self) {
+        self.gpu = None;
+    }
+
     pub(super) fn note_bindings(&mut self, hdr: &wgpu::Texture, depth: &wgpu::Texture) {
         self.groups_hdr = Some(hdr.clone());
         self.groups_depth = Some(depth.clone());

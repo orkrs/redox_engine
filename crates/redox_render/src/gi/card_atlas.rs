@@ -18,8 +18,9 @@ use super::cards::{AtlasRect, CARD_FACES, ShelfPacker};
 pub const CARD_ATLAS_SIZE: u32 = 2048;
 /// Empty texels around every card rectangle, so bilinear reads do not cross into a neighbour.
 const GUTTER: u32 = 2;
-/// Bytes per texel across the three textures: albedo 4, normal/depth 4, radiance 8.
-pub const CARD_TEXEL_BYTES: u64 = 4 + 4 + 8;
+/// Bytes per texel across the three textures: albedo 4, normal/depth 4, radiance 8
+/// plus its mip chain (×4/3 ≈ 10.7, rounded up; spec F3-06).
+pub const CARD_TEXEL_BYTES: u64 = 4 + 4 + 11;
 
 /// One object's cards, mirrored by `struct CardObjectGpu` in `shaders/gi_common.wgsl`.
 #[repr(C)]
@@ -31,9 +32,11 @@ pub struct CardObjectGpu {
     pub aabb_max: [f32; 4],
     /// Atlas rectangle `(x, y, w, h)` of each face in `CardFace::ALL` order; zero size = no card.
     pub rects: [[u32; 4]; CARD_FACES],
+    /// Normalised emission colour (xyz; spec F3-06). The albedo alpha carries magnitude.
+    pub emissive: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<CardObjectGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<CardObjectGpu>() == 144);
 
 /// CPU result of packing: texel arrays for the three uploads, and the object table.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,6 +75,7 @@ pub fn pack_objects(objects: &[(ObjectCards, u32)], size: u32) -> PackedCards {
             aabb_min: [cards.aabb_min.x, cards.aabb_min.y, cards.aabb_min.z, 0.0],
             aabb_max: [cards.aabb_max.x, cards.aabb_max.y, cards.aabb_max.z, 0.0],
             rects: [[0; 4]; CARD_FACES],
+            emissive: [cards.emissive.x, cards.emissive.y, cards.emissive.z, 0.0],
         };
         for (f, image) in cards.faces.iter().enumerate() {
             match place_face(&mut packer, image) {
@@ -92,6 +96,7 @@ fn empty_entry() -> CardObjectGpu {
         aabb_min: [0.0; 4],
         aabb_max: [0.0; 4],
         rects: [[0; 4]; CARD_FACES],
+        emissive: [0.0; 4],
     }
 }
 
@@ -135,8 +140,10 @@ pub struct CardAtlas {
     pub normal_depth_view: wgpu::TextureView,
     /// `Rgba16Float` lit radiance, written by the card light pass.
     pub radiance_tex: wgpu::Texture,
-    /// View of `radiance_tex`.
+    /// View of `radiance_tex` covering the whole mip chain (level 0 = the lit texels).
     pub radiance_view: wgpu::TextureView,
+    /// Mip levels of the radiance texture (spec F3-06); 1 for a 1×1 atlas.
+    pub radiance_mips: u32,
     /// Storage buffer of [`CardObjectGpu`], one per object id.
     pub table: wgpu::Buffer,
     /// Number of table entries (largest object id + 1); zero when no cards are set.
@@ -145,6 +152,14 @@ pub struct CardAtlas {
     pub max_edge: u32,
     /// Faces dropped by the packer in the last upload.
     pub dropped_faces: u32,
+}
+
+/// Mip levels for a square atlas of `size` texels (down to 1×1; spec F3-06).
+pub fn radiance_mip_levels(size: u32) -> u32 {
+    if size == 0 {
+        return 1;
+    }
+    32 - size.leading_zeros()
 }
 
 impl CardAtlas {
@@ -175,16 +190,18 @@ impl CardAtlas {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let radiance_mips = radiance_mip_levels(size);
         let radiance_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gi_card_radiance"),
             size: extent,
-            mip_level_count: 1,
+            mip_level_count: radiance_mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let table = device.create_buffer(&wgpu::BufferDescriptor {
@@ -201,11 +218,24 @@ impl CardAtlas {
             normal_depth_tex,
             radiance_view: radiance_tex.create_view(&Default::default()),
             radiance_tex,
+            radiance_mips,
             table,
             table_len: 0,
             max_edge: 0,
             dropped_faces: 0,
         }
+    }
+
+    /// Single-level view of radiance mip `level` (for the light pass storage binding
+    /// and the mip downsample blits, spec F3-06).
+    pub fn radiance_mip_view(&self, level: u32) -> wgpu::TextureView {
+        self.radiance_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("gi_card_radiance_mip"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
     }
 
     /// Replaces the cards with `objects` (captured faces and their object ids): packs the atlas,

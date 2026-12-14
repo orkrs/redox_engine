@@ -360,7 +360,10 @@ fn a_disk_cache_file_is_reused_only_while_its_header_matches() {
         let file = dir.join(format!("{:016x}.wgsl", key.0));
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(
-            written.starts_with("// matgraph-cache v1 "),
+            written.starts_with(&format!(
+                "// matgraph-cache v{} ",
+                redox_render::matgraph_cache::DISK_CACHE_VERSION
+            )),
             "header written"
         );
         let body = written.split_once('\n').unwrap().1.to_owned();
@@ -420,7 +423,10 @@ fn a_disk_cache_file_is_reused_only_while_its_header_matches() {
             .unwrap();
         let rewritten = std::fs::read_to_string(&file).unwrap();
         assert!(
-            rewritten.starts_with("// matgraph-cache v1 "),
+            rewritten.starts_with(&format!(
+                "// matgraph-cache v{} ",
+                redox_render::matgraph_cache::DISK_CACHE_VERSION
+            )),
             "a stale cache file is regenerated"
         );
         assert_ne!(rewritten, stale, "stale body must be replaced");

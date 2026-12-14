@@ -14,11 +14,13 @@ use std::collections::HashMap;
 use crate::mesh::{CompressedVertex, bounds_vectors, compress_vertices};
 use crate::virtual_geometry::culling::{Frustum, max_scale, transform_point};
 use crate::virtual_geometry::dag::{ClusterDag, DagInstance, VGDagAsset};
-use crate::virtual_geometry::dag_gpu::DagFrame;
-use crate::virtual_geometry::dag_gpu::DagTraversal;
+use crate::virtual_geometry::dag_gpu::{DagFrame, DagTraversal, MAX_STREAM_PAGES};
 use crate::virtual_geometry::gpu_cull::CullParamsUniform;
 use crate::virtual_geometry::indirect::IndirectDrawBuffer;
 use crate::virtual_geometry::meshlet::{MeshletDescriptor, VGInstanceData};
+use crate::virtual_geometry::pool::PagePool;
+use crate::virtual_geometry::rvg::{RvgIndex, decode_page, read_index};
+use crate::virtual_geometry::streaming::{LoadCandidate, plan_loads};
 
 use super::{VGAssetId, VGInstanceHandle, VGSystem};
 
@@ -49,9 +51,24 @@ struct DagStoredAsset {
     material_slot: u32,
 }
 
+/// A streamed DAG asset: DAG resident, geometry pages paged in on GPU request (spec F3-01).
+pub(super) struct StreamingAsset {
+    index: RvgIndex,
+    bytes: Vec<u8>,
+    cluster_base: u32,
+    page_base: u32,
+    /// Slot holding each page, by local page id.
+    slots: Vec<Option<u32>>,
+    /// Consecutive frames each page has been requested while missing.
+    streaks: Vec<u32>,
+    /// Deepest DAG level among each page's clusters (load priority).
+    page_levels: Vec<u32>,
+    bounds: redox_math::Aabb,
+}
+
 /// DAG-path state of [`VGSystem`].
 pub(super) struct DagState {
-    traversal: DagTraversal,
+    pub(crate) traversal: DagTraversal,
     /// Draw commands of the traversal; drawn with the same vis state as the flat path.
     indirect: IndirectDrawBuffer,
     /// Hierarchies of all registered DAG assets, in registration order.
@@ -61,6 +78,18 @@ pub(super) struct DagState {
     assets: HashMap<VGAssetId, DagStoredAsset>,
     /// Live DAG instances: `(slot in instance_data, index of the hierarchy)`.
     instances: HashMap<VGInstanceHandle, (usize, usize)>,
+    /// Streamed assets (spec F3-01 step 4), in registration order.
+    streaming: Vec<StreamingAsset>,
+    /// Page pool over the reserved slot region of the global buffers.
+    pool: Option<PagePool>,
+    pool_vertex_base: u32,
+    pool_index_base: u32,
+    slot_verts: u32,
+    slot_indices: u32,
+    /// Monotone frame counter for pool LRU/hold decisions.
+    frame_no: u64,
+    pages_in: u64,
+    pages_out: u64,
 }
 
 impl DagState {
@@ -79,6 +108,15 @@ impl DagState {
             bases: Vec::new(),
             assets: HashMap::new(),
             instances: HashMap::new(),
+            streaming: Vec::new(),
+            pool: None,
+            pool_vertex_base: 0,
+            pool_index_base: 0,
+            slot_verts: 0,
+            slot_indices: 0,
+            frame_no: 0,
+            pages_in: 0,
+            pages_out: 0,
         }
     }
 }
@@ -187,8 +225,332 @@ impl VGSystem {
                 material_slot,
             },
         );
-        self.config.dag_traverse = true;
+        // NOTE: registration must not flip `config.dag_traverse` (spec F1-04): traversal is an
+        // explicit config choice, otherwise "flag off by default" silently turns itself on.
         Some(id)
+    }
+
+    /// Registers a streamed DAG asset from `.rvg` bytes (spec F3-01 step 4): the DAG is
+    /// uploaded resident, geometry pages are paged into a reserved slot region of the
+    /// global buffers on GPU request. `pool_pages` sizes the slot region on first use;
+    /// later assets must fit the established slot dimensions. Returns `None` when the
+    /// file is invalid, capacities are exceeded, or the page would not fit a slot.
+    pub fn register_dag_asset_streaming(
+        &mut self,
+        rvg_bytes: Vec<u8>,
+        queue: &wgpu::Queue,
+        pool_pages: u32,
+    ) -> Option<VGAssetId> {
+        let index = read_index(&rvg_bytes).ok()?;
+        let page_count = index.page_count() as u32;
+        let page_base: u32 = self
+            .dag
+            .streaming
+            .iter()
+            .map(|a| a.index.page_count() as u32)
+            .sum();
+        if page_base.checked_add(page_count)? > MAX_STREAM_PAGES {
+            log::warn!("[VGSystem] streamed page capacity exceeded");
+            return None;
+        }
+        // Slot dimensions from page headers (vertex_count, index_count).
+        let (mut slot_verts, mut slot_indices) = (0u32, 0u32);
+        for entry in &index.entries {
+            let start = entry.offset as usize;
+            let page = rvg_bytes.get(start..start + 8)?;
+            slot_verts = slot_verts.max(u32::from_le_bytes(page[0..4].try_into().ok()?));
+            slot_indices = slot_indices.max(u32::from_le_bytes(page[4..8].try_into().ok()?));
+        }
+        if self.dag.pool.is_none() {
+            if pool_pages == 0 {
+                return None;
+            }
+            let vert_reserve = (pool_pages as u64).checked_mul(u64::from(slot_verts))?;
+            let idx_reserve = (pool_pages as u64).checked_mul(u64::from(slot_indices))?;
+            if u64::from(self.vertex_watermark) + vert_reserve > self.config.max_vertices as u64
+                || u64::from(self.index_watermark) + idx_reserve > self.config.max_indices as u64
+            {
+                log::warn!("[VGSystem] Not enough GPU buffer space for the streaming pool");
+                return None;
+            }
+            self.dag.pool_vertex_base = self.vertex_watermark;
+            self.dag.pool_index_base = self.index_watermark;
+            self.dag.slot_verts = slot_verts;
+            self.dag.slot_indices = slot_indices;
+            self.vertex_watermark += vert_reserve as u32;
+            self.index_watermark += idx_reserve as u32;
+            self.dag.pool = Some(PagePool::new(pool_pages));
+        } else if slot_verts > self.dag.slot_verts || slot_indices > self.dag.slot_indices {
+            log::warn!("[VGSystem] streamed page exceeds the pool slot size");
+            return None;
+        }
+
+        let cluster_base: u32 = self
+            .dag
+            .hierarchies
+            .iter()
+            .map(|d| d.clusters.len() as u32)
+            .sum();
+        let dag_index = self.dag.hierarchies.len();
+        self.dag.hierarchies.push(index.dag.clone());
+        self.dag.bases.push((0, 0));
+        if self
+            .dag
+            .traversal
+            .upload_dags(queue, &self.dag.hierarchies, &self.dag.bases)
+            .is_err()
+        {
+            log::warn!("[VGSystem] DAG hierarchy capacity is full");
+            self.dag.hierarchies.pop();
+            self.dag.bases.pop();
+            return None;
+        }
+        // Tag every cluster with its global page id so the traversal requests missing
+        // pages instead of drawing them from stale slot contents (spec F3-01 step 4).
+        {
+            let cluster_count = index.dag.clusters.len();
+            let mut records: Vec<crate::virtual_geometry::dag::DagClusterGpu> =
+                Vec::with_capacity(cluster_count);
+            let scene_clusters = self.dag.traversal.scene_clusters();
+            for local in 0..cluster_count {
+                let Some(mut record) = scene_clusters.get(cluster_base as usize + local).copied()
+                else {
+                    break;
+                };
+                record._pad[2] = page_base + index.cluster_page[local];
+                records.push(record);
+            }
+            if records.len() == cluster_count {
+                self.dag
+                    .traversal
+                    .write_cluster_records(queue, cluster_base, &records);
+            }
+        }
+
+        let bounds = redox_math::Aabb {
+            min: redox_math::Vec3::from_array(index.bounds_min),
+            max: redox_math::Vec3::from_array(index.bounds_max),
+        };
+        let (bounds_min, bounds_extent) = bounds_vectors(&bounds);
+        let mut page_levels = vec![0u32; index.page_count()];
+        for (cluster_id, &page) in index.cluster_page.iter().enumerate() {
+            let level = index.dag.clusters.get(cluster_id).map_or(0, |c| c.level);
+            let slot = page_levels.get_mut(page as usize)?;
+            *slot = (*slot).max(level);
+        }
+        let pages = index.page_count();
+        let resident = index.resident_page_count;
+        let material_slot = self.global_meshlets.len() as u32;
+        self.global_meshlets.push(MeshletDescriptor {
+            vertex_offset: 0,
+            vertex_count: 0,
+            index_offset: 0,
+            index_count: 0,
+            sphere_center: [0.0; 3],
+            sphere_radius: 0.0,
+            cone_axis: [0.0, 0.0, 1.0],
+            cone_cutoff: -1.0,
+            lod_error: 0.0,
+            lod_level: 0,
+            material_index: index.material_index,
+            _pad: 0,
+        });
+        self.meshlets_dirty = true;
+        let asset_pos = self.dag.streaming.len();
+        self.dag.streaming.push(StreamingAsset {
+            index,
+            bytes: rvg_bytes,
+            cluster_base,
+            page_base,
+            slots: vec![None; pages],
+            streaks: vec![0; pages],
+            page_levels,
+            bounds,
+        });
+        let id = VGAssetId(self.next_asset_id);
+        self.next_asset_id += 1;
+        self.dag.assets.insert(
+            id,
+            DagStoredAsset {
+                dag_index,
+                bounds_min,
+                bounds_extent,
+                material_slot,
+            },
+        );
+        for local in 0..resident {
+            self.load_stream_page(asset_pos, local, queue);
+        }
+        Some(id)
+    }
+
+    /// Loads one streamed page into its pool slot and rewrites its cluster records.
+    fn load_stream_page(&mut self, asset_pos: usize, local_page: u32, queue: &wgpu::Queue) {
+        let global_page = self.dag.streaming[asset_pos].page_base + local_page;
+        let frame = self.dag.frame_no;
+        let Some(pool) = self.dag.pool.as_mut() else {
+            return;
+        };
+        let Some((slot, evicted)) = pool.allocate_holding(global_page, frame, 2) else {
+            log::warn!("[VGSystem] streaming pool cannot free a slot for page {global_page}");
+            return;
+        };
+        if let Some(old) = evicted {
+            self.dag.traversal.set_page_resident(queue, old, false);
+            self.dag.pages_out += 1;
+            for asset in &mut self.dag.streaming {
+                if old >= asset.page_base && old < asset.page_base + asset.slots.len() as u32 {
+                    asset.slots[(old - asset.page_base) as usize] = None;
+                }
+            }
+        }
+        let asset = &self.dag.streaming[asset_pos];
+        let entry = asset.index.entries[local_page as usize];
+        let start = entry.offset as usize;
+        let Some(page_bytes) = asset.bytes.get(start..start + entry.len as usize) else {
+            return;
+        };
+        let Ok(page) = decode_page(page_bytes, &asset.index, local_page) else {
+            log::warn!("[VGSystem] streamed page {global_page} failed to decode");
+            return;
+        };
+        let cluster_base = asset.cluster_base;
+        let bounds = asset.bounds;
+        let compressed = compress_vertices(&page.vertices, &bounds);
+        let vertex_dest = (self.dag.pool_vertex_base + slot * self.dag.slot_verts) as u64
+            * std::mem::size_of::<CompressedVertex>() as u64;
+        queue.write_buffer(
+            &self.vertex_buffer,
+            vertex_dest,
+            bytemuck::cast_slice(&compressed),
+        );
+        let facing: Vec<u32> = page
+            .indices
+            .chunks_exact(3)
+            .flat_map(|t| [t[0], t[2], t[1]])
+            .collect();
+        let index_dest = (self.dag.pool_index_base + slot * self.dag.slot_indices) as u64 * 4;
+        queue.write_buffer(
+            &self.index_buffer,
+            index_dest,
+            bytemuck::cast_slice(&facing),
+        );
+
+        let mut records: Vec<(u32, crate::virtual_geometry::dag::DagClusterGpu)> = Vec::new();
+        {
+            let scene_clusters = self.dag.traversal.scene_clusters();
+            for pc in &page.clusters {
+                let global_cluster = cluster_base + pc.cluster;
+                let Some(mut record) = scene_clusters.get(global_cluster as usize).copied() else {
+                    continue;
+                };
+                record.index_offset =
+                    self.dag.pool_index_base + slot * self.dag.slot_indices + pc.index_offset;
+                record._pad[1] = self.dag.pool_vertex_base + slot * self.dag.slot_verts;
+                record._pad[2] = global_page;
+                records.push((global_cluster, record));
+            }
+        }
+        for (global_cluster, record) in &records {
+            self.dag.traversal.write_cluster_records(
+                queue,
+                *global_cluster,
+                std::slice::from_ref(record),
+            );
+        }
+        self.dag.streaming[asset_pos].slots[local_page as usize] = Some(slot);
+        self.dag.streaming[asset_pos].streaks[local_page as usize] = 0;
+        self.dag
+            .traversal
+            .set_page_resident(queue, global_page, true);
+        self.dag.traversal.clear_page_request(queue, global_page);
+        self.dag.pages_in += 1;
+    }
+
+    /// Consumes the previous frame's GPU page requests: touches resident pages and
+    /// loads planned pages into the pool (spec F3-01 step 4). Called at the top of
+    /// [`Self::record_dag_traverse`]; loads land before this frame's traversal, so a
+    /// requested page draws from the next frame at the latest.
+    fn poll_stream_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.dag.streaming.is_empty() {
+            return;
+        }
+        self.sync_streaming_stats();
+        self.dag.frame_no += 1;
+        let frame = self.dag.frame_no;
+        let Some(counts) = self.dag.traversal.poll_page_requests(device) else {
+            return;
+        };
+        let mut candidates: Vec<LoadCandidate> = Vec::new();
+        for asset in &mut self.dag.streaming {
+            for local in 0..asset.slots.len() {
+                let global = asset.page_base + local as u32;
+                if counts.get(global as usize).copied().unwrap_or(0) > 0 {
+                    asset.streaks[local] += 1;
+                    if asset.slots[local].is_some() {
+                        if let Some(pool) = self.dag.pool.as_mut() {
+                            pool.touch(global, frame);
+                        }
+                    } else {
+                        candidates.push(LoadCandidate {
+                            page: global,
+                            streak: asset.streaks[local],
+                            level: asset.page_levels[local],
+                            bytes: asset.index.entries[local].len as u64,
+                        });
+                    }
+                } else {
+                    asset.streaks[local] = 0;
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let pool = self
+            .dag
+            .pool
+            .as_ref()
+            .expect("pool exists with streaming assets");
+        let chosen = plan_loads(
+            &candidates,
+            |p| pool.is_resident(p),
+            |_| false,
+            |_| false,
+            1 << 20,
+        );
+        for global in chosen {
+            let Some(asset_pos) =
+                self.dag.streaming.iter().position(|a| {
+                    global >= a.page_base && global < a.page_base + a.slots.len() as u32
+                })
+            else {
+                continue;
+            };
+            let local = global - self.dag.streaming[asset_pos].page_base;
+            self.load_stream_page(asset_pos, local, queue);
+        }
+    }
+
+    /// `(pages_in, pages_out)` streaming counters (spec F3-01: profiler-visible).
+    pub fn streaming_stats(&self) -> (u64, u64) {
+        (self.dag.pages_in, self.dag.pages_out)
+    }
+
+    fn sync_streaming_stats(&mut self) {
+        self.stats.streamed_pages_in = self.dag.pages_in;
+        self.stats.streamed_pages_out = self.dag.pages_out;
+        self.stats.streamed_resident_pages = self.streaming_resident_pages() as u32;
+    }
+
+    /// Number of currently resident streamed pages.
+    pub fn streaming_resident_pages(&self) -> usize {
+        self.dag
+            .streaming
+            .iter()
+            .flat_map(|a| a.slots.iter())
+            .filter(|s| s.is_some())
+            .count()
     }
 
     /// Spawns an instance of a DAG asset. Its slot also holds a `VGInstanceData` (without meshlets)
@@ -258,6 +620,7 @@ impl VGSystem {
         if !self.config.dag_traverse {
             return;
         }
+        self.poll_stream_pages(device, queue);
         // The vis pass reads the transform of every instance: upload them even when the host does
         // not call `prepare_frame` (scenes with DAG assets only).
         if self.instances_dirty && !self.instance_data.is_empty() {

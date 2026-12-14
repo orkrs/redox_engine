@@ -38,6 +38,7 @@ pub mod pages;
 pub mod pool;
 pub mod runtime;
 pub mod rvg;
+pub mod streaming;
 
 // ── Public API re-exports ─────────────────────────────────────────────────────
 

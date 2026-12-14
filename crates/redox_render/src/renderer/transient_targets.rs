@@ -82,6 +82,7 @@ impl Renderer {
                 depth_view: &depth,
                 normal_view: &normal,
                 surface_view: &surface,
+                diffuse_view: &self.diffuse_view,
                 reflect_view: &reflect,
                 bloom_view: &bloom,
                 tone_pipeline: &self.tone_mapping_pipeline,

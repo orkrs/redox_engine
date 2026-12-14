@@ -2,8 +2,11 @@
 
 use super::*;
 
-/// Objects per frame that the model buffers hold; a frame with more is cut to this many (FOL-01).
+/// Initial capacity of the model buffers (objects per frame); grows on demand up to
+/// [`MAX_OBJECTS_HARD`], never shrinks (spec F1-08).
 pub(super) const MAX_OBJECTS_PER_FRAME: usize = 10_000;
+/// Hard cap for the growing model buffers (model 10 MiB, prev matrices 4 MiB at this size).
+pub(super) const MAX_OBJECTS_HARD: usize = 65_536;
 
 impl Renderer {
     /// Build a full engine [`Renderer`] on an existing device/queue (editor SharedGpu).
@@ -175,6 +178,18 @@ impl Renderer {
 
         let (hdr_msaa_texture, hdr_msaa_view) =
             create_hdr_msaa_texture(&device, internal_width, internal_height, msaa_sample_count);
+        let (velocity_msaa_texture, velocity_msaa_view) =
+            create_hdr_msaa_texture(&device, internal_width, internal_height, msaa_sample_count);
+        let (diffuse_msaa_texture, diffuse_msaa_view) =
+            create_hdr_msaa_texture(&device, internal_width, internal_height, msaa_sample_count);
+        let (reactive_msaa_texture, reactive_msaa_view) = create_reactive_msaa_texture(
+            &device,
+            internal_width,
+            internal_height,
+            msaa_sample_count,
+        );
+        let (diffuse_texture, diffuse_view, _) =
+            create_hdr_texture(&device, internal_width, internal_height);
         let (depth_msaa_texture, depth_msaa_view) =
             create_depth_msaa_texture(&device, internal_width, internal_height, msaa_sample_count);
 
@@ -310,7 +325,24 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let model_bind_group = shared_layouts.create_model_bind_group(&device, &model_buffer);
+        let prev_model_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("prev_model_storage_buffer"),
+            size: (std::mem::size_of::<[[f32; 4]; 4]>() * MAX_OBJECTS_PER_FRAME) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let forward_velocity_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forward_velocity"),
+            size: std::mem::size_of::<crate::pass::pbr::ForwardVelocityUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let model_bind_group = shared_layouts.create_model_bind_group(
+            &device,
+            &model_buffer,
+            &prev_model_buffer,
+            &forward_velocity_buffer,
+        );
         let shadow_model_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow_model_bg"),
             layout: &shadow_pass.model_bgl,
@@ -458,12 +490,7 @@ impl Renderer {
         let taa_pass = TaaPass::new(&device, &queue, hdr_format);
         let velocity_pass = VelocityPass::new(&device);
         let object_velocity_pass = ObjectVelocityPass::new(&device);
-        let prev_model_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("prev_model_storage_buffer"),
-            size: (std::mem::size_of::<[[f32; 4]; 4]>() * MAX_OBJECTS_PER_FRAME) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // `prev_model_buffer` is created earlier, next to `model_buffer` (F2-05 group 3).
         let object_velocity_bg = object_velocity_pass.create_bind_group(
             &device,
             &camera_buffer,
@@ -617,6 +644,7 @@ impl Renderer {
                 depth_view: &depth_view,
                 normal_view: &normal_view,
                 surface_view: &material_surface_view,
+                diffuse_view: &diffuse_view,
                 reflect_view: gi_reflect.view(),
                 bloom_view: &bloom_mip_views[0],
                 tone_pipeline: &tone_mapping_pipeline,
@@ -701,6 +729,8 @@ impl Renderer {
             &vsm_shadow_history_view,
             &vsm_shadow_pbr_sampler,
             &scene_copy_view,
+            &gi.global_sdf.distance_view,
+            &gi.global_sdf.info,
         );
 
         let vg_system_inner = VGSystem::new(
@@ -809,6 +839,14 @@ impl Renderer {
         let gpu_profiler = crate::profiler::GpuProfiler::new(&device, &queue);
         let vsm_page_request = crate::shadow::page_request::PageRequestPass::new(&device);
 
+        let forward_cull = crate::pass::forward_cull::ForwardCull::new(
+            &device,
+            MAX_OBJECTS_HARD,
+            &model_buffer,
+            &prev_model_buffer,
+            &forward_velocity_buffer,
+            &shared_layouts.model_bgl,
+        );
         let mut renderer = Self {
             device,
             queue,
@@ -822,6 +860,9 @@ impl Renderer {
             pbr_pass,
             matgraphs,
             material_instances: Vec::new(),
+            material_instance_managed: Vec::new(),
+            model_capacity: MAX_OBJECTS_PER_FRAME,
+            dropped_objects_last_frame: 0,
             material_graph_params: Vec::new(),
             registered_graphs: std::collections::HashMap::new(),
             unknown_graph_logged: std::collections::HashSet::new(),
@@ -843,6 +884,14 @@ impl Renderer {
             hdr_view,
             hdr_msaa_texture,
             hdr_msaa_view,
+            velocity_msaa_texture,
+            velocity_msaa_view,
+            diffuse_texture,
+            diffuse_view,
+            diffuse_msaa_texture,
+            diffuse_msaa_view,
+            reactive_msaa_texture,
+            reactive_msaa_view,
             tone_mapping_pipeline,
             tone_mapping_bind_group,
             tonemap_uniform_buffer,
@@ -904,6 +953,7 @@ impl Renderer {
             scene_copy_down_bgs: None,
             scene_copy_frames: 0,
             model_buffer,
+            forward_velocity_buffer,
             model_bind_group,
             shadow_model_bind_group,
             cluster_manager,
@@ -911,6 +961,7 @@ impl Renderer {
             scatter_light_pass,
             scatter_light_bind_group,
             aa_sharp,
+            velocity_in_forward: true,
             msaa_resolve_pass,
             msaa_resolve_bg,
             smaa_pass,
@@ -942,6 +993,8 @@ impl Renderer {
             hiz,
             use_compressed_vertices: true,
             skin_pipeline: std::sync::OnceLock::new(),
+            forward_cull,
+            forward_gpu_cull: false,
             ibl_processor,
             ibl_resource,
             reflection_probes,
@@ -1015,6 +1068,7 @@ impl Renderer {
             prev_dynamic_poses: std::collections::HashMap::new(),
             prev_deform_poses: std::collections::HashMap::new(),
             probe_capture_active: false,
+            hdr_copy_pipeline: None,
             vsm_pages_array_view,
             vg_bind_groups_dirty: true,
             face_matrix_buffers,

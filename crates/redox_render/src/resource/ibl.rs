@@ -538,6 +538,15 @@ impl IBLProcessor {
 }
 
 impl IBLResource {
+    /// Owned cubemap texture+view for regeneration after a processor reload (F2-10).
+    /// `None` for the dummy placeholder.
+    pub fn cubemap(&self) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        if !self.env_loaded || self._owned.len() != 4 {
+            return None;
+        }
+        Some((self._owned[0].clone(), self.environment_view.clone()))
+    }
+
     /// Generates a full IBL resource from an equirectangular HDR texture.
     pub fn from_equirect(
         device: &wgpu::Device,

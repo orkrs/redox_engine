@@ -105,6 +105,14 @@ impl DistanceField64 {
 /// `world_size` centred on the mesh AABB centre. An empty mesh yields a
 /// uniformly "far outside" field.
 pub fn bake_mesh(mesh: &Mesh, world_size: Vec3) -> DistanceField64 {
+    bake_mesh_at(mesh, world_size, mesh.aabb.center())
+}
+
+/// Like [`bake_mesh`], but the domain cube is centred on `centre` instead of the mesh
+/// AABB centre. Tiled baking (spec F3-07) samples one tile-sized cube per call; the
+/// field values inside the tile are exact because distances and parity are evaluated
+/// against the whole mesh at the tile's texel centres.
+pub fn bake_mesh_at(mesh: &Mesh, world_size: Vec3, centre: Vec3) -> DistanceField64 {
     let tri_count = mesh.indices.len() / 3;
     debug_assert_eq!(
         mesh.indices.len() % 3,
@@ -132,7 +140,6 @@ pub fn bake_mesh(mesh: &Mesh, world_size: Vec3) -> DistanceField64 {
     }
     let bvh = TriBvh::new(tris);
 
-    let centre = mesh.aabb.center();
     let res = SDF_RESOLUTION as f32;
     // Points provably outside the (slightly inflated) mesh AABB are outside
     // the solid — skips the parity ray cast for most exterior texels.

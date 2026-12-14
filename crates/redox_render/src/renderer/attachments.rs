@@ -92,6 +92,136 @@ impl Renderer {
         }
     }
 
+    /// Velocity counterpart of [`Self::hdr_color_attachment`]: same resolve-owner
+    /// logic so MSAA velocity resolves in the same pass as HDR colour (F2-05).
+    pub(super) fn velocity_color_attachment<'a>(
+        &'a self,
+        load: wgpu::LoadOp<wgpu::Color>,
+        resolve_pass: HdrGeometryResolvePass,
+        this_pass: HdrGeometryResolvePass,
+    ) -> wgpu::RenderPassColorAttachment<'a> {
+        let resolve = self.msaa_sample_count > 1 && resolve_pass == this_pass;
+        if self.msaa_sample_count > 1 {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &self.velocity_msaa_view,
+                resolve_target: if resolve {
+                    Some(&self.taa_velocity_view)
+                } else {
+                    None
+                },
+                ops: wgpu::Operations {
+                    load,
+                    store: if resolve {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            }
+        } else {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &self.taa_velocity_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }
+        }
+    }
+
+    /// Diffuse counterpart of [`Self::velocity_color_attachment`] (spec F3-04): same
+    /// resolve-owner logic so MSAA diffuse resolves in the same pass as HDR colour.
+    pub(super) fn diffuse_color_attachment<'a>(
+        &'a self,
+        load: wgpu::LoadOp<wgpu::Color>,
+        resolve_pass: HdrGeometryResolvePass,
+        this_pass: HdrGeometryResolvePass,
+    ) -> wgpu::RenderPassColorAttachment<'a> {
+        let resolve = self.msaa_sample_count > 1 && resolve_pass == this_pass;
+        if self.msaa_sample_count > 1 {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &self.diffuse_msaa_view,
+                resolve_target: if resolve {
+                    Some(&self.diffuse_view)
+                } else {
+                    None
+                },
+                ops: wgpu::Operations {
+                    load,
+                    store: if resolve {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            }
+        } else {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &self.diffuse_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }
+        }
+    }
+
+    /// Reactive-mask counterpart (spec F3-04): the single-sample mask lives in
+    /// `reactive_view` (also written by particles); geometry passes render into the
+    /// multisampled twin and only the transparent pass (the resolve owner whenever it
+    /// draws) resolves it. Falls back to the single-sample view when the mask texture
+    /// does not exist yet (no TAA reactive texture allocated) — then callers must not
+    /// attach it at a sample count above 1, which the geometry passes guarantee by
+    /// only attaching reactive when MSAA is off or resolving from Transparent.
+    pub(super) fn reactive_color_attachment<'a>(
+        &'a self,
+        load: wgpu::LoadOp<wgpu::Color>,
+        resolve_pass: HdrGeometryResolvePass,
+        this_pass: HdrGeometryResolvePass,
+    ) -> wgpu::RenderPassColorAttachment<'a> {
+        let resolve = self.msaa_sample_count > 1
+            && resolve_pass == this_pass
+            && this_pass == HdrGeometryResolvePass::Transparent;
+        if self.msaa_sample_count > 1 {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &self.reactive_msaa_view,
+                resolve_target: if resolve {
+                    self.reactive_view.as_ref()
+                } else {
+                    None
+                },
+                ops: wgpu::Operations {
+                    load,
+                    store: if resolve {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            }
+        } else {
+            wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: self
+                    .reactive_view
+                    .as_ref()
+                    .expect("pass_forward ensures the reactive texture before geometry passes"),
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }
+        }
+    }
+
     pub(super) fn sync_msaa_sample_count(&mut self) {
         let new_count = if self.aa_sharp || self.taa_enabled {
             self.hdr_msaa_target_count
@@ -120,6 +250,30 @@ impl Renderer {
             );
             self.depth_msaa_texture = dt;
             self.depth_msaa_view = dv;
+            let (vt, vv) = create_hdr_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.velocity_msaa_texture = vt;
+            self.velocity_msaa_view = vv;
+            let (dmt2, dmv2) = create_hdr_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.diffuse_msaa_texture = dmt2;
+            self.diffuse_msaa_view = dmv2;
+            let (rmt, rmv) = create_reactive_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.reactive_msaa_texture = rmt;
+            self.reactive_msaa_view = rmv;
             self.msaa_resolve_pass
                 .set_sample_count(&self.queue, self.msaa_sample_count);
             self.msaa_resolve_bg = self

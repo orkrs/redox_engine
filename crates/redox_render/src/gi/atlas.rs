@@ -252,6 +252,29 @@ impl ProbeAtlas {
         }
     }
 
+    /// Rebuilds both update pipelines from the current shader source, preserving the
+    /// ping-pong textures and accumulation index (hot-reload, spec F2-10).
+    pub fn rebuild_pipelines(&mut self, device: &wgpu::Device) {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gi_update_layout"),
+            bind_group_layouts: &[Some(&self.bgl)],
+            immediate_size: 0,
+        });
+        let module = create_shader_module(device, "gi_update", GI_UPDATE_WGSL);
+        let pipeline = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                cache: crate::pipeline_cache::get(),
+                label: Some(entry),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+            })
+        };
+        self.irradiance_pipeline = pipeline("update_irradiance");
+        self.visibility_pipeline = pipeline("update_visibility");
+    }
+
     /// Readable irradiance atlas (the result of the last update).
     pub fn irradiance(&self) -> &wgpu::Texture {
         &self.irradiance.textures[self.current]

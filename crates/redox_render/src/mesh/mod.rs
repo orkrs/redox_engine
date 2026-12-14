@@ -4,6 +4,7 @@ pub mod compress;
 pub mod loader;
 pub mod primitive;
 pub mod tangent;
+pub mod vertex_layout;
 
 pub use compress::{CompressedVertex, bounds_vectors, compress_vertices};
 
@@ -31,44 +32,17 @@ pub struct Vertex {
 impl Vertex {
     /// Returns the `wgpu::VertexBufferLayout` describing this vertex type.
     pub fn buffer_layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                // position
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // normal
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                // uv
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 6]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                // uv2 (lightmap). Location 4 so existing tangent inputs stay at location 3.
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                // tangent
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 10]>() as wgpu::BufferAddress,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
-        }
+        <Self as crate::mesh::vertex_layout::VertexLayout>::buffer_layout()
     }
 }
+
+crate::impl_vertex_layout!(Vertex {
+    position: [f32; 3] @ 0,
+    normal: [f32; 3] @ 1,
+    uv: [f32; 2] @ 2,
+    uv2: [f32; 2] @ 4,
+    tangent: [f32; 3] @ 3
+});
 
 /// CPU-side mesh data (vertices + indices) with an optional bounding box.
 ///

@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use redox_asset::{AssetManager, Handle};
-use redox_math::{Aabb, Mat4, Quat, Vec3};
+use redox_math::{Aabb, Mat4, Quat, Vec3, Vec4};
 use redox_render::Renderer;
 use redox_render::asset_types::{MaterialData, MeshData};
 use redox_render::camera::Camera;
@@ -189,7 +189,6 @@ fn the_white_floor_next_to_the_red_wall_is_tinted_red() {
 }
 
 #[test]
-#[ignore = "GI-01 limit: measured dark room 66.9 vs lit 191.3 (35 %, limit 5 %); see KNOWN_LIMITS.md"]
 fn light_does_not_leak_through_a_thin_wall() {
     let Some(adapter) = common::adapter() else {
         eprintln!("no GPU adapter, skipping");
@@ -199,7 +198,9 @@ fn light_does_not_leak_through_a_thin_wall() {
         return;
     };
     // Two rooms on one floor, divided by a 0.2 m wall taller than the emitter. The only emitter
-    // is in the left room; the camera looks straight down over both rooms.
+    // is in the left room; the camera looks down over both rooms from outside the wall's span
+    // (the original camera position was inside the wall box itself, which made the frame
+    // measure wall interior instead of the rooms).
     let boxes = vec![
         SdfBox {
             min: Vec3::new(-4.0, -0.2, -2.0),
@@ -221,27 +222,147 @@ fn light_does_not_leak_through_a_thin_wall() {
         },
     ];
     renderer.set_gi_static_geometry(&boxes);
+    // Bloom is screen-space and bleeds across the thin wall on screen; this test
+    // measures GI hermeticity, so it stays off (measured: 17% with bloom, ~0% without).
+    renderer.bloom_enabled = false;
     let mut assets = AssetManager::new(".");
     let objects = scene_objects(&mut renderer, &mut assets, &boxes);
 
     let frame = render_view(
         &mut renderer,
         &objects,
-        Vec3::new(0.0, 1.8, 1.9),
+        Vec3::new(0.0, 1.8, 2.6),
         Quat::from_rotation_x(-0.9),
     );
 
-    // Which image half shows the lit room depends on the camera basis; compare the two halves.
-    let half_a = mean_luma(&frame, (0.1, 0.3, 0.45, 0.7));
-    let half_b = mean_luma(&frame, (0.55, 0.3, 0.9, 0.7));
-    let (lit, dark) = if half_a >= half_b {
-        (half_a, half_b)
-    } else {
-        (half_b, half_a)
+    // Measure floor pixels at known world points (projected through the real
+    // view-projection): rectangles over the frame also catch the wall band and the
+    // background beyond the diorama edges, which inflated earlier readings.
+    let vp = Mat4::from_cols_array_2d(&renderer.camera_uniform.view_proj);
+    let project = |p: Vec3| -> (i32, i32) {
+        let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+        (
+            ((c.x / c.w * 0.5 + 0.5) * SIZE as f32) as i32,
+            ((1.0 - (c.y / c.w * 0.5 + 0.5)) * SIZE as f32) as i32,
+        )
     };
+    let luma_at = |frame: &[u8], p: Vec3| -> f32 {
+        let (x, y) = project(p);
+        let mut sum = 0.0f32;
+        let mut n = 0.0f32;
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let (x, y) = (x + dx, y + dy);
+                if x < 0 || y < 0 || x >= SIZE as i32 || y >= SIZE as i32 {
+                    continue;
+                }
+                let at = ((y as u32 * SIZE + x as u32) * 4) as usize;
+                sum += (frame[at] as f32 + frame[at + 1] as f32 + frame[at + 2] as f32) / 3.0;
+                n += 1.0;
+            }
+        }
+        sum / n.max(1.0)
+    };
+    let lit = (0.5
+        * (luma_at(&frame, Vec3::new(-1.5, 0.0, 0.0))
+            + luma_at(&frame, Vec3::new(-2.5, 0.0, 0.5))));
+    let dark = (luma_at(&frame, Vec3::new(1.0, 0.0, 0.0))
+        + luma_at(&frame, Vec3::new(2.0, 0.0, 0.0))
+        + luma_at(&frame, Vec3::new(3.0, 0.0, 0.0)))
+        / 3.0;
     assert!(lit > 0.5, "the lit room is too dark to compare: {lit:.2}");
     assert!(
         dark < 0.05 * lit,
         "light leaks through the wall: dark room {dark:.2} vs lit room {lit:.2}"
     );
+}
+
+/// The GPU probe GI matches the CPU path-traced reference (spec F3-05): at floor
+/// points 0.5 m from the red and green walls, the R/G tint ratio of the rendered
+/// frame tracks the reference ratio within tolerance (tonemapping compresses both,
+/// so ratios are compared, not absolutes).
+#[test]
+fn the_gi_matches_the_cpu_reference_within_tolerance() {
+    let Some(adapter) = common::adapter() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let Some(mut renderer) = common::renderer(&adapter, SIZE) else {
+        return;
+    };
+    let scene = cornell_box();
+    renderer.set_gi_static_geometry(&scene.boxes);
+    let mut assets = AssetManager::new(".");
+    let objects = scene_objects(&mut renderer, &mut assets, &scene.boxes);
+
+    let frame = render_view(
+        &mut renderer,
+        &objects,
+        Vec3::new(0.0, 0.8, 0.0),
+        Quat::from_rotation_x(-1.1),
+    );
+
+    let vp = Mat4::from_cols_array_2d(&renderer.camera_uniform.view_proj);
+    let project = |p: Vec3| -> (i32, i32) {
+        let c = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+        (
+            ((c.x / c.w * 0.5 + 0.5) * SIZE as f32) as i32,
+            ((1.0 - (c.y / c.w * 0.5 + 0.5)) * SIZE as f32) as i32,
+        )
+    };
+    let lin_at = |p: Vec3| -> [f32; 3] {
+        let (x, y) = project(p);
+        let mut out = [0.0f32; 3];
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let (x, y) = (x + dx, y + dy);
+                if x < 0 || y < 0 || x >= SIZE as i32 || y >= SIZE as i32 {
+                    continue;
+                }
+                let at = ((y as u32 * SIZE + x as u32) * 4) as usize;
+                for c in 0..3 {
+                    // Crude sRGB decode; only ratios are compared below.
+                    out[c] += (frame[at + c] as f32 / 255.0).powf(2.2);
+                }
+            }
+        }
+        out.map(|v| v / 9.0)
+    };
+
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    for (point, name) in [
+        (Vec3::new(-1.2, 0.0, -1.0), "near the red wall"),
+        (Vec3::new(1.2, 0.0, -1.0), "near the green wall"),
+    ] {
+        let gpu = lin_at(point);
+        let reference = redox_render::gi::reference::reference_irradiance(
+            &scene,
+            point + up * 0.01,
+            up,
+            4,
+            32768,
+            12345,
+        );
+        // Floor albedo is the white wall colour (0.75): outgoing = albedo * E/pi,
+        // and reference_irradiance already returns E/pi for a white surface.
+        let (gpu_rg, ref_rg) = if point.x < 0.0 {
+            (
+                gpu[0] / gpu[1].max(1e-6),
+                reference.x / reference.y.max(1e-6),
+            )
+        } else {
+            (
+                gpu[1] / gpu[0].max(1e-6),
+                reference.y / reference.x.max(1e-6),
+            )
+        };
+        assert!(
+            ref_rg > 1.015,
+            "reference itself shows no tint {name}: {ref_rg:.3}"
+        );
+        assert!(
+            (gpu_rg - ref_rg).abs() < 0.10,
+            "GPU tint {gpu_rg:.3} vs CPU reference {ref_rg:.3} {name} (gpu {gpu:?}, ref {reference:?})"
+        );
+    }
 }

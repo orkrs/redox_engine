@@ -17,6 +17,8 @@ pub struct GiState {
     pub global_sdf: GlobalSdfGpu,
     /// Captured surface cards of the static objects (GI-02); `None` until `set_cards` is called.
     pub cards: Option<CardAtlas>,
+    /// Atlas size used on next lazy creation (budget-adjusted by the renderer, spec F2-11).
+    card_atlas_size: u32,
     // A mutex only to make the renderer `Sync`; `Receiver` is not.
     pending: Option<Mutex<Receiver<GlobalSdf>>>,
 }
@@ -27,6 +29,7 @@ impl GiState {
         Self {
             global_sdf: GlobalSdfGpu::new(device, queue, GLOBAL_SDF_DIMS),
             cards: None,
+            card_atlas_size: CARD_ATLAS_SIZE,
             pending: None,
         }
     }
@@ -68,10 +71,31 @@ impl GiState {
         queue: &wgpu::Queue,
         objects: &[(ObjectCards, u32)],
     ) {
+        let size = self.card_atlas_size;
         let atlas = self
             .cards
-            .get_or_insert_with(|| CardAtlas::new(device, CARD_ATLAS_SIZE));
+            .get_or_insert_with(|| CardAtlas::new(device, size));
         atlas.set_objects(device, queue, objects);
+    }
+
+    /// The card atlas, if cards were set (spec F3-06: reflections sample it too).
+    pub fn cards(&self) -> Option<&CardAtlas> {
+        self.cards.as_ref()
+    }
+
+    /// Sets the atlas size for the next lazy creation (spec F2-11). A changed size drops
+    /// the existing atlas so its budget is freed immediately; it is recreated on next use.
+    pub fn set_card_atlas_size(&mut self, size: u32) {
+        let size = size.max(1);
+        if size != self.card_atlas_size {
+            self.card_atlas_size = size;
+            self.cards = None;
+        }
+    }
+
+    /// Atlas size that the next lazy creation will use.
+    pub fn card_atlas_size(&self) -> u32 {
+        self.card_atlas_size
     }
 
     /// True while a rebuild is running or waiting for upload.

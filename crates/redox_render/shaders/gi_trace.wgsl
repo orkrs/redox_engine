@@ -51,6 +51,7 @@ struct March {
 @group(0) @binding(12) var<storage, read> cards: array<CardObjectGpu>;
 @group(0) @binding(13) var t_object_id: texture_3d<u32>;
 @group(0) @binding(14) var<uniform> card_params: CardTraceParams;
+@group(0) @binding(15) var t_prev_visibility: texture_2d<f32>;
 
 const GOLDEN_ANGLE: f32 = 2.39996323;
 const MAX_TRACE_DISTANCE: f32 = 40.0;
@@ -94,7 +95,10 @@ fn march(origin: vec3<f32>, dir: vec3<f32>) -> March {
         if (d < eps) {
             return March(t, true);
         }
-        t = t + d;
+        // Relaxed step (spec F3-05): the trilinear distance field is not Lipschitz-1
+        // near thin walls (0.2 m at 0.5 m probe spacing), so full steps can tunnel
+        // through them and light the probes on the far side directly.
+        t = t + d * 0.75;
     }
     return March(MAX_TRACE_DISTANCE, false);
 }
@@ -152,8 +156,10 @@ fn object_at(p: vec3<f32>) -> u32 {
 }
 
 // Radiance seen on one face of a card at `p`: rgb, and w = 1 when the card is accepted (it has
-// texels here and its depth matches the point within CARD_DEPTH_TOLERANCE).
-fn card_face_sample(card: CardObjectGpu, face: u32, p: vec3<f32>) -> vec4<f32> {
+// texels here and its depth matches the point within CARD_DEPTH_TOLERANCE). `dist` is the
+// trace-ray length to `p`; the radiance mip level follows it (spec F3-06) so distant
+// samples read the prefiltered chain instead of level 0.
+fn card_face_sample(card: CardObjectGpu, face: u32, p: vec3<f32>, dist: f32) -> vec4<f32> {
     let rect = card.rects[face];
     if (rect.z == 0u || rect.w == 0u) {
         return vec4<f32>(0.0);
@@ -175,15 +181,27 @@ fn card_face_sample(card: CardObjectGpu, face: u32, p: vec3<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     // Bilinear radiance, sampled inside the rectangle so the footprint stays on the card.
+    // Mip level from the trace distance over the card texel size (F3-06).
     let atlas = vec2<f32>(textureDimensions(t_card_radiance));
+    let extent = card.aabb_max.xyz - card.aabb_min.xyz;
+    var axes = vec3<f32>(extent.y, extent.z, extent.x);
+    if (face >= 2u) {
+        axes = vec3<f32>(extent.x, extent.z, extent.y);
+    }
+    if (face >= 4u) {
+        axes = vec3<f32>(extent.x, extent.y, extent.z);
+    }
+    let texel_world = max(max(axes.x, axes.y) / max(size.x, size.y), 1.0e-4);
+    let max_lod = floor(log2(max(min(atlas.x, atlas.y), 1.0)));
+    let lod = clamp(log2(max(dist / texel_world, 1.0)) - 1.0, 0.0, max(max_lod, 0.0));
     let inside = clamp(proj.xy * size, vec2<f32>(0.5), size - vec2<f32>(0.5));
     let uv = (vec2<f32>(rect.xy) + inside) / atlas;
-    return vec4<f32>(textureSampleLevel(t_card_radiance, s_linear, uv, 0.0).rgb, 1.0);
+    return vec4<f32>(textureSampleLevel(t_card_radiance, s_linear, uv, lod).rgb, 1.0);
 }
 
 // Card radiance at a hit point: the mean over the accepted faces among the CARD_FACES_BLENDED
 // with the largest face weights. w = 0 when no face is accepted (the probe path is used).
-fn card_radiance(p: vec3<f32>, n: vec3<f32>, object: u32) -> vec4<f32> {
+fn card_radiance(p: vec3<f32>, n: vec3<f32>, object: u32, dist: f32) -> vec4<f32> {
     if (card_params.enabled.x == 0u || object >= card_params.enabled.y) {
         return vec4<f32>(0.0);
     }
@@ -205,7 +223,7 @@ fn card_radiance(p: vec3<f32>, n: vec3<f32>, object: u32) -> vec4<f32> {
             break;
         }
         taken = taken | (1u << best);
-        let s = card_face_sample(card, best, p);
+        let s = card_face_sample(card, best, p, dist);
         if (s.w > 0.5) {
             acc = acc + s.rgb * best_w;
             wsum = wsum + best_w;
@@ -237,7 +255,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = vec3<i32>(dims);
     let rel = slot - params.scroll.xyz;
     let cell = params.scroll.xyz + ((rel % d) + d) % d;
-    let origin = params.grid_origin.xyz + vec3<f32>(cell) * params.grid_origin.w;
+    let origin = params.grid_origin.xyz + vec3<f32>(cell) * params.grid_origin.w
+        + probe_offset[params.frame.z + probe].xyz;
     let q = random_rotation(hash_u32(params.frame.x));
     let dir = rotate(q, fib_dir(ray, rays));
 
@@ -247,7 +266,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (m.hit) {
         let p = origin + dir * m.t;
         let n = sdf_normal(p);
-        let carded = card_radiance(p, n, object_at(p));
+        let carded = card_radiance(p, n, object_at(p), m.t);
         if (carded.w > 0.5) {
             // Lit by the card light pass (sun, points, previous-frame irradiance).
             radiance = carded.rgb;

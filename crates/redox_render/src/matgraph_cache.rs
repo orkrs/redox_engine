@@ -23,7 +23,7 @@ use crate::matgraph_passes::{
 };
 use crate::pass::pbr::{PbrPass, pbr_render_pipeline};
 use crate::pass::transparent::ADDITIVE_BLEND;
-use crate::shader::{PBR_WGSL, create_shader_module, shader_with_vertex_decode};
+use crate::shader::{create_shader_module, shader_with_vertex_decode};
 
 /// Bind group index of the graph parameter block, after the four PBR groups.
 pub const GRAPH_PARAMS_GROUP: u32 = 4;
@@ -47,6 +47,20 @@ const GRAPH_VERTEX_POSITION: &str = "var world_pos = model * vec4<f32>(local_pos
         let wpo_n = normalize(mdl.normal_matrix * oct_decode(in.normal_oct));
         let wpo_in = SurfaceInput(world_pos.xyz, wpo_n, vec3<f32>(1.0, 0.0, 0.0), mdl.color, camera.camera_pos.xyz - world_pos.xyz);
         world_pos = world_pos + vec4<f32>(material_vertex_offset_graph(wpo_in, in.uv, mat_graph_time.x, mat_graph_params), 0.0);
+    }";
+
+/// The previous-clip line of `vs_main` in `pbr.wgsl` (F2-05 forward motion vectors).
+const PREV_CLIP_LINE: &str = "out.prev_clip = forward_velocity.prev_vp * prev_models[instance_idx].model * vec4<f32>(local_pos, 1.0);";
+
+/// Replacement: previous world position plus `material_vertex_offset_graph` at the
+/// previous frame's time (`mat_graph_time.y`), mirroring the Velocity template so
+/// forward-written motion vectors include vertex displacement (spec F2-05). For
+/// graphs without a PositionOffset node the offset function returns zero.
+const GRAPH_PREV_CLIP: &str = "{
+        var prev_world = prev_models[instance_idx].model * vec4<f32>(local_pos, 1.0);
+        let wpo_prev_in = SurfaceInput(prev_world.xyz, normalize(mdl.normal_matrix * oct_decode(in.normal_oct)), vec3<f32>(1.0, 0.0, 0.0), mdl.color, camera.camera_pos.xyz - prev_world.xyz);
+        prev_world = prev_world + vec4<f32>(material_vertex_offset_graph(wpo_prev_in, in.uv, mat_graph_time.y, mat_graph_params), 0.0);
+        out.prev_clip = forward_velocity.prev_vp * prev_world;
     }";
 
 /// Why a variant module was not built.
@@ -111,11 +125,15 @@ pub fn graph_pass_source(base: &str, generated: &Generated) -> Result<String, Va
             "pass shader has no material_surface call".to_string(),
         ));
     }
-    let body = base.replacen(SURFACE_CALL, GRAPH_SURFACE_CALL, 1).replacen(
-        VERTEX_POSITION_LINE,
-        GRAPH_VERTEX_POSITION,
-        1,
-    );
+    if !base.contains(PREV_CLIP_LINE) {
+        return Err(VariantError::InvalidWgsl(
+            "pass shader has no prev_clip line".to_string(),
+        ));
+    }
+    let body = base
+        .replacen(SURFACE_CALL, GRAPH_SURFACE_CALL, 1)
+        .replacen(VERTEX_POSITION_LINE, GRAPH_VERTEX_POSITION, 1)
+        .replacen(PREV_CLIP_LINE, GRAPH_PREV_CLIP, 1);
     let textures = texture_decls_wgsl(GRAPH_PARAMS_GROUP);
     Ok(shader_with_vertex_decode(&format!(
         "{body}\n{}\n{}\n{textures}\
@@ -131,7 +149,7 @@ pub fn graph_pass_source(base: &str, generated: &Generated) -> Result<String, Va
 
 /// Version of the disk cache file layout. Bump it when the header or the file naming changes;
 /// files written by another version are regenerated.
-pub const DISK_CACHE_VERSION: u32 = 1;
+pub const DISK_CACHE_VERSION: u32 = 2;
 
 /// FNV-1a hash of `bytes`. Stable across runs and processes, unlike the randomly seeded std
 /// hasher, so it can be stored in cache files.
@@ -936,7 +954,7 @@ fn graph_samplers(device: &wgpu::Device) -> [wgpu::Sampler; 3] {
 fn variant_module(pass: GraphPass, generated: &Generated) -> Result<String, VariantError> {
     match pass {
         GraphPass::Forward | GraphPass::Alpha | GraphPass::Additive => {
-            graph_pass_source(PBR_WGSL, generated)
+            graph_pass_source(&crate::shader::current_source("pbr"), generated)
         }
         GraphPass::Depth => Ok(depth_source(generated)),
         GraphPass::Shadow => Ok(shadow_source(generated)),

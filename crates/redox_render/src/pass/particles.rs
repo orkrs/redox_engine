@@ -110,14 +110,13 @@ impl ParticleGpuSystem {
             mapped_at_creation: false,
         });
 
-        let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("particle_sim_shader"),
-            source: wgpu::ShaderSource::Wgsl(PARTICLE_SIM_WGSL.into()),
-        });
-        let draw_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("particle_billboard_shader"),
-            source: wgpu::ShaderSource::Wgsl(PARTICLE_BILLBOARD_WGSL.into()),
-        });
+        let sim_shader =
+            crate::shader::create_shader_module(device, "particle_sim_shader", PARTICLE_SIM_WGSL);
+        let draw_shader = crate::shader::create_shader_module(
+            device,
+            "particle_billboard_shader",
+            PARTICLE_BILLBOARD_WGSL,
+        );
 
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("particle_sim_bgl"),
@@ -331,6 +330,165 @@ impl ParticleGpuSystem {
             camera_buffer,
             ping: false,
         }
+    }
+
+    /// Recreates only the pipelines from the current shader sources, preserving
+    /// particle buffers and simulation state (hot-reload, spec F2-10). Stored bind
+    /// groups stay valid: the recreated layouts have identical entries.
+    pub fn rebuild_pipelines(&mut self, device: &wgpu::Device, hdr_format: wgpu::TextureFormat) {
+        let sim_shader =
+            crate::shader::create_shader_module(device, "particle_sim_shader", PARTICLE_SIM_WGSL);
+        let draw_shader = crate::shader::create_shader_module(
+            device,
+            "particle_billboard_shader",
+            PARTICLE_BILLBOARD_WGSL,
+        );
+        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle_sim_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+            ],
+        });
+        let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle_sim_layout"),
+            bind_group_layouts: &[Some(&sim_bgl)],
+            immediate_size: 0,
+        });
+        self.reset_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            cache: crate::pipeline_cache::get(),
+            label: Some("particle_reset_pipeline"),
+            layout: Some(&sim_layout),
+            module: &sim_shader,
+            entry_point: Some("cs_reset"),
+            compilation_options: Default::default(),
+        });
+        self.sim_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            cache: crate::pipeline_cache::get(),
+            label: Some("particle_sim_pipeline"),
+            layout: Some(&sim_layout),
+            module: &sim_shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+        });
+        self.finalize_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            cache: crate::pipeline_cache::get(),
+            label: Some("particle_finalize_pipeline"),
+            layout: Some(&sim_layout),
+            module: &sim_shader,
+            entry_point: Some("cs_finalize"),
+            compilation_options: Default::default(),
+        });
+
+        let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle_draw_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle_draw_layout"),
+            bind_group_layouts: &[Some(&draw_bgl)],
+            immediate_size: 0,
+        });
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let depth_stencil = || {
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })
+        };
+        self.draw_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            cache: crate::pipeline_cache::get(),
+            label: Some("particle_draw_pipeline"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &draw_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &draw_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+        });
+        self.draw_pipeline_reactive =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                cache: crate::pipeline_cache::get(),
+                label: Some("particle_draw_pipeline_reactive"),
+                layout: Some(&draw_layout),
+                vertex: wgpu::VertexState {
+                    module: &draw_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &draw_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: hdr_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R8Unorm,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::RED,
+                        }),
+                    ],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: depth_stencil(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+            });
     }
 
     /// Upload CPU-simulated particles from [`ParticleSystem`].

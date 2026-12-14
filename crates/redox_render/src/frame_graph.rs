@@ -10,7 +10,7 @@
 
 use wgpu::{TextureFormat as F, TextureUsages as U};
 
-use crate::render_graph::{RenderGraph, TextureDesc};
+use crate::render_graph::{BufferDesc, RenderGraph, TextureDesc};
 
 fn target(width: u32, height: u32, format: F) -> TextureDesc {
     TextureDesc {
@@ -36,7 +36,7 @@ pub fn frame_graph(width: u32, height: u32) -> RenderGraph {
 }
 
 /// Declares the frame for `width` x `height` with the given enabled effects.
-pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeatures) -> RenderGraph {
+pub fn frame_graph_with_features(width: u32, height: u32, _features: FrameFeatures) -> RenderGraph {
     let (w, h) = (width.max(1), height.max(1));
     let mut g = RenderGraph::new();
 
@@ -44,6 +44,7 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
     // resize). Imported so that a read before the first write is not a graph error.
     let shadow_maps = g.import_texture("vsm_pool", target(8192, 8192, F::Depth32Float));
     let gi = g.import_texture("gi_irradiance", target(1024, 1024, F::Rgba16Float));
+    let gi_reflect = g.import_texture("gi_reflect", target(w, h, F::Rgba16Float));
     let taa_history = g.import_texture("taa_history", target(w, h, F::Rgba16Float));
     let backbuffer = g.import_texture("backbuffer", target(w, h, F::Bgra8UnormSrgb));
     // VSM screen shadow (filtered output of the temporal pass, `vsm_shadow_filtered_view`).
@@ -54,18 +55,33 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
     let vg_vis = g.import_texture("vg_vis_targets", target(w, h, F::Rgba16Float));
     // Post-chain intermediates: TAA velocity, LDR after tonemap, SMAA output.
     let taa_velocity = g.import_texture("taa_velocity", target(w, h, F::Rg16Float));
+    // Diffuse-only radiance + reactive mask targets of the forward MRT (spec F3-04):
+    // persistent renderer textures, hence imports like `taa_velocity`.
+    let diffuse = g.import_texture("diffuse", target(w, h, F::Rgba16Float));
+    let reactive = g.import_texture("reactive", target(w, h, F::R8Unorm));
     let ldr = g.import_texture("ldr", target(w, h, F::Rgba8Unorm));
     let smaa_out = g.import_texture("smaa_out", target(w, h, F::Rgba8Unorm));
     // Last frame's Hi-Z pyramid (read by the cull before this frame builds its own) and last
     // frame's depth (TAA disocclusion test). Both persist across frames, hence imports.
     let hiz_prev = g.import_texture("hiz_prev", target(w, h, F::R32Float));
+    // The current-frame Hi-Z pyramid is a persistent renderer texture (multi-mip storage),
+    // declared import so the pool does not allocate a dead slot for it (F2-01).
+    let hiz = g.import_texture("hiz", target(w, h, F::R32Float));
     let prev_depth = g.import_texture("prev_depth", target(w, h, F::Depth32Float));
 
     // Per-frame transients.
-    let clusters = g.create_texture("vg_clusters", target(w, h, F::R32Uint));
+    // Cluster lists live in persistent renderer buffers, not a pool texture (F2-01):
+    // declared as an imported buffer so no deadpool slot is allocated for them.
+    let clusters = g.import_buffer(
+        "vg_clusters",
+        BufferDesc {
+            size: ((w as u64) * (h as u64) * 4).max(4096),
+            usage: wgpu::BufferUsages::STORAGE,
+        },
+    );
     let depth = g.create_texture("depth", target(w, h, F::Depth32Float));
     let normals = g.create_texture("normals", target(w, h, F::Rgba16Float));
-    let hiz = g.create_texture("hiz", target(w, h, F::R32Float));
+    // (`hiz` is imported above, not a transient.)
     let ao = g.create_texture("ao", target(w, h, F::Rgba16Float));
     let mut hdr_desc = target(w, h, F::Rgba16Float);
     // Scene-copy for refraction (MAT-09) copies the opaque HDR via `copy_texture_to_texture`.
@@ -80,7 +96,7 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
     });
     // The cull reads last frame's Hi-Z (the current one is built later in normal_prepass_hiz).
     g.add_pass("cluster_vg_cull", |p| {
-        p.read(hiz_prev).write(clusters);
+        p.read(hiz_prev).write_buf(clusters);
     });
     g.add_pass("normal_prepass_hiz", |p| {
         p.write(depth)
@@ -97,17 +113,22 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
     });
     // The lit passes read the scene bind group: clusters, AO, GI, VSM pages and VSM shadow.
     g.add_pass("forward", |p| {
-        p.read(clusters)
+        p.read_buf(clusters)
             .read(ao)
             .read(vsm_shadow)
             .read(gi)
             .read(shadow_maps)
             .read(depth)
-            .write(hdr);
+            .write(hdr)
+            // Forward MRT writes motion vectors every frame (spec F2-05).
+            .write(taa_velocity)
+            // Diffuse-only radiance and the reactive mask (spec F3-04).
+            .write(diffuse)
+            .write(reactive);
     });
     // Writes the visibility targets, then resolves them into HDR in the same pass.
     g.add_pass("vg_visibility_resolve", |p| {
-        p.read(clusters)
+        p.read_buf(clusters)
             .read(depth)
             .read(ao)
             .read(gi)
@@ -118,33 +139,28 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
     });
     // Transparent and additive draws use the scene bind group too.
     g.add_pass("transparent", |p| {
-        p.read(clusters)
+        p.read_buf(clusters)
             .read(depth)
             .read(ao)
             .read(gi)
             .read(shadow_maps)
             .read(vsm_shadow)
-            .write(hdr);
+            .write(hdr)
+            .write(taa_velocity)
+            .write(diffuse)
+            .write(reactive);
     });
     // The MSAA resolve and the particles draw into the HDR target (`hdr_view`).
     g.add_pass("msaa_resolve_particles", |p| {
-        p.read(depth).write(hdr);
+        p.read(depth).write(hdr).write(reactive);
     });
     // Additive light scatter into HDR (LoadOp::Load on `hdr_view`).
     g.add_pass("scatter_light", |p| {
-        p.read(depth).read(clusters).read_write(hdr);
+        p.read(depth).read_buf(clusters).read_write(hdr);
     });
-    if features.fog {
-        let fog_scratch = g.create_texture("fog_scratch", target(w, h, F::Rgba16Float));
-        g.add_pass("fog", |p| {
-            p.read(hdr).read(depth).write(fog_scratch);
-        });
-    } else {
-        // Fog off: omit the transient so the compiler does not reserve a slot.
-        g.add_pass("fog", |p| {
-            p.read(hdr).read(depth).side_effects();
-        });
-    }
+    // Fog has no separate graph pass: it executes inside the post chain of the
+    // `taa_tonemap_bloom_smaa` pass (its reads are declared there). The phantom
+    // `fog` pass + `fog_scratch` transient were removed in F2-01.
     // TAA, bloom and tonemap read HDR; the velocity pass reads the depth and TAA reads last
     // frame's depth (`prev_depth`). The velocity, LDR and SMAA steps are intermediates of this
     // pass (written and read inside it, hence read_write).
@@ -152,6 +168,21 @@ pub fn frame_graph_with_features(width: u32, height: u32, features: FrameFeature
         p.read(hdr)
             .read(depth)
             .read(prev_depth)
+            // The post chain inside this pass (SSR/SSS) samples the normal prepass
+            // targets. Declaring the reads keeps the `normals` transient alive across
+            // the forward pass, so the pool cannot alias its slot onto `hdr_color` —
+            // without this, SSR/SSS read HDR colour where normals/depth were expected.
+            .read(normals)
+            .read(material_surface)
+            // Post-chain lanes also sample GI irradiance (gi_reflect record), the VSM
+            // pages (froxel fog inject) and read/write the reflection buffer — declare
+            // them so lifetimes and the usage audit cover the whole post chain (F2-01).
+            .read(gi)
+            .read(shadow_maps)
+            // SSS reads the diffuse-only target; TAA reads the reactive mask (F3-04).
+            .read(diffuse)
+            .read(reactive)
+            .read_write(gi_reflect)
             .read_write(taa_velocity)
             .read_write(ldr)
             .read_write(smaa_out)

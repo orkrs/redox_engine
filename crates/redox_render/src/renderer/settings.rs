@@ -202,6 +202,25 @@ impl Renderer {
         self.post_fx_settings.ssr = settings;
     }
 
+    /// Writes motion vectors in the forward pass (MRT) instead of the post-chain
+    /// fullscreen + object velocity passes (spec F2-05). The forward MRT layout
+    /// is always built; this switch only changes who fills the velocity texture
+    /// after the scene renders (sky/background keeps fullscreen velocity either way).
+    pub fn set_velocity_in_forward(&mut self, enabled: bool) {
+        self.velocity_in_forward = enabled;
+    }
+
+    /// Whether motion vectors are written by the forward pass (see [`Self::set_velocity_in_forward`]).
+    pub fn velocity_in_forward(&self) -> bool {
+        self.velocity_in_forward
+    }
+
+    /// Enables the GPU frustum-cull dispatch + visible-count readback (spec F2-04
+    /// step 1). Draw submission still uses the CPU path in this step.
+    pub fn set_forward_gpu_cull(&mut self, enabled: bool) {
+        self.forward_gpu_cull = enabled;
+    }
+
     /// Current screen-space reflection settings, or `None` when they are off.
     pub fn ssr(&self) -> Option<SsrSettings> {
         self.post_fx_settings.ssr
@@ -211,7 +230,13 @@ impl Renderer {
     /// (with or without TAA). Analytic sun in-scatter has no shadows; use [`Self::set_fog_froxel`]
     /// for VSM-shadowed shafts.
     pub fn set_fog(&mut self, settings: Option<FogSettings>) {
+        let was_on = self.post_fx_settings.fog.is_some();
         self.post_fx_settings.fog = settings;
+        // The transient pool is keyed by frame features (fog on/off): rebuild so the
+        // fog transient appears/disappears with the setting instead of only at init/resize.
+        if was_on != self.post_fx_settings.fog.is_some() {
+            self.rebuild_transient_pool();
+        }
     }
 
     /// Current fog settings, or `None` when fog is off.
@@ -350,6 +375,8 @@ impl Renderer {
             &self.vsm_shadow_history_view,
             &self.vsm_shadow_pbr_sampler,
             &self.scene_copy_view,
+            &self.gi.global_sdf.distance_view,
+            &self.gi.global_sdf.info,
         );
     }
 }

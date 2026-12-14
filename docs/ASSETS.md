@@ -39,3 +39,7 @@ mip it wants next at `HIGH`. Queued reads can be re-prioritised or cancelled.
 ## Файлы `.nav` (NAV-06)
 
 `redox_cook bake-navmesh <level.glb> <out.nav>` и профиль `redox_cook cook` пишут `<project>/.redox/<profile>.nav` из первого glTF/GLB в замыкании cook. Packager **Bake Navmesh** вызывает тот же код. Читает `redox_core::nav_load::insert_nav_from_path` на старте игры/PIE; `NavPlugin` в `App::with_navigation()`.
+
+## Двусторонние материалы (MAT-08)
+
+glTF `doubleSided: true`: загрузчик (`redox_asset`) дублирует грани с обратной намоткой и инвертированными нормалями/тангентами при импорте — все проходы (префасс, тени, velocity, VG) видят обе стороны без вариантных пайплайнов. Программный `Material::double_sided(true)` влияет только на forward PBR. Пример `forest` дублирует сам по предикату `double_sided || alphaMode != Opaque`, потому что читает glTF напрямую, минуя лоадер ассетов.

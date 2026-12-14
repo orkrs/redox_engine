@@ -14,7 +14,7 @@ use crate::pass::forward::DEPTH_FORMAT;
 use crate::pass::normal::SURFACE_FORMAT as NORMAL_SURFACE_FORMAT;
 use crate::pass::shadow::SHADOW_FORMAT;
 use crate::pass::shared_layouts::multisample_state;
-use crate::shader::{MATERIAL_SURFACE_WGSL, VG_RESOLVE_WGSL, shader_with_vertex_decode};
+use crate::shader::{current_source, shader_with_vertex_decode};
 
 /// Colour format of the normal prepass target. ASSUMPTION: matches `NormalPass::new` in
 /// `renderer/init.rs` (`Rgba16Float`).
@@ -190,8 +190,9 @@ fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 /// group 1 and an alpha cut-out.
 pub fn depth_source(generated: &Generated) -> String {
     let textures = texture_decls_wgsl(GraphPass::Depth.params_group());
+    let surface = current_source("material_surface");
     shader_with_vertex_decode(&format!(
-        "{MATERIAL_SURFACE_WGSL}\n{}\n{}\n{textures}\n{DEPTH_TEMPLATE}",
+        "{surface}\n{}\n{}\n{textures}\n{DEPTH_TEMPLATE}",
         generated.uniform_wgsl, generated.wgsl
     ))
 }
@@ -200,8 +201,9 @@ pub fn depth_source(generated: &Generated) -> String {
 /// cut-out.
 pub fn shadow_source(generated: &Generated) -> String {
     let textures = texture_decls_wgsl(GraphPass::Shadow.params_group());
+    let surface = current_source("material_surface");
     shader_with_vertex_decode(&format!(
-        "{MATERIAL_SURFACE_WGSL}\n{}\n{}\n{textures}\n{SHADOW_TEMPLATE}",
+        "{surface}\n{}\n{}\n{textures}\n{SHADOW_TEMPLATE}",
         generated.uniform_wgsl, generated.wgsl
     ))
 }
@@ -210,8 +212,9 @@ pub fn shadow_source(generated: &Generated) -> String {
 /// alpha cut-out and the vertex offset.
 pub fn vsm_source(generated: &Generated) -> String {
     let textures = texture_decls_wgsl(GraphPass::VsmDepth.params_group());
+    let surface = current_source("material_surface");
     shader_with_vertex_decode(&format!(
-        "{MATERIAL_SURFACE_WGSL}\n{}\n{}\n{textures}\n{VSM_TEMPLATE}",
+        "{surface}\n{}\n{}\n{textures}\n{VSM_TEMPLATE}",
         generated.uniform_wgsl, generated.wgsl
     ))
 }
@@ -249,17 +252,22 @@ struct SurfaceData {
     layer1: vec4<f32>,
     layer1_params: vec4<f32>,
     sheen: f32,
+    coat: f32,
+    coat_roughness: f32,
+    anisotropy: f32,
 };
 "#;
 
-/// Graph block inserted before [`VG_SPEC_ROUGHNESS_LINE`]. The UV is not available in the resolve,
-/// so the graph is evaluated with UV zero; the vertex offset is not applied either.
+/// Graph block inserted before [`VG_SPEC_ROUGHNESS_LINE`]. The UV comes from the
+/// visibility buffer's RT2 (`t_vis_uv`, spec F3-03); the vertex offset is not applied
+/// (that would need a per-slot visibility pass — see KNOWN_LIMITS MAT-07).
 const VG_GRAPH_SURFACE: &str = r#"// Graph material (MAT-07 step 2): the graph surface replaces albedo, metal, roughness and normal.
+    let g_uv = textureLoad(t_vis_uv, vec2<i32>(in.fb_pos.xy), 0).xy;
     let g_ndc = vec3<f32>(uv01.x * 2.0 - 1.0, (1.0 - uv01.y) * 2.0 - 1.0, depth_raw);
     let g_view = camera.inv_proj * vec4<f32>(g_ndc, 1.0);
     let g_w = select(1.0, g_view.w, abs(g_view.w) >= 1.0e-8);
     let g_world = (camera.inv_view * vec4<f32>(g_view.xyz / g_w, 1.0)).xyz;
-    let g_surf = material_surface_graph(SurfaceInput(g_world, n, vec3<f32>(1.0, 0.0, 0.0), vec4<f32>(1.0), camera.camera_pos.xyz - g_world), vec2<f32>(0.0), mat_graph_time.x, mat_graph_params);
+    let g_surf = material_surface_graph(SurfaceInput(g_world, n, vec3<f32>(1.0, 0.0, 0.0), vec4<f32>(1.0), camera.camera_pos.xyz - g_world), g_uv, mat_graph_time.x, mat_graph_params);
     albedo = g_surf.base_color;
     metallic = g_surf.metallic;
     roughness = clamp(g_surf.roughness, 0.05, 1.0);
@@ -270,7 +278,7 @@ const VG_GRAPH_SURFACE: &str = r#"// Graph material (MAT-07 step 2): the graph s
 /// graph surface evaluated for the pixels of `slot` and discarded for every other pixel. The
 /// slot is a constant of the text, so each slot has its own module. Parameters are in group 3.
 pub fn vg_resolve_source(generated: &Generated, slot: usize) -> String {
-    let body = VG_RESOLVE_WGSL
+    let body = current_source("vg_resolve")
         .replacen(
             VG_MATERIAL_LINE,
             &format!("{VG_MATERIAL_LINE}\n    if (m_idx != GRAPH_MATERIAL_SLOT) {{ discard; }}"),
@@ -295,8 +303,9 @@ pub fn vg_resolve_source(generated: &Generated, slot: usize) -> String {
 /// the vertex offset of the graph (current time and previous time), graph parameters in group 1.
 pub fn velocity_source(generated: &Generated) -> String {
     let textures = texture_decls_wgsl(GraphPass::Velocity.params_group());
+    let surface = current_source("material_surface");
     shader_with_vertex_decode(&format!(
-        "{MATERIAL_SURFACE_WGSL}\n{}\n{}\n{textures}\n{VELOCITY_TEMPLATE}",
+        "{surface}\n{}\n{}\n{textures}\n{VELOCITY_TEMPLATE}",
         generated.uniform_wgsl, generated.wgsl
     ))
 }
@@ -430,11 +439,21 @@ pub(crate) fn blended_pipeline(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                // Matches the transparent MRT layout (velocity/diffuse/reactive, F3-04).
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(crate::pass::pbr::diffuse_target_state()),
+                Some(crate::pass::pbr::reactive_target_state()),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {

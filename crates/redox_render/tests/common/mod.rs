@@ -6,17 +6,26 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-/// Holds the cross-process GPU test lock until dropped.
+/// Holds the GPU test lock until dropped: an in-process mutex (serializes test threads
+/// in this binary) plus a cross-process flock (serializes separate test binaries).
+/// Re-entrant for the holding thread (tests nest `lock()` calls via helpers).
 pub struct GpuTestLock {
+    /// Held only by the outermost guard in this process.
+    _guard: Option<MutexGuard<'static, ()>>,
     /// Present only for the outermost guard in this process (`flock` is not re-entrant).
     _file: Option<File>,
 }
 
-static GPU_LOCK_DEPTH: Mutex<u32> = Mutex::new(0);
+static GPU_PROCESS_MUTEX: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static GPU_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 fn lock_path() -> PathBuf {
     std::env::temp_dir().join("redox_gpu_test.lock")
@@ -24,31 +33,46 @@ fn lock_path() -> PathBuf {
 
 /// Serializes GPU tests (threads and separate test binaries).
 pub fn lock_gpu() -> GpuTestLock {
-    let mut depth = GPU_LOCK_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
-    if *depth == 0 {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(lock_path())
-            .expect("open gpu test lock");
-        flock_exclusive(&file);
-        *depth = 1;
-        GpuTestLock { _file: Some(file) }
-    } else {
-        *depth += 1;
-        GpuTestLock { _file: None }
+    let outermost = GPU_LOCK_DEPTH.with(|depth| {
+        let value = depth.get();
+        depth.set(value + 1);
+        value == 0
+    });
+    if !outermost {
+        return GpuTestLock {
+            _guard: None,
+            _file: None,
+        };
+    }
+    let guard = GPU_PROCESS_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(lock_path())
+        .expect("open gpu test lock");
+    flock_exclusive(&file);
+    GpuTestLock {
+        _guard: Some(guard),
+        _file: Some(file),
     }
 }
 
 impl Drop for GpuTestLock {
     fn drop(&mut self) {
-        let mut depth = GPU_LOCK_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(*depth > 0, "GpuTestLock drop with zero depth");
-        *depth -= 1;
-        if *depth == 0 {
+        let outermost = GPU_LOCK_DEPTH.with(|depth| {
+            let value = depth.get();
+            assert!(value > 0, "GpuTestLock drop with zero depth");
+            depth.set(value - 1);
+            value == 1
+        });
+        if outermost {
             if let Some(file) = self._file.take() {
                 flock_unlock(&file);
             }
+            // Release the process mutex after the flock (field drop would do it anyway).
+            let _ = self._guard.take();
         }
     }
 }

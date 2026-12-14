@@ -13,6 +13,19 @@ use crate::mesh::CompressedVertex;
 use crate::pass::shared_layouts::{DEPTH_FORMAT, multisample_state};
 use crate::shader::{PBR_WGSL, create_shader_with_vertex_decode};
 
+/// Forward-pass velocity uniform (group 3 binding 2, spec F2-05): previous
+/// unjittered view-projection and the internal-resolution size in pixels.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ForwardVelocityUniform {
+    /// Previous frame's unjittered view-projection (column-major).
+    pub prev_vp: [[f32; 4]; 4],
+    /// Internal resolution in pixels.
+    pub screen_size: [f32; 2],
+    /// Padding to the WGSL uniform struct size (80 bytes: mat4 + vec2 rounded to 16).
+    pub _pad: [f32; 2],
+}
+
 /// Render pipeline of the forward PBR pass for `shader` (`vs_main` / `fs_main`).
 ///
 /// Shared by the default pass and by material graph variants (MAT-02), which differ only in
@@ -60,11 +73,25 @@ pub(crate) fn pbr_render_pipeline_culled(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                // Motion vectors (spec F2-05): forward writes them every frame;
+                // consumers read the texture even when the post object pass also
+                // redraws (flag-off fallback), so the format is always Rgba16Float.
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                // Diffuse-only radiance + SSS radius scale (spec F3-04).
+                Some(diffuse_target_state()),
+                // Reactive mask for TAA (glass, spec F3-04): max-accumulated.
+                Some(reactive_target_state()),
+            ],
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -83,6 +110,37 @@ pub(crate) fn pbr_render_pipeline_culled(
         multisample: multisample_state(sample_count),
         multiview_mask: None,
     })
+}
+
+/// Colour target 2 of every PBR-shaped pipeline (spec F3-04): diffuse-only radiance
+/// (`Rgba16Float`; alpha carries the per-material SSS radius scale).
+pub(crate) fn diffuse_target_state() -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::Rgba16Float,
+        blend: Some(wgpu::BlendState::REPLACE),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Colour target 3 of every PBR-shaped pipeline (spec F3-04): the R8 reactive mask.
+/// Max-blended so overlapping glass and particles accumulate instead of erasing.
+pub(crate) fn reactive_target_state() -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::R8Unorm,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
 }
 
 /// The main PBR render pass.
@@ -454,6 +512,28 @@ impl PbrPass {
                     },
                     count: None,
                 },
+                // 26: global SDF distance volume (spec F3-05 segment occlusion in GI sampling)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 26,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                // 27: global SDF info (origin + voxel size, dims)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 27,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -491,16 +571,40 @@ impl PbrPass {
 
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pbr_model_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                // Previous-frame models + forward-velocity uniform (spec F2-05);
+                // entries must match `shared_layouts::model_bgl`.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -635,6 +739,8 @@ impl PbrPass {
         vsm_shadow_view: &wgpu::TextureView,
         vsm_shadow_sampler: &wgpu::Sampler,
         scene_copy_view: &wgpu::TextureView,
+        sdf_distance_view: &wgpu::TextureView,
+        sdf_info_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pbr_scene_bg"),
@@ -731,6 +837,14 @@ impl PbrPass {
                 wgpu::BindGroupEntry {
                     binding: 25,
                     resource: wgpu::BindingResource::TextureView(scene_copy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 26,
+                    resource: wgpu::BindingResource::TextureView(sdf_distance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: sdf_info_buffer.as_entire_binding(),
                 },
             ],
         })

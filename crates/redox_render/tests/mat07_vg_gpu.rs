@@ -229,10 +229,77 @@ fn two_graph_materials_in_one_vg_frame() {
     );
 }
 
-/// More graph slots than the resolve draws: the frame still renders and the spheres keep a
-/// shading instead of crashing.
+/// A graph whose base colour is the meshlet UV: at the sphere's equator-facing centre
+/// the green channel (uv.y ≈ 0.5) must be strong. With UV hard-wired to zero (the old
+/// behaviour) the sphere would render black (F3-03).
 #[test]
-fn more_than_eight_graph_materials_fall_back_without_crashing() {
+fn a_uv_dependent_graph_sees_the_meshlet_uv() {
+    let _gpu = lock();
+    let Some(mut rig) = rig() else { return };
+    let slot = rig.renderer.add_material(Material::solid(Vec3::ONE));
+    let graph = MaterialGraph {
+        version: 1,
+        name: "vg_uv".into(),
+        nodes: vec![
+            Node {
+                id: 1,
+                kind: NodeKind::Uv,
+                inputs: vec![],
+            },
+            Node {
+                id: 2,
+                kind: NodeKind::Split { component: 0 },
+                inputs: vec![Some(PortRef { node: 1, port: 0 })],
+            },
+            Node {
+                id: 3,
+                kind: NodeKind::Split { component: 1 },
+                inputs: vec![Some(PortRef { node: 1, port: 0 })],
+            },
+            Node {
+                id: 4,
+                kind: NodeKind::ConstF32(0.0),
+                inputs: vec![],
+            },
+            Node {
+                id: 5,
+                kind: NodeKind::Merge,
+                inputs: vec![
+                    Some(PortRef { node: 2, port: 0 }),
+                    Some(PortRef { node: 3, port: 0 }),
+                    Some(PortRef { node: 4, port: 0 }),
+                ],
+            },
+            Node {
+                id: 6,
+                kind: NodeKind::SurfaceOutput,
+                inputs: vec![
+                    Some(PortRef { node: 5, port: 0 }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            },
+        ],
+    };
+    rig.renderer
+        .set_material_graph(slot, &graph, &[])
+        .expect("uv graph");
+    rig.add_sphere(slot, Vec3::ZERO, 1.0);
+    let picture = rig.settle(8);
+    let c = centre(&picture);
+    assert!(
+        c[1] > 60 && (c[1] as i32) > c[2] as i32 + 30,
+        "uv.y must feed the green channel at the sphere centre: {c:?}"
+    );
+}
+
+/// More graph slots than the old 8-slot resolve limit: every slot draws now (F3-03), so
+/// the sphere on the tenth slot shows its graph colour instead of the base shading.
+#[test]
+fn more_than_eight_graph_materials_all_draw() {
     let _gpu = lock();
     let Some(mut rig) = rig() else { return };
     let mut slots = Vec::new();
@@ -245,10 +312,11 @@ fn more_than_eight_graph_materials_fall_back_without_crashing() {
         slots.push(slot);
     }
     rig.add_sphere(slots[9], Vec3::ZERO, 1.0);
-    let picture = rig.settle(4);
+    let picture = rig.settle(8);
+    let c = centre(&picture);
     assert!(
-        centre(&picture).iter().any(|&c| c > 0),
-        "the sphere did not render at all"
+        c[0] > c[1] && c[0] > c[2],
+        "slot 9 graph colour (0.9, 0.2, 0.5) must dominate: {c:?}"
     );
 }
 

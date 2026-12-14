@@ -159,18 +159,20 @@ impl Renderer {
         Ok(())
     }
 
-    /// Cuts `objects` to [`init::MAX_OBJECTS_PER_FRAME`] (the model buffers' capacity), keeping
-    /// the first ones and the matching object ids. Warns once per frame that drops anything.
+    /// Grows the model buffers to fit `objects` (up to the hard cap), keeping the first
+    /// ones and the matching object ids. The dropped count is kept in
+    /// `dropped_objects_last_frame` for diagnostics (spec F1-08).
     fn keep_frame_objects<'a>(&mut self, objects: &'a [RenderObject]) -> &'a [RenderObject] {
-        let limit = init::MAX_OBJECTS_PER_FRAME;
-        if objects.len() <= limit {
-            return objects;
+        self.ensure_model_capacity(objects.len());
+        let limit = self.model_capacity.min(objects.len());
+        self.dropped_objects_last_frame = objects.len() - limit;
+        if self.dropped_objects_last_frame > 0 {
+            log::warn!(
+                "frame has {} objects, only the first {limit} are drawn ({} dropped)",
+                objects.len(),
+                self.dropped_objects_last_frame
+            );
         }
-        log::warn!(
-            "frame has {} objects, only the first {limit} are drawn ({} dropped)",
-            objects.len(),
-            objects.len() - limit
-        );
         if let Some(ids) = self.frame_object_ids.as_mut()
             && ids.len() > limit
         {
@@ -215,13 +217,7 @@ impl Renderer {
                 f.touch("vg_clusters");
                 self.record_scatter_light_pass(&mut f.encoder);
             }
-            "fog" => {
-                f.touch("hdr_color");
-                f.touch("depth");
-                if self.post_fx_settings.fog.is_some() {
-                    f.touch("fog_scratch");
-                }
-            }
+            // (fog executes inside the post chain of the taa pass; no separate graph pass.)
             "taa_tonemap_bloom_smaa" => {
                 // The post chain reads the HDR target for bloom and tonemap and writes the
                 // backbuffer and the TAA history; its intermediates are the velocity, LDR and
@@ -234,6 +230,17 @@ impl Renderer {
                 f.touch("smaa_out");
                 f.touch("taa_history");
                 f.touch("backbuffer");
+                // SSR/SSS lanes in the post chain sample these (declared in frame_graph.rs).
+                // Touches are declaration-level (intermediates exist for the whole pass in
+                // every AA branch), matching the graph declarations above; branch-level
+                // execution is covered by the effect tests, not by UsageLog (F2-02).
+                f.touch("normals");
+                f.touch("material_surface");
+                f.touch("diffuse");
+                f.touch("reactive");
+                f.touch("gi_irradiance");
+                f.touch("vsm_pool");
+                f.touch("gi_reflect");
                 self.record_post_chain(
                     &mut f.encoder,
                     f.surface_view,
@@ -312,6 +319,18 @@ impl Renderer {
         } else {
             unjittered_vp
         };
+
+        // Forward-pass motion vectors (spec F2-05): previous unjittered VP snapshot.
+        let forward_velocity = crate::pass::pbr::ForwardVelocityUniform {
+            prev_vp: self.taa_prev_vp_unjittered.to_cols_array_2d(),
+            screen_size: [self.internal_width as f32, self.internal_height as f32],
+            _pad: [0.0; 2],
+        };
+        self.queue.write_buffer(
+            &self.forward_velocity_buffer,
+            0,
+            bytemuck::bytes_of(&forward_velocity),
+        );
 
         // 0. Update Light Uniform with Shadow Matrix
         let mut light_u = self.pbr_pass_light_uniform();

@@ -136,6 +136,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lo = 0.0;
     var hi = 0.0;
     var hit = false;
+    var crossed_hit = false;
+    var cross_uv = vec2<f32>(0.0);
+    var prev_gap = 0.0;
+    var have_prev = false;
     for (var i = 1u; i <= steps; i = i + 1u) {
         let t = f32(i) * step_len;
         let q = p + r * t;
@@ -144,29 +148,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             break;
         }
         let gap = -q.z - scene_depth_at(uv);
+        // Sign change between samples: the ray crossed into another surface. Bisecting
+        // this converges to the silhouette boundary (nearly the surface itself), so for
+        // crossings the hit point is the current sample's uv, which lies inside the
+        // occluder footprint (spec F1-05). The first sample cannot cross: `have_prev`
+        // requires an established negative gap before the ray leaves the own surface.
+        if (have_prev && prev_gap <= 0.0 && gap > 0.0) {
+            hit = true;
+            crossed_hit = true;
+            cross_uv = uv;
+            hi = t;
+            break;
+        }
         if (gap > 0.0 && gap < ssr.thickness) {
             hit = true;
             hi = t;
             break;
         }
+        prev_gap = gap;
+        have_prev = true;
         lo = t;
     }
     if (!hit) {
         return color;
     }
 
-    for (var k = 0u; k < BISECTION_STEPS; k = k + 1u) {
-        let mid = 0.5 * (lo + hi);
-        let q = p + r * mid;
-        let gap = -q.z - scene_depth_at(project_uv(q));
-        if (gap > 0.0) {
-            hi = mid;
-        } else {
-            lo = mid;
+    if (!crossed_hit) {
+        for (var k = 0u; k < BISECTION_STEPS; k = k + 1u) {
+            let mid = 0.5 * (lo + hi);
+            let q = p + r * mid;
+            let gap = -q.z - scene_depth_at(project_uv(q));
+            if (gap > 0.0) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
         }
     }
 
-    let hit_uv = project_uv(p + r * hi);
+    let hit_uv = select(project_uv(p + r * hi), cross_uv, crossed_hit);
     let hit_color = textureSampleLevel(t_color, s_linear, hit_uv, 0.0);
     let w = ssr_weight(roughness, metallic, n_dot_v, hit_uv);
     return mix(color, hit_color, w);

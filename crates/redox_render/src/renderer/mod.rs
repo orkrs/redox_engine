@@ -24,6 +24,8 @@ mod memory;
 pub mod motion;
 mod passes;
 mod post;
+pub mod presets;
+pub mod reflection;
 mod reload;
 pub use reload::{ReloadablePass, ShaderHotReload};
 mod resize;
@@ -172,6 +174,9 @@ pub struct Renderer {
     pub(crate) material_instances: Vec<crate::material::MaterialInstance>,
     /// Graph parameter values per material slot (parallel to `material_instances`).
     pub(crate) material_graph_params: Vec<Vec<[f32; 4]>>,
+    /// True for slots driven by `MaterialInstance` sync (MAT-10). Direct `set_material_graph`
+    /// bindings are unmanaged and must not be wiped by the per-frame sync (spec F1-01).
+    pub(crate) material_instance_managed: Vec<bool>,
     /// Registered graph sources keyed by [`crate::material::MaterialGraphId`].
     pub(crate) registered_graphs:
         std::collections::HashMap<crate::material::MaterialGraphId, redox_matgraph::MaterialGraph>,
@@ -220,6 +225,22 @@ pub struct Renderer {
     pub hdr_msaa_texture: wgpu::Texture,
     /// Multisampled HDR view used when MSAA is on.
     pub hdr_msaa_view: wgpu::TextureView,
+    /// Multisampled velocity target mirroring `hdr_msaa_texture` (spec F2-05).
+    pub velocity_msaa_texture: wgpu::Texture,
+    /// Multisampled velocity view used when MSAA is on.
+    pub velocity_msaa_view: wgpu::TextureView,
+    /// Diffuse-only radiance target (spec F3-04, MRT3): SSS blurs this, not the final colour.
+    pub diffuse_texture: wgpu::Texture,
+    /// View of the diffuse target.
+    pub diffuse_view: wgpu::TextureView,
+    /// Multisampled diffuse target mirroring `hdr_msaa_texture`.
+    pub diffuse_msaa_texture: wgpu::Texture,
+    /// Multisampled diffuse view used when MSAA is on.
+    pub diffuse_msaa_view: wgpu::TextureView,
+    /// Multisampled reactive-mask target (spec F3-04, MRT4); resolves into `reactive_view`.
+    pub reactive_msaa_texture: wgpu::Texture,
+    /// Multisampled reactive view used when MSAA is on.
+    pub reactive_msaa_view: wgpu::TextureView,
     /// Pipeline that tone-maps the HDR image to the surface.
     pub tone_mapping_pipeline: wgpu::RenderPipeline,
     /// Bind group of the tone-mapping pass.
@@ -345,6 +366,13 @@ pub struct Renderer {
     model_bind_group: wgpu::BindGroup,
     /// Bind group for the model buffer used by shadow passes.
     pub shadow_model_bind_group: wgpu::BindGroup,
+    /// Current capacity (in objects) of `model_buffer`/`prev_model_buffer`; grows on demand
+    /// up to `MAX_OBJECTS_HARD`, never shrinks (spec F1-08).
+    pub(crate) model_capacity: usize,
+    /// Objects dropped by the hard cap in the last frame (0 when the frame fit).
+    pub(crate) dropped_objects_last_frame: usize,
+    /// Forward-velocity uniform (prev VP + screen size), group 3 binding 2 (spec F2-05).
+    pub forward_velocity_buffer: wgpu::Buffer,
 
     // --- Clustered Forward Rendering ---
     /// Assigns lights to view-space clusters.
@@ -359,6 +387,14 @@ pub struct Renderer {
     /// When true, the Sharp AA pipeline is active: MSAA geometry → luma-weighted
     /// resolve → ACES tonemap → SMAA 1× → RCAS sharpening → surface.
     pub aa_sharp: bool,
+    /// When true, motion vectors are written by the forward pass (MRT) and the
+    /// post-chain fullscreen/object velocity passes are skipped (spec F2-05).
+    pub velocity_in_forward: bool,
+    /// GPU frustum cull for forward instances (spec F2-04 step 1: dispatch +
+    /// visible-count readback; draws still go through the CPU path).
+    pub forward_cull: crate::pass::forward_cull::ForwardCull,
+    /// Whether the forward GPU cull dispatch runs each frame.
+    pub forward_gpu_cull: bool,
     /// Luma-weighted MSAA resolve (replaces hardware `resolve_target`).
     msaa_resolve_pass: MsaaResolvePass,
     msaa_resolve_bg: wgpu::BindGroup,
@@ -587,6 +623,10 @@ pub struct Renderer {
     /// True while a reflection probe capture renders its faces: the VSM clipmap, page feedback
     /// and object motion history are then left as they were (see `renderer::capture_state`).
     probe_capture_active: bool,
+
+    /// Lazily built linear-HDR copy pipeline for probe captures (spec F3-08); `None` until
+    /// the first capture. Format is fixed to the capture target's `Rgba16Float`.
+    hdr_copy_pipeline: Option<wgpu::RenderPipeline>,
 
     /// Reused each frame — avoids `Vec<ModelUniform>` allocation in upload.
     model_uniform_scratch: Vec<ModelUniform>,

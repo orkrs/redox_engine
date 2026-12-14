@@ -26,6 +26,19 @@ impl Renderer {
     /// would exceed its limit (see [`Self::try_upload_mesh`] and [`Self::try_upload_texture`]).
     pub fn set_memory_limit(&mut self, category: MemoryCategory, bytes: Option<u64>) {
         self.memory_limits.set_limit(category, bytes);
+        if category == MemoryCategory::Textures {
+            // Enforcement for the lazily created GI card atlas (spec F2-11): pick the
+            // largest atlas size fitting the (possibly new) limit, counting current
+            // Textures usage minus the atlas being replaced. A size change drops the
+            // existing atlas (freed immediately); it recreates on next GI update.
+            let usage = self.memory_usage_inner();
+            let current_cards = self.gi.cards.as_ref().map_or(0, |c| c.memory_bytes());
+            let base = usage
+                .used(MemoryCategory::Textures)
+                .saturating_sub(current_cards);
+            let size = card_atlas_size_for_budget(base, usage.limit(MemoryCategory::Textures));
+            self.gi.set_card_atlas_size(size);
+        }
     }
 
     /// Returns whether `bytes` would fit in `category` (ignoring the pending upload).
@@ -119,11 +132,63 @@ impl Renderer {
         for buffer in buffers.into_iter().chain(&self.face_matrix_buffers) {
             budget.add(MemoryCategory::Buffers, buffer.size());
         }
+        budget.add(MemoryCategory::Buffers, self.forward_cull.gpu_bytes());
         budget
     }
 
     /// Text report of [`Self::memory_usage`] for a debug overlay (see [`MemoryBudget::report`]).
     pub fn memory_report(&self) -> String {
         self.memory_usage().report()
+    }
+}
+
+/// Largest GI card atlas size (texels per side) whose bytes fit `limit` on top of
+/// `base_used` already spent in the Textures category (spec F2-11). Falls back to 1.
+fn card_atlas_size_for_budget(base_used: u64, limit: Option<u64>) -> u32 {
+    [crate::gi::card_atlas::CARD_ATLAS_SIZE, 1024, 512, 256, 1]
+        .into_iter()
+        .find(|&s| {
+            let atlas_bytes = u64::from(s) * u64::from(s) * crate::gi::card_atlas::CARD_TEXEL_BYTES;
+            limit.is_none_or(|limit| {
+                base_used
+                    .checked_add(atlas_bytes)
+                    .is_some_and(|total| total <= limit)
+            })
+        })
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::card_atlas_size_for_budget;
+    use crate::gi::card_atlas::{CARD_ATLAS_SIZE, CARD_TEXEL_BYTES};
+
+    fn atlas_bytes(size: u32) -> u64 {
+        u64::from(size) * u64::from(size) * CARD_TEXEL_BYTES
+    }
+
+    #[test]
+    fn no_limit_keeps_full_size() {
+        assert_eq!(
+            card_atlas_size_for_budget(10_000_000, None),
+            CARD_ATLAS_SIZE
+        );
+    }
+
+    #[test]
+    fn tight_limit_shrinks_atlas() {
+        assert_eq!(card_atlas_size_for_budget(0, Some(atlas_bytes(1024))), 1024);
+        assert_eq!(
+            card_atlas_size_for_budget(
+                atlas_bytes(1024),
+                Some(atlas_bytes(1024) + atlas_bytes(256))
+            ),
+            256
+        );
+    }
+
+    #[test]
+    fn tiny_limit_falls_back_to_one() {
+        assert_eq!(card_atlas_size_for_budget(100, Some(50)), 1);
     }
 }

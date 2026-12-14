@@ -49,8 +49,97 @@ impl Renderer {
             .write_immediate(&self.queue, &self.shader_debug_buffer, 0, &bytes, false);
     }
 
+    /// Grows the model/prev-model buffers (doubling, up to `MAX_OBJECTS_HARD`) when a frame
+    /// needs more room, rebuilding the bind groups that reference them (spec F1-08).
+    /// Capacity never shrinks.
+    pub(crate) fn ensure_model_capacity(&mut self, needed: usize) {
+        let needed = needed.min(init::MAX_OBJECTS_HARD);
+        if needed <= self.model_capacity {
+            return;
+        }
+        let mut capacity = self.model_capacity.max(1);
+        while capacity < needed {
+            capacity = (capacity * 2).min(init::MAX_OBJECTS_HARD);
+        }
+        self.model_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model_storage_buffer"),
+            size: (std::mem::size_of::<ModelUniform>() * capacity) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.prev_model_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("prev_model_storage_buffer"),
+            size: (std::mem::size_of::<[[f32; 4]; 4]>() * capacity) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.model_capacity = capacity;
+        self.rebuild_model_bind_groups();
+        log::info!("[Renderer] model buffers grown to {capacity} objects");
+    }
+
+    /// Rebuilds the five bind groups that reference the model buffers (same constructions
+    /// as in `init.rs`) after a capacity growth replaced them.
+    fn rebuild_model_bind_groups(&mut self) {
+        self.model_bind_group = self.shared_layouts.create_model_bind_group(
+            &self.device,
+            &self.model_buffer,
+            &self.prev_model_buffer,
+            &self.forward_velocity_buffer,
+        );
+        self.shadow_model_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_model_bg"),
+            layout: &self.shadow_pass.model_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.model_buffer.as_entire_binding(),
+            }],
+        });
+        self.normal_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("normal_bind_group"),
+            layout: &self.normal_pass.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.model_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.object_velocity_bg = self.object_velocity_pass.create_bind_group(
+            &self.device,
+            &self.camera_buffer,
+            &self.model_buffer,
+            &self.prev_model_buffer,
+            &self.velocity_pass.uniform_buffer,
+        );
+        self.vsm_pageinfo_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vsm_pageinfo_bg_dyn"),
+            layout: &self.vsm_depth_pass.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.model_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.vsm_pageinfo_buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(256),
+                    }),
+                },
+            ],
+        });
+    }
+
     /// Writes the model matrices of `objects` into the model buffer.
     pub fn update_model_buffer(&mut self, objects: &[RenderObject]) {
+        self.ensure_model_capacity(objects.len());
+        let objects = &objects[..objects.len().min(self.model_capacity)];
         self.model_uniform_scratch.clear();
         self.model_uniform_scratch.reserve(objects.len());
         for obj in objects {
@@ -94,6 +183,13 @@ impl Renderer {
         let bytes = bytemuck::cast_slice(&self.model_uniform_scratch).to_vec();
         self.staging_ring
             .write_immediate(&self.queue, &self.model_buffer, 0, &bytes, false);
+        if self.forward_gpu_cull {
+            let max_slot = objects.iter().map(|o| o.mesh_index).max().unwrap_or(0);
+            let index_counts: Vec<u32> = (0..=max_slot)
+                .map(|s| self.registry.mesh_by_slot(s).map_or(0, |m| m.index_count))
+                .collect();
+            self.forward_cull.fill(&self.queue, objects, &index_counts);
+        }
     }
 
     /// Updates cluster light assignments. Call this when lights change or camera is updated.
@@ -138,7 +234,14 @@ impl Renderer {
         );
         let mut vg = vg;
         for (slot, &masked) in self.material_alpha_test.iter().enumerate() {
-            if masked {
+            // Double-sided legacy materials added before VG init must be excluded too
+            // (MAT-08 hole): the add-material path marks them, this loop covers materials
+            // that already existed when `init_virtual_geometry` runs.
+            let double_sided = self
+                .registry
+                .legacy_material(slot)
+                .is_some_and(|m| m.double_sided);
+            if masked || double_sided {
                 vg.mark_alpha_tested_material(slot as u32);
             }
         }

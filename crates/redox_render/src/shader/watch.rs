@@ -28,6 +28,25 @@ pub struct ShaderWatcher {
     mtimes: HashMap<&'static str, SystemTime>,
 }
 
+/// Stems whose assembled source includes `stem` (prelude propagation on edit).
+fn consumers_of(stem: &str) -> &'static [&'static str] {
+    match stem {
+        "material_surface" | "reflection_probe" => &["pbr"],
+        "gi_common" => &["gi_trace", "gi_card_light", "gi_reflect"],
+        "vg_common" => &["vg_cull", "vg_dag_traverse"],
+        "sky_common" => &[
+            "sky_transmittance",
+            "sky_multiscatter",
+            "sky_view",
+            "sky_cube",
+            "sky",
+        ],
+        "sky_lookup" => &["sky_multiscatter", "sky_view", "sky_cube", "sky"],
+        "vertex_compressed" => super::WITH_VERTEX_DECODE,
+        _ => &[],
+    }
+}
+
 impl ShaderWatcher {
     /// Watches the crate's own `shaders/` directory; edits made after this call are reported.
     pub fn new() -> Self {
@@ -55,10 +74,16 @@ impl ShaderWatcher {
                 out.push(*stem);
             }
         }
-        // `pbr` includes the material surface prelude, so its edits also re-check `pbr`.
-        if out.contains(&"material_surface") && !out.contains(&"pbr") {
-            out.push("pbr");
+        // Preludes are included in their consumers, so editing one re-checks them all.
+        let mut extra: Vec<&'static str> = Vec::new();
+        for stem in &out {
+            for &consumer in consumers_of(stem) {
+                if !out.contains(&consumer) && !extra.contains(&consumer) {
+                    extra.push(consumer);
+                }
+            }
         }
+        out.extend(extra);
         out
     }
 
@@ -89,11 +114,12 @@ impl ShaderWatcher {
     }
 
     fn read(&self, stem: &str) -> Result<String, String> {
-        if stem == "pbr" {
-            // `pbr` is the material surface prelude followed by the pass shader.
-            let prelude = self.read_file("material_surface.wgsl")?;
-            let body = self.read_file("pbr.wgsl")?;
-            return Ok(format!("{prelude}\n{body}"));
+        if let Some(parts) = super::assembly_parts(stem) {
+            let mut texts = Vec::with_capacity(parts.len());
+            for (rel, _) in parts {
+                texts.push(self.read_file(rel)?);
+            }
+            return Ok(texts.join("\n"));
         }
         let rel = EMBEDDED
             .iter()
@@ -176,6 +202,23 @@ mod tests {
         let mut watcher = ShaderWatcher::with_dir(&dir);
         fs::write(dir.join("smaa").join("edge.wgsl"), "// new").unwrap();
         assert_eq!(watcher.changed(), vec!["smaa_edge"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prelude_edit_propagates_to_consumers() {
+        let dir = temp_shader_dir("prelude");
+        fs::write(dir.join("gi_common.wgsl"), "// common").unwrap();
+        fs::write(dir.join("gi_trace.wgsl"), "// trace").unwrap();
+
+        let mut watcher = ShaderWatcher::with_dir(&dir);
+        assert!(watcher.changed().is_empty());
+
+        touch(&dir.join("gi_common.wgsl"), 5);
+        let changed = watcher.changed();
+        for expected in ["gi_common", "gi_trace", "gi_card_light", "gi_reflect"] {
+            assert!(changed.contains(&expected), "{expected} in {changed:?}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

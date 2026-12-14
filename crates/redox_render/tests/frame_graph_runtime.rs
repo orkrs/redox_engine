@@ -140,21 +140,22 @@ fn resize_keeps_an_unchanged_slot() {
 }
 
 #[test]
-fn disabling_fog_drops_its_transient_target() {
-    let with = frame_graph::frame_graph_with_features(320, 180, FrameFeatures { fog: true })
-        .compile()
-        .unwrap();
-    let without = frame_graph::frame_graph_with_features(320, 180, FrameFeatures { fog: false })
-        .compile()
-        .unwrap();
-    let fog_transient = |c: &redox_render::render_graph::CompiledGraph| {
-        c.logical_transients()
-            .iter()
-            .any(|(_, name)| *name == "fog_scratch")
-    };
-    assert!(fog_transient(&with));
-    assert!(!fog_transient(&without));
-    assert!(with.slot_count >= without.slot_count);
+fn fog_is_executed_by_the_post_chain_not_a_graph_pass() {
+    for fog in [true, false] {
+        let c = frame_graph::frame_graph_with_features(320, 180, FrameFeatures { fog })
+            .compile()
+            .unwrap();
+        assert!(
+            c.pass_by_name("fog").is_none(),
+            "fog must not be a graph pass"
+        );
+        assert!(
+            !c.logical_transients()
+                .iter()
+                .any(|(_, name)| *name == "fog_scratch"),
+            "fog_scratch transient must not exist"
+        );
+    }
 }
 
 #[test]

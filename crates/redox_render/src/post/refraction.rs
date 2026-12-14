@@ -1,7 +1,7 @@
 //! Refraction math (MAT-06 step 4): screen-space UV offset and the roughness
 //! mip selection for sampling the scene-colour copy. The renderer copies opaque
-//! HDR into a mip chain (`post::scene_copy`); shader sampling still uses mip 0
-//! until `pbr.wgsl` selects `refraction_mip_level` (MAT-09).
+//! HDR into a mip chain (`post::scene_copy`); `pbr.wgsl` selects the level with
+//! the same formula as [`refraction_mip_level`] (spec F1-05).
 
 /// Smallest distance used for the offset, avoids huge offsets next to the camera.
 const MIN_DISTANCE: f32 = 1.0;

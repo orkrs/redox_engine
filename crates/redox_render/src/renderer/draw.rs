@@ -73,6 +73,10 @@ impl Renderer {
         );
         if let Err(error) = &result {
             log::warn!("material {material_index}: graph not applied: {error}");
+        } else if material_index < self.material_instance_managed.len() {
+            // Direct binding wins over instance sync (spec F1-01): the per-frame sync would
+            // otherwise clear this slot because its MaterialInstance has no graph.
+            self.material_instance_managed[material_index] = false;
         }
         result.map(|_| ())
     }
@@ -164,6 +168,58 @@ impl Renderer {
                 render_pass
                     .set_index_buffer(gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 render_pass.draw_indexed(0..gpu_mesh.index_count, 0, run);
+                calls += 1;
+            }
+        }
+        self.forward_draw_calls
+            .store(calls, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Indirect draws over the GPU-culled compact instances (spec F2-04 step 2):
+    /// one `draw_indexed_indirect` per (mesh, material) group computed by
+    /// `ForwardCull::fill`; pipeline selection mirrors `record_draw`.
+    pub fn record_draw_gpu<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        render_pass.set_pipeline(&self.pbr_pass.pipeline);
+        render_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        render_pass.set_bind_group(1, &self.scene_bind_group, &[]);
+        render_pass.set_bind_group(3, self.forward_cull.compact_bind_group(), &[]);
+        let mut calls = 0u32;
+        let mut on_graph = false;
+        for (gi, &(mesh_slot, material_slot)) in self.forward_cull.groups().iter().enumerate() {
+            if let Some((pipeline, params_bg)) = self.matgraphs.binding(material_slot) {
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(
+                    crate::matgraph_cache::GRAPH_PARAMS_GROUP,
+                    params_bg,
+                    &[],
+                );
+                on_graph = true;
+            } else if self
+                .registry
+                .legacy_material(material_slot)
+                .is_some_and(|material| material.double_sided)
+            {
+                render_pass.set_pipeline(&self.pbr_pass.double_sided_pipeline);
+                on_graph = true;
+            } else if on_graph {
+                render_pass.set_pipeline(&self.pbr_pass.pipeline);
+                on_graph = false;
+            }
+            let material_bg = self
+                .registry
+                .legacy_material_bind_group(material_slot)
+                .unwrap_or_else(|| {
+                    self.registry
+                        .legacy_material_bind_group(0)
+                        .expect("fallback material")
+                });
+            render_pass.set_bind_group(2, material_bg, &[]);
+            if let Some(gpu_mesh) = self.registry.mesh_by_slot(mesh_slot) {
+                render_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass
+                    .draw_indexed_indirect(self.forward_cull.indirect_buffer(), (gi as u64) * 20);
                 calls += 1;
             }
         }

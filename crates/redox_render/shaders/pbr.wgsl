@@ -80,6 +80,32 @@ struct GiGridGpu {
 @group(1) @binding(16) var<uniform> gi_grid: GiGridGpu;
 @group(1) @binding(17) var t_gi_irradiance: texture_2d<f32>;
 @group(1) @binding(23) var t_gi_visibility: texture_2d<f32>;
+// Global-SDF segment occlusion for GI probe weighting (spec F3-05): true when the
+// open segment probe->biased point passes through geometry (negative distance at an
+// interior sample). Mirrors segment_occluded in gi_common.wgsl (bounce path).
+struct GiSdfInfo {
+    origin_voxel: vec4<f32>,
+    dims: vec4<u32>,
+}
+@group(1) @binding(26) var t_gi_sdf_distance: texture_3d<f32>;
+@group(1) @binding(27) var<uniform> gi_sdf: GiSdfInfo;
+
+fn gi_sdf_distance(p: vec3<f32>) -> f32 {
+    let extent = vec3<f32>(gi_sdf.dims.xyz) * gi_sdf.origin_voxel.w;
+    let uvw = (p - gi_sdf.origin_voxel.xyz) / extent;
+    return textureSampleLevel(t_gi_sdf_distance, s_sdf_bricks, uvw, 0.0).r;
+}
+
+fn gi_segment_occluded(a: vec3<f32>, b: vec3<f32>) -> bool {
+    for (var k = 1; k <= 3; k = k + 1) {
+        let p = mix(a, b, f32(k) * 0.25);
+        if (gi_sdf_distance(p) < 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Relocated probe offsets (gi_relocate.wgsl), one vec4 per atlas index.
 @group(1) @binding(24) var<storage, read> gi_probe_offset: array<vec4<f32>>;
 // Opaque scene colour for screen-space refraction (MAT-06); a 1x1 placeholder when unused.
@@ -114,6 +140,18 @@ const MAT_LAYER_LIGHTMAP: u32 = 3u;
 
 // ── Group 3: Instances ──────────────────────────────────────────────────
 @group(3) @binding(0) var<storage, read> models: array<Model>;
+
+struct PrevModel {
+    model: mat4x4<f32>,
+};
+
+struct ForwardVelocity {
+    prev_vp: mat4x4<f32>,
+    screen_size: vec2<f32>,
+};
+
+@group(3) @binding(1) var<storage, read> prev_models: array<PrevModel>;
+@group(3) @binding(2) var<uniform> forward_velocity: ForwardVelocity;
 
 // Clustered Forward Rendering structures
 struct PointLight {
@@ -168,10 +206,12 @@ struct VertexOutput {
     @location(4) uv2:          vec2<f32>,
     @location(5) instance_color: vec4<f32>,
     @location(6) shadow_pos:     vec4<f32>,
+    @location(7) prev_clip:      vec4<f32>,
+    @location(8) vcolor:         vec4<f32>,
 };
 
 @vertex
-fn vs_main(in: CompressedVertIn, @builtin(instance_index) instance_idx: u32) -> VertexOutput {
+fn vs_main(in: CompressedVertIn, @location(4) vcolor_in: vec4<f32>, @builtin(instance_index) instance_idx: u32) -> VertexOutput {
     var out: VertexOutput;
     let mdl = models[instance_idx];
     let bounds_min = mdl.bounds_min.xyz;
@@ -191,7 +231,9 @@ fn vs_main(in: CompressedVertIn, @builtin(instance_index) instance_idx: u32) -> 
     // Compressed vertices carry one UV. UV2 is on the CPU mesh until the packer stores it.
     out.uv2 = in.uv;
     out.instance_color = mdl.color;
+    out.vcolor = vcolor_in;
     out.shadow_pos = light_u.shadow_view_proj * world_pos;
+    out.prev_clip = forward_velocity.prev_vp * prev_models[instance_idx].model * vec4<f32>(local_pos, 1.0);
     return out;
 }
 
@@ -296,14 +338,18 @@ fn gi_sample_cascade(c: u32, world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -
                 let to_probe = probe_pos - world_pos;
                 let dir_to_probe = to_probe / max(length(to_probe), 1.0e-5);
                 let facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-                let backface = facing * facing + 0.2;
+                // Sharpened backface (spec F3-05): a probe across a thin wall sits
+                // sideways from the surface (facing ~0.5); the old facing²+0.2 floor
+                // let it contribute ~45% weight. Cubed with a 0.05 floor it is ~17%.
+                let backface = facing * facing * facing + 0.05;
                 // Visibility from the probe towards the biased point.
                 let to_point = biased - probe_pos;
                 let dist = length(to_point);
                 let vis_dir = to_point / max(dist, 1.0e-5);
                 let moments = gi_tile_fetch(t_gi_visibility, index, vis_dir, GI_STRIDE_VIS, GI_INNER_VIS).rg;
                 let visibility = gi_visibility_bound(moments, dist);
-                let w = trilinear * backface * max(visibility, 1.0e-3);
+                let seg_vis = select(1.0, 0.02, gi_segment_occluded(probe_pos, biased));
+                let w = trilinear * backface * max(visibility, 1.0e-3) * seg_vis;
                 let stored = gi_tile_fetch(t_gi_irradiance, index, n, GI_STRIDE_IRR, GI_INNER_IRR).rgb;
                 accum = accum + pow(max(stored, vec3<f32>(0.0)), vec3<f32>(5.0)) * w;
                 wsum = wsum + w;
@@ -774,14 +820,16 @@ fn coat_fresnel_at(n_dot_v: f32) -> f32 {
 }
 
 /// Energy left for the base after the coat, per channel: (1 - w * Fc) * tint.
-fn coat_transmittance(n_dot_v: f32) -> vec3<f32> {
-    let w = clamp(material.coat_params.x, 0.0, 1.0);
+/// `coat_w` comes from the surface (material uniform for plain materials, graph output
+/// for graph materials — spec F3-04).
+fn coat_transmittance(n_dot_v: f32, coat_w: f32) -> vec3<f32> {
+    let w = clamp(coat_w, 0.0, 1.0);
     let tint = clamp(material.coat_tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     return (1.0 - w * coat_fresnel_at(n_dot_v)) * tint;
 }
 
 /// Clearcoat GGX specular times n·l (scalar, uses the base normal in v1).
-fn eval_coat_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> f32 {
+fn eval_coat_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, coat_w: f32, coat_r: f32) -> f32 {
     let n_dot_l = max(dot(n, l), 0.0);
     let n_dot_v = max(dot(n, v), 0.0);
     if (n_dot_l <= 0.0 || n_dot_v <= 0.0) {
@@ -793,12 +841,12 @@ fn eval_coat_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> f32 {
         return 0.0;
     }
     let h = vl * inverseSqrt(vl_sq);
-    let r = clamp(material.coat_params.y, 0.05, 1.0);
+    let r = clamp(coat_r, 0.05, 1.0);
     let f0 = coat_f0();
     let ndf = distribution_ggx(n, h, r);
     let g = geometry_smith(n, v, l, r);
     let f = f0 + (1.0 - f0) * pow(clamp(1.0 - max(dot(h, v), 0.0), 0.0, 1.0), 5.0);
-    return material.coat_params.x * (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.0001) * n_dot_l;
+    return coat_w * (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.0001) * n_dot_l;
 }
 
 /// Tangent orthogonal to `n`; falls back to any perpendicular for degenerate input.
@@ -836,6 +884,7 @@ fn eval_base_lobe_ext(
     roughness: f32,
     aniso_on: bool,
     wrap_on: bool,
+    aniso: f32,
 ) -> vec3<f32> {
     let n_dot_v = max(dot(n, v), 0.0);
     if (n_dot_v <= 0.0) {
@@ -853,7 +902,7 @@ fn eval_base_lobe_ext(
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     var ndf: f32;
     if (aniso_on) {
-        ndf = d_ggx_aniso(dot(n, h), dot(h, t), dot(h, b), r, material.coat_params.w);
+        ndf = d_ggx_aniso(dot(n, h), dot(h, t), dot(h, b), r, aniso);
     } else {
         ndf = distribution_ggx(n, h, r);
     }
@@ -881,26 +930,29 @@ fn eval_lit_material(
     albedo: vec3<f32>,
     metallic: f32,
     roughness: f32,
+    coat_w: f32,
+    coat_r: f32,
+    aniso: f32,
 ) -> vec3<f32> {
     var lit = eval_substrate_lit(n, v, l, albedo, metallic, roughness);
-    let aniso_on = (material.flags & MAT_FLAG_ANISO) != 0u;
+    let aniso_on = ((material.flags & MAT_FLAG_ANISO) != 0u) || aniso != 0.0;
     let wrap_on = (material.flags & MAT_FLAG_SSS) != 0u;
     if (aniso_on || wrap_on) {
         let w_base = max(1.0 - material.layer0_params.y - material.layer1_params.y, 0.0);
-        let ext = eval_base_lobe_ext(n, t, b, v, l, albedo, metallic, roughness, aniso_on, wrap_on);
+        let ext = eval_base_lobe_ext(n, t, b, v, l, albedo, metallic, roughness, aniso_on, wrap_on, aniso);
         lit = lit + w_base * (ext - eval_brdf_lobe(n, v, l, albedo, metallic, roughness));
     }
-    if ((material.flags & MAT_FLAG_COAT) != 0u) {
+    if (((material.flags & MAT_FLAG_COAT) != 0u) || coat_w > 0.0) {
         let n_dot_v = max(dot(n, v), 0.0);
-        lit = coat_transmittance(n_dot_v) * lit + vec3<f32>(eval_coat_spec(n, v, l));
+        lit = coat_transmittance(n_dot_v, coat_w) * lit + vec3<f32>(eval_coat_spec(n, v, l, coat_w, coat_r));
     }
     return lit;
 }
 
 /// Clearcoat IBL reflection (added on top of the transmitted base ambient).
-fn coat_ibl_term(n_dot_v: f32, r: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
-    let w = clamp(material.coat_params.x, 0.0, 1.0);
-    let rc = clamp(material.coat_params.y, 0.05, 1.0);
+fn coat_ibl_term(n_dot_v: f32, r: vec3<f32>, world_pos: vec3<f32>, coat_w: f32, coat_r: f32) -> vec3<f32> {
+    let w = clamp(coat_w, 0.0, 1.0);
+    let rc = clamp(coat_r, 0.05, 1.0);
     let fc = coat_fresnel_at(n_dot_v);
     let pre = reflection_prefiltered(world_pos, r, rc, textureSampleLevel(t_prefiltered, s_ibl, r, rc * 4.0).rgb);
     let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, rc), 0.0).rg;
@@ -953,8 +1005,34 @@ fn material_sample_textures(mat: Material, uv: vec2<f32>, frag_coord: vec4<f32>)
     return tex;
 }
 
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) velocity: vec4<f32>,
+    // Diffuse-only radiance (rgb) + per-material SSS radius scale (a, spec F3-04);
+    // reactive mask in the R8 target (glass writes 1).
+    @location(2) diffuse: vec4<f32>,
+    @location(3) reactive: vec4<f32>,
+}
+
+// Written by fs_impl on its final path (debug-visualisation early returns leave the
+// zero initial value, which is the correct empty diffuse/reactive there).
+var<private> g_diffuse: vec4<f32>;
+var<private> g_reactive: f32;
+
+fn motion_velocity(in: VertexOutput) -> vec4<f32> {
+    let uv = in.clip_pos.xy / forward_velocity.screen_size;
+    let prev_ndc = in.prev_clip.xy / in.prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    return vec4<f32>(uv - prev_uv, in.clip_pos.z, 1.0);
+}
+
 @fragment
-fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> FsOut {
+    let c = fs_impl(in, front_facing);
+    return FsOut(c, motion_velocity(in), g_diffuse, vec4<f32>(g_reactive));
+}
+
+fn fs_impl(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let to_camera = camera.camera_pos.xyz - in.world_pos;
     let v = normalize(to_camera);
     let tex = material_sample_textures(material, in.uv, in.clip_pos);
@@ -971,7 +1049,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         material,
         tex,
     );
-    let albedo = surf.base_color;
+    let albedo = surf.base_color * in.vcolor.rgb;
     let n = surf.normal;
     let metallic = surf.metallic;
     let roughness = surf.roughness;
@@ -1070,6 +1148,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // Directional shadow factor (filled in directional light block).
     var shadow = 1.0;
     var lo = vec3<f32>(0.0);
+    // Diffuse-only accumulation for the SSS composite (spec F3-04): direct diffuse
+    // approximated as albedo*(1-metallic)/PI * n·l (Fresnel kd skipped — the SSS
+    // blur source does not need the exact split, only the specular lobe removed).
+    var diffuse_direct = vec3<f32>(0.0);
 
     // --- Directional Light — VSM-only ---
     {
@@ -1094,7 +1176,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         );
         let blend = smoothstep(0.0, 0.3, sdf_result.y);
         shadow = mix(sdf_result.x, dir_shadow, blend);
-        lo += eval_lit_material(n, aniso_t, aniso_b, v, l, albedo, metallic, roughness) * radiance * shadow;
+        lo += eval_lit_material(n, aniso_t, aniso_b, v, l, albedo, metallic, roughness, surf.coat, surf.coat_roughness, surf.anisotropy) * radiance * shadow;
+        diffuse_direct += albedo * (1.0 - metallic) / PI * max(dot(n, l), 0.0) * radiance * shadow;
     }
 
     // --- Point Lights (Clustered Forward Rendering) ---
@@ -1141,8 +1224,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             let attenuation = inv_dist_sq * window * window;
             let radiance = p_color * p_intensity;
             let p_shadow = get_point_light_shadow(light, in.world_pos, n);
-            lo += eval_lit_material(n, aniso_t, aniso_b, v, l, albedo, metallic, roughness)
+            lo += eval_lit_material(n, aniso_t, aniso_b, v, l, albedo, metallic, roughness, surf.coat, surf.coat_roughness, surf.anisotropy)
                 * radiance * attenuation * p_shadow;
+            diffuse_direct += albedo * (1.0 - metallic) / PI * max(dot(n, l), 0.0) * radiance * attenuation * p_shadow;
         }
     }
     }
@@ -1215,8 +1299,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let ambient_base = (w_base * (kD_ibl * diffuse_ibl + specular_ibl) + substrate_ibl + gi_diffuse * albedo / PI + lm_irr * albedo / PI + light_u.ambient.xyz * albedo) * ambient_factor * ao;
     // MAT-04: the clearcoat attenuates the base ambient and adds its own reflection.
     var ambient = ambient_base;
-    if ((material.flags & MAT_FLAG_COAT) != 0u && shader_debug.ibl_enabled != 0u) {
-        ambient = ambient_base * coat_transmittance(n_dot_v) + coat_ibl_term(n_dot_v, r, in.world_pos) * ambient_factor;
+    if (((material.flags & MAT_FLAG_COAT) != 0u || surf.coat > 0.0) && shader_debug.ibl_enabled != 0u) {
+        ambient = ambient_base * coat_transmittance(n_dot_v, surf.coat) + coat_ibl_term(n_dot_v, r, in.world_pos, surf.coat, surf.coat_roughness) * ambient_factor;
     }
     let color = ambient + lo + material.emissive.rgb;
     var out_alpha = material.base_color.a * in.instance_color.a;
@@ -1230,10 +1314,23 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         let dist = length(in.world_pos - camera.camera_pos.xyz);
         let k = (material.sss_params.y - 1.0) * material.sss_params.z / max(dist, 1.0);
         let uv_shifted = clamp(uv + n_view.xy * vec2<f32>(k, -k), vec2<f32>(0.0), vec2<f32>(1.0));
-        let behind = textureSampleLevel(t_scene_copy, s_ibl, uv_shifted, 0.0).rgb;
+        // Roughness selects the blur level of the scene copy (mirrors
+        // `post::refraction::refraction_mip_level` with SCENE_COPY_MIP_COUNT = 6).
+        let mip = clamp(roughness, 0.0, 1.0) * 5.0;
+        let behind = textureSampleLevel(t_scene_copy, s_ibl, uv_shifted, mip).rgb;
         out_color = mix(behind, color, clamp(out_alpha, 0.0, 1.0));
         out_alpha = 1.0;
     }
+    // Diffuse/reactive outputs (spec F3-04): diffuse = direct + ambient diffuse parts,
+    // attenuated by the coat exactly where the lit colour is; alpha carries the
+    // per-material SSS radius scale (settings radius × this); reactive marks refracting
+    // (glass) fragments for TAA.
+    let diffuse_ambient = (w_base * kD_ibl * diffuse_ibl + gi_diffuse * albedo / PI + lm_irr * albedo / PI + light_u.ambient.xyz * albedo) * ambient_factor * ao;
+    let coat_on = (material.flags & MAT_FLAG_COAT) != 0u || surf.coat > 0.0;
+    let coat_tint = select(vec3<f32>(1.0), coat_transmittance(n_dot_v, surf.coat), coat_on);
+    let radius_scale = select(0.0, clamp(material.sss_color.w * 0.125, 0.05, 4.0), (material.flags & MAT_FLAG_SSS) != 0u);
+    g_diffuse = vec4<f32>((diffuse_direct + diffuse_ambient) * coat_tint, radius_scale);
+    g_reactive = select(0.0, 1.0, (material.flags & MAT_FLAG_REFRACT) != 0u);
     return vec4<f32>(sanitize_hdr(out_color), out_alpha);
 }
 

@@ -12,8 +12,13 @@ use redox_math::{Aabb, Mat4, Quat, Vec3};
 use redox_render::Renderer;
 use redox_render::camera::Camera;
 use redox_render::frame::FrameView;
-use redox_render::hlod::{HlodInput, HlodParams, build_proxy};
-use redox_render::hlod_gpu::{ProxyGpu, proxy_render_object, upload_proxy};
+use redox_render::hlod::{
+    CellLod, HlodConfig, HlodInput, HlodParams, HlodProxy, build_proxy, step_cell_lod,
+};
+use redox_render::hlod_gpu::{
+    HlodCellSphere, HlodChooser, ProxyGpu, distance_from_screen_diameter, proxy_render_object,
+    upload_proxy,
+};
 use redox_render::light::{DirectionalLight, LightScene};
 use redox_render::material::Material;
 use redox_render::mesh::primitive::create_cube;
@@ -334,4 +339,91 @@ fn no_flash_at_the_switch() {
             "brightness jumped by {step} between fade steps: {brightness:?}"
         );
     }
+}
+
+/// A proxy built from coloured vertices keeps the colour distribution (F3-02):
+/// the left half of the quad is red, the right half green.
+#[test]
+fn a_vertex_coloured_proxy_keeps_its_colour_distribution() {
+    let Some(mut rig) = rig() else {
+        return;
+    };
+    let proxy = HlodProxy {
+        vertices: vec![
+            [-1.0, -1.0, -6.0],
+            [1.0, -1.0, -6.0],
+            [1.0, 1.0, -6.0],
+            [-1.0, 1.0, -6.0],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 4],
+        colors: vec![
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        source_triangles: 2,
+    };
+    let gpu = upload_proxy(&mut rig.renderer, &proxy);
+    let object = proxy_render_object(&gpu, 2000, 1.0);
+    let frame = rig.frame(&[object]);
+    let px = |x: u32, y: u32| {
+        let at = ((y * SIZE + x) * 4) as usize;
+        [frame[at], frame[at + 1], frame[at + 2]]
+    };
+    let left = px(SIZE * 2 / 5, SIZE / 2);
+    let right = px(SIZE * 3 / 5, SIZE / 2);
+    assert!(
+        left[0] > left[1] && left[0] > left[2],
+        "left half must be red: {left:?}"
+    );
+    assert!(
+        right[1] > right[0] && right[1] > right[2],
+        "right half must be green: {right:?}"
+    );
+}
+
+/// The GPU chooser measures cell screen sizes; converted back, near cells read
+/// near and drive `step_cell_lod` to Detail while far cells head to Proxy (F3-02).
+#[test]
+fn the_gpu_chooser_drives_the_lod_choice() {
+    let Some(mut rig) = rig() else {
+        return;
+    };
+    let device = &rig.renderer.device;
+    let queue = &rig.renderer.queue;
+    let view_proj = Mat4::from_cols_array_2d(&rig.renderer.camera_uniform.view_proj);
+    let proj11 = rig.renderer.camera_uniform.proj[1][1];
+    let mut chooser = HlodChooser::new(device, 4);
+    let cells = [
+        HlodCellSphere {
+            center: [0.0, 0.0, -10.0],
+            radius: 2.0,
+        },
+        HlodCellSphere {
+            center: [0.0, 0.0, -400.0],
+            radius: 2.0,
+        },
+    ];
+    chooser.dispatch(device, queue, &view_proj, proj11, SIZE as f32, &cells);
+    let sizes = chooser.poll_sizes(device).expect("readback");
+    assert_eq!(sizes.len(), 2);
+    assert!(
+        sizes[0] > sizes[1] * 5.0,
+        "near cell must project far larger: {sizes:?}"
+    );
+    let near = distance_from_screen_diameter(2.0, sizes[0], proj11, SIZE as f32);
+    let far = distance_from_screen_diameter(2.0, sizes[1], proj11, SIZE as f32);
+    assert!((near - 10.0).abs() < 3.0, "near distance {near}");
+    assert!((far - 400.0).abs() < 120.0, "far distance {far}");
+    let cfg = HlodConfig::default();
+    assert_eq!(
+        step_cell_lod(CellLod::Detail, near, 1.0 / 60.0, &cfg),
+        CellLod::Detail
+    );
+    assert!(matches!(
+        step_cell_lod(CellLod::Detail, far, 1.0 / 60.0, &cfg),
+        CellLod::Fading { to_proxy: true, .. }
+    ));
 }

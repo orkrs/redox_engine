@@ -12,7 +12,7 @@ use crate::shader::{GI_REFLECT_WGSL, create_shader_module};
 /// Format of the reflection texture.
 pub const REFLECT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Uniform of `struct ReflectParams` in `gi_reflect.wgsl` (160 bytes).
+/// Uniform of `struct ReflectParams` in `gi_reflect.wgsl` (176 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ReflectParamsGpu {
@@ -25,6 +25,8 @@ struct ReflectParamsGpu {
     intensity: f32,
     frame: u32,
     _pad: u32,
+    /// Card sampling (spec F3-06): x = cards enabled, y = card table length.
+    card_info: [u32; 4],
 }
 
 /// Resources the pass reads.
@@ -41,6 +43,19 @@ pub struct ReflectInputs<'a> {
     pub irradiance: &'a wgpu::TextureView,
     /// Relocated probe offsets.
     pub probe_offset: &'a wgpu::Buffer,
+    /// Card radiance atlas view (spec F3-06); `None` keeps the probe/SDF shading.
+    pub card_radiance: Option<&'a wgpu::TextureView>,
+    /// Card normal/depth atlas view; `None` with `card_radiance`.
+    pub card_nd: Option<&'a wgpu::TextureView>,
+    /// Card object table storage buffer; `None` with `card_radiance`.
+    pub card_table: Option<&'a wgpu::Buffer>,
+    /// Number of card table entries (object ids below this have cards).
+    pub card_table_len: u32,
+    /// SDF object-id texture (voxel → card object); `None` with `card_radiance`.
+    pub card_objects: Option<&'a wgpu::TextureView>,
+    /// Previous-frame visibility moments atlas (spec F3-05); `None` keeps the
+    /// unweighted bounce blend (fallback moments read as zero → floor weight).
+    pub prev_visibility: Option<&'a wgpu::TextureView>,
 }
 
 /// Pipeline, parameters and the output texture of the pass.
@@ -53,6 +68,12 @@ pub struct GiReflect {
     view: wgpu::TextureView,
     size: [u32; 2],
     frame: u32,
+    /// 1×1 fallbacks bound while no cards are set (spec F3-06): kept alive here.
+    card_fallback_radiance: wgpu::Texture,
+    card_fallback_nd: wgpu::Texture,
+    card_fallback_table: wgpu::Buffer,
+    card_fallback_objects: wgpu::Texture,
+    card_fallback_visibility: wgpu::Texture,
     /// Frames the pass was recorded in (test hook).
     pub recorded_frames: u64,
 }
@@ -142,6 +163,29 @@ impl GiReflect {
                     },
                     count: None,
                 },
+                texture_entry(11, wgpu::TextureViewDimension::D2),
+                texture_entry(12, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                texture_entry(15, wgpu::TextureViewDimension::D2),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -156,7 +200,7 @@ impl GiReflect {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: crate::pipeline_cache::get(),
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gi_reflect_params"),
@@ -173,6 +217,49 @@ impl GiReflect {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let one_tex =
+            |label: &'static str, format: wgpu::TextureFormat, dim: wgpu::TextureDimension| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: dim,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+        let card_fallback_radiance = one_tex(
+            "gi_reflect_card_fallback_radiance",
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureDimension::D2,
+        );
+        let card_fallback_nd = one_tex(
+            "gi_reflect_card_fallback_nd",
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureDimension::D2,
+        );
+        let card_fallback_objects = one_tex(
+            "gi_reflect_card_fallback_objects",
+            wgpu::TextureFormat::R32Uint,
+            wgpu::TextureDimension::D3,
+        );
+        let card_fallback_visibility = one_tex(
+            "gi_reflect_card_fallback_visibility",
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureDimension::D2,
+        );
+        let card_fallback_table = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gi_reflect_card_fallback_table"),
+            size: std::mem::size_of::<super::card_atlas::CardObjectGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let (texture, view) = make_texture(device, size);
         Self {
             pipeline,
@@ -183,13 +270,54 @@ impl GiReflect {
             view,
             size,
             frame: 0,
+            card_fallback_radiance,
+            card_fallback_nd,
+            card_fallback_table,
+            card_fallback_objects,
+            card_fallback_visibility,
             recorded_frames: 0,
         }
+    }
+
+    /// Rebuilds only the compute pipeline from the current shader source, preserving
+    /// the output texture (hot-reload, spec F2-10; lanes keep binding `view()`).
+    pub fn rebuild_pipeline(&mut self, device: &wgpu::Device) {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gi_reflect_layout"),
+            bind_group_layouts: &[Some(&self.bgl)],
+            immediate_size: 0,
+        });
+        let module = create_shader_module(device, "gi_reflect", GI_REFLECT_WGSL);
+        self.pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gi_reflect"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: crate::pipeline_cache::get(),
+        });
     }
 
     /// The `(radiance, weight)` texture the post chain reads.
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    fn card_fallback_radiance_view(&self) -> wgpu::TextureView {
+        self.card_fallback_radiance.create_view(&Default::default())
+    }
+
+    fn card_fallback_nd_view(&self) -> wgpu::TextureView {
+        self.card_fallback_nd.create_view(&Default::default())
+    }
+
+    fn card_fallback_objects_view(&self) -> wgpu::TextureView {
+        self.card_fallback_objects.create_view(&Default::default())
+    }
+
+    fn card_fallback_visibility_view(&self) -> wgpu::TextureView {
+        self.card_fallback_visibility
+            .create_view(&Default::default())
     }
 
     /// Recreates the output texture for a new size; the caller rebuilds what binds `view()`.
@@ -222,6 +350,12 @@ impl GiReflect {
             intensity: settings.intensity,
             frame: self.frame,
             _pad: 0,
+            card_info: [
+                u32::from(inputs.card_radiance.is_some()),
+                inputs.card_table_len,
+                0,
+                0,
+            ],
         };
         self.frame = self.frame.wrapping_add(1);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&gpu));
@@ -273,6 +407,43 @@ impl GiReflect {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(&self.view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(
+                        inputs
+                            .card_radiance
+                            .unwrap_or(&self.card_fallback_radiance_view()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(
+                        inputs.card_nd.unwrap_or(&self.card_fallback_nd_view()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: inputs
+                        .card_table
+                        .map(wgpu::Buffer::as_entire_binding)
+                        .unwrap_or_else(|| self.card_fallback_table.as_entire_binding()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(
+                        inputs
+                            .card_objects
+                            .unwrap_or(&self.card_fallback_objects_view()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(
+                        inputs
+                            .prev_visibility
+                            .unwrap_or(&self.card_fallback_visibility_view()),
+                    ),
+                },
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -292,6 +463,6 @@ mod tests {
 
     #[test]
     fn the_params_block_matches_the_wgsl_struct() {
-        assert_eq!(std::mem::size_of::<ReflectParamsGpu>(), 160);
+        assert_eq!(std::mem::size_of::<ReflectParamsGpu>(), 176);
     }
 }

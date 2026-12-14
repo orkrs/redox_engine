@@ -34,6 +34,8 @@ fn rig() -> Option<Rig> {
     let adapter = common::adapter()?;
     let mut renderer = common::renderer(&adapter, SIZE)?;
     renderer.enable_taa(true);
+    // Exercise the forward-pass motion vectors (spec F2-05) incl. the WPO mirror.
+    renderer.set_velocity_in_forward(true);
     let mesh = renderer.upload_mesh(&create_cube());
     let material = renderer.add_material(Material::solid(Vec3::new(0.8, 0.4, 0.2)));
     let target = common::target(&renderer.device, SIZE);

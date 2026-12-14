@@ -80,6 +80,8 @@ pub struct TraceInputs<'a> {
     pub prev_grid: &'a wgpu::Buffer,
     /// Irradiance atlas of the previous frame (stable copy).
     pub prev_irradiance: &'a wgpu::TextureView,
+    /// Visibility moments atlas of the previous frame (stable copy, spec F3-05).
+    pub prev_visibility: &'a wgpu::TextureView,
     /// Relocated probe offsets, one `vec4` per atlas index.
     pub probe_offset: &'a wgpu::Buffer,
     /// Surface cards read at hit points; `None` traces the probe path only (GI-01).
@@ -173,6 +175,7 @@ impl GiTracer {
                     count: None,
                 },
                 uniform_entry(14),
+                texture_entry(15, wgpu::TextureViewDimension::D2),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -399,6 +402,10 @@ impl GiTracer {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: self.card_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(inputs.prev_visibility),
                 },
             ],
         });

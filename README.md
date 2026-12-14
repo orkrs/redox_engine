@@ -120,7 +120,7 @@ It prioritizes **modern rendering techniques** that work well on today’s GPUs.
 It is designed around **explicit data flow** and favours **stable, predictable code paths**.  
 It follows a “measure first, then optimize” workflow.  
 
-- **GPU backend**: [`wgpu`](https://wgpu.rs/) (Vulkan, DX12, Metal)  
+- **GPU backend**: [`wgpu`](https://wgpu.rs/) (Vulkan, DX12, Metal paths exist in code; only Windows+Vulkan is verified — see Status table)  
 - **CPU side**: lightweight, built on a custom ECS  
 - **Physics**: [`rapier3d`](https://rapier.rs/) integration  
 - **Examples** are small, readable and hackable; `skinned_demo` doubles as the visual regression test  
@@ -176,6 +176,9 @@ The repository is a Cargo workspace. Each domain lives in its own crate with a m
 
 ### `crates/redox_ui`
 - Provides debug UI integration using `egui` and `egui_wgpu`. Optional at runtime, mostly used in examples.
+
+### Other crates
+- The remaining workspace crates (30 total; full generated list in [`docs/CRATES.md`](docs/CRATES.md)): `redox_anim` (animation graph, IK), `redox_asset` (GUIDs, `.pak`, KTX2 streaming), `redox_cook` (asset pipeline CLI), `redox_gameplay` (GAS-lite, StateTree), `redox_input` (actions, gamepads, IME), `redox_net` (transport/server/client foundation), `redox_reflect` + `redox_reflect_derive`, `redox_scene` (OFPA world, saves, PCG), `redox_script` + `redox_script_sdk` (WASM scripting), `redox_vfx`, `redox_log`, and the nine `redox_editor*` Studio crates (editor core/ui/viewport/scene/assets/build/debugger/plugins + binary).
 
 ---
 
@@ -279,7 +282,7 @@ The renderer includes an experimental **Virtual Geometry** pipeline:
 
 - Meshes are split into meshlets (clusters of triangles).  
 - CPU‑side frustum culling per meshlet.  
-- LOD selection based on projected size.  
+- LOD selection based on projected size. GPU cull and GPU DAG traversal exist as options (`gpu_cull`/`dag_traverse`, both off by default; see Status table).  
 - Indirect drawing via `draw_indexed_indirect`.  
 - Entities with a `VirtualMesh` component are rendered through this pipeline.
 

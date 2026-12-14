@@ -1,9 +1,10 @@
 // Shared GI helpers (GI-02 step 3): previous-frame probe irradiance and surface-card projection.
 //
-// Concatenated in front of gi_trace.wgsl and gi_card_light.wgsl (see shader/mod.rs). The
-// including shader declares these globals with the same names and bindings:
+// Concatenated in front of gi_trace.wgsl, gi_card_light.wgsl and gi_reflect.wgsl (see
+// shader/mod.rs). The including shader declares these globals with the same names:
 //   @group(0) var<uniform> prev_grid: GiGridGpu;
 //   @group(0) var t_prev_irradiance: texture_2d<f32>;
+//   @group(0) var t_prev_visibility: texture_2d<f32>;
 //   @group(0) var<storage, read> probe_offset: array<vec4<f32>>;
 //
 // Card functions mirror src/gi/cards.rs (project_to_card, unproject_from_card, face_weights):
@@ -13,6 +14,9 @@ const PI: f32 = 3.14159265;
 // Irradiance tile geometry (CPU: gi::atlas::{IRRADIANCE_INNER, TILE_BORDER}).
 const GI_INNER_IRR: f32 = 8.0;
 const GI_STRIDE_IRR: u32 = 10u;
+// Visibility tile geometry (CPU: gi::atlas::VISIBILITY_INNER = 16, stride 18).
+const GI_INNER_VIS: f32 = 16.0;
+const GI_STRIDE_VIS: u32 = 18u;
 // Shading point pushed off the surface along the normal, in cascade spacings.
 const BOUNCE_NORMAL_BIAS: f32 = 0.2;
 
@@ -30,12 +34,15 @@ struct GiGridGpu {
     _pad: u32,
 }
 
-// One object's cards (src/gi/card_atlas.rs `CardObjectGpu`, 128 bytes). `rects[f]` is the atlas
+// One object's cards (src/gi/card_atlas.rs `CardObjectGpu`, 144 bytes). `rects[f]` is the atlas
 // rectangle (x, y, w, h) of face f; a zero size means the face has no card.
 struct CardObjectGpu {
     aabb_min: vec4<f32>,
     aabb_max: vec4<f32>,
     rects: array<vec4<u32>, 6>,
+    // Normalised emission colour (spec F3-06): the albedo texel's alpha carries the
+    // emission magnitude (max channel / EMISSION_SCALE), this carries its direction.
+    emissive: vec4<f32>,
 }
 
 fn oct_encode(n: vec3<f32>) -> vec2<f32> {
@@ -65,8 +72,58 @@ fn prev_tile_irradiance(probe: u32, dir: vec3<f32>) -> vec3<f32> {
     return pow(max(stored, vec3<f32>(0.0)), vec3<f32>(5.0));
 }
 
-// Trilinear blend of the eight probes around `p` in one cascade, without the visibility test
-// (the bounce term is cheap by design). Returns (weighted E sum, total weight).
+// Previous frame's visibility moments (mean t, mean t²) of atlas probe `probe` toward
+// `dir`, bilinear inside its tile (mirrors prev_tile_irradiance).
+fn prev_tile_visibility(probe: u32, dir: vec3<f32>) -> vec2<f32> {
+    let ppr = prev_grid.probes_per_row;
+    let tile = vec2<f32>(f32(probe % ppr), f32(probe / ppr)) * f32(GI_STRIDE_VIS);
+    let p = tile + 1.0 + oct_encode(dir) * GI_INNER_VIS - 0.5;
+    let i0 = floor(p);
+    let f = p - i0;
+    let c = vec2<i32>(i0);
+    let a = textureLoad(t_prev_visibility, c, 0).rg;
+    let b = textureLoad(t_prev_visibility, c + vec2<i32>(1, 0), 0).rg;
+    let d = textureLoad(t_prev_visibility, c + vec2<i32>(0, 1), 0).rg;
+    let e = textureLoad(t_prev_visibility, c + vec2<i32>(1, 1), 0).rg;
+    return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
+}
+
+// Chebyshev bound on P(distance > d) from (mean t, mean t²); mirrors pbr.wgsl.
+// The bounce path biases the mean down by a quarter spacing and squares the bound
+// (spec F3-05): across-wall probes sit barely beyond the wall, so the plain bound
+// accepts them; the bias makes the difference decisive there, while well-visible
+// probes (d well below the mean) are unaffected.
+fn prev_visibility_bound(moments: vec2<f32>, d: f32, bias: f32) -> f32 {
+    let mean = moments.x - bias;
+    if (d <= mean) {
+        return 1.0;
+    }
+    let variance = max(moments.y - moments.x * moments.x, 1.0e-4);
+    let diff = d - mean;
+    let b = variance / (variance + diff * diff);
+    return b * b;
+}
+
+// Segment occlusion against the global SDF (spec F3-05): true when the open segment
+// probe->point passes through geometry. The including shader provides `sdf_distance`
+// over its `t_distance`/`sdf` globals (gi_trace, gi_card_light and gi_reflect all do).
+// Three interior samples: a thin wall between probe and point puts at least one sample
+// inside it (negative distance), which the moment-based Chebyshev bound consistently
+// misses because escape rays inflate its variance.
+fn segment_occluded(a: vec3<f32>, b: vec3<f32>) -> bool {
+    for (var k = 1; k <= 3; k = k + 1) {
+        let p = mix(a, b, f32(k) * 0.25);
+        if (sdf_distance(p) < 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Trilinear blend of the eight probes around `p` in one cascade, with the Chebyshev
+// visibility test toward the biased point (spec F3-05: without it, bounce light from
+// probes across a thin wall contaminates the probes on this side, and the leak then
+// propagates room-wide over successive bounces). Returns (weighted E sum, total weight).
 fn prev_sample_cascade(casc: GiCascadeGpu, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let spacing = casc.origin.w;
     let biased = p + n * (BOUNCE_NORMAL_BIAS * spacing);
@@ -93,11 +150,18 @@ fn prev_sample_cascade(casc: GiCascadeGpu, p: vec3<f32>, n: vec3<f32>) -> vec4<f
                 let wx = select(frac.x, 1.0 - frac.x, dx == 0);
                 let wy = select(frac.y, 1.0 - frac.y, dy == 0);
                 let wz = select(frac.z, 1.0 - frac.z, dz == 0);
-                // Backface term as in pbr.wgsl: probes behind the surface count less, not zero.
+                // Backface + Chebyshev visibility toward the biased point (F3-05);
+                // backface sharpened like pbr.wgsl.
                 let to_probe = probe_pos - p;
                 let dir_to_probe = to_probe / max(length(to_probe), 1.0e-5);
                 let facing = (dot(dir_to_probe, n) + 1.0) * 0.5;
-                let w = wx * wy * wz * (facing * facing + 0.2);
+                let to_point = biased - probe_pos;
+                let dist = length(to_point);
+                let vis_dir = to_point / max(dist, 1.0e-5);
+                let moments = prev_tile_visibility(index, vis_dir);
+                let visibility = prev_visibility_bound(moments, dist, spacing * 0.25);
+                let seg_vis = select(1.0, 0.02, segment_occluded(probe_pos, biased));
+                let w = wx * wy * wz * (facing * facing * facing + 0.05) * max(visibility, 1.0e-3) * seg_vis;
                 accum = accum + prev_tile_irradiance(index, n) * w;
                 wsum = wsum + w;
             }

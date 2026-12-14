@@ -21,6 +21,10 @@
 //!   files) are resolved by [`load_scene_from_path`] / [`AssetLoader::load_from_path`]
 //!   relative to the `.gltf` directory. Byte-only [`load_scene_from_bytes`] still
 //!   requires embedded `data:` URIs or a `.glb`.
+//! - Double-sided materials (`doubleSided: true`, MAT-08): triangle primitives get
+//!   back faces duplicated at load (reversed winding, negated normals/tangents), so
+//!   every render pass (prepass, shadows, velocity, VG) sees both sides without
+//!   per-pass cull variants. Triangle primitives only.
 //! - Tangents: an authored `TANGENT` attribute wins; otherwise tangents are
 //!   generated with Lengyel's method. The algorithm is duplicated locally
 //!   from `redox_render::mesh::tangent::compute_tangents` (the dependency
@@ -325,7 +329,7 @@ fn read_primitive(
         primitive.reader(|buffer| buffers.get(buffer.index()).map(|data| data.0.as_slice()));
 
     // POSITION is the one attribute the spec requires.
-    let positions: Vec<[f32; 3]> = reader
+    let mut positions: Vec<[f32; 3]> = reader
         .read_positions()
         .ok_or_else(|| {
             AssetError::LoadFailed(format!("glTF primitive '{name}' has no POSITION attribute"))
@@ -364,7 +368,7 @@ fn read_primitive(
             (vec![[0.0, 0.0]; positions.len()], false)
         }
     };
-    let (uvs, generated_uv) = match reader.read_tex_coords(0) {
+    let (mut uvs, generated_uv) = match reader.read_tex_coords(0) {
         Some(tex_coords) => {
             let uvs: Vec<[f32; 2]> = tex_coords.into_f32().collect();
             if uvs.len() == vertex_count {
@@ -375,16 +379,16 @@ fn read_primitive(
         }
         None => generate(&positions),
     };
-    let uvs1 = read_exact(
+    let mut uvs1 = read_exact(
         reader.read_tex_coords(1).map(|t| t.into_f32().collect()),
         vertex_count,
     );
-    let colors = read_exact(
+    let mut colors = read_exact(
         reader.read_colors(0).map(|c| c.into_rgba_f32().collect()),
         vertex_count,
     );
 
-    let indices: Vec<u32> = match reader.read_indices() {
+    let mut indices: Vec<u32> = match reader.read_indices() {
         Some(read) => read.into_u32().collect(),
         None => (0..vertex_count as u32).collect(), // non-indexed primitive
     };
@@ -396,6 +400,38 @@ fn read_primitive(
         .unwrap_or_default();
     if tangents.len() != vertex_count {
         tangents = compute_tangents(&positions, &normals, &uvs, &indices);
+    }
+
+    // Double-sided materials (MAT-08): append back faces with reversed winding and
+    // negated normals/tangents, so every pass (prepass, shadows, velocity, VG) sees
+    // both sides — duplicated triangles are ordinary front faces with Back culling.
+    if material.double_sided()
+        && primitive.mode() == gltf::mesh::Mode::Triangles
+        && !indices.is_empty()
+    {
+        let base = positions.len() as u32;
+        positions.extend(positions.clone());
+        uvs.extend(uvs.clone());
+        if !uvs1.is_empty() {
+            uvs1.extend(uvs1.clone());
+        }
+        if !colors.is_empty() {
+            colors.extend(colors.clone());
+        }
+        let negated_normals: Vec<[f32; 3]> =
+            normals.iter().map(|n| [-n[0], -n[1], -n[2]]).collect();
+        normals.extend(negated_normals);
+        let negated_tangents: Vec<[f32; 4]> = tangents
+            .iter()
+            .map(|t| [-t[0], -t[1], -t[2], t[3]])
+            .collect();
+        tangents.extend(negated_tangents);
+        let original = indices.clone();
+        for tri in original.chunks_exact(3) {
+            indices.push(tri[0] + base);
+            indices.push(tri[2] + base);
+            indices.push(tri[1] + base);
+        }
     }
 
     Ok(GltfMeshData {

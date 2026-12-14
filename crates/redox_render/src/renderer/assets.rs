@@ -56,6 +56,39 @@ impl Renderer {
         self.try_upload_mesh(mesh).unwrap_or(usize::MAX)
     }
 
+    /// Like [`Self::upload_mesh`], but carries per-vertex colours (RGBA linear) into the
+    /// compressed vertex stream; the forward shader multiplies them into the base colour
+    /// (spec F3-02, HLOD proxies). `colors` has one entry per vertex; missing entries are
+    /// white. Falls back to a plain upload when compressed vertices are off (colours lost).
+    pub fn upload_mesh_with_colors(&mut self, mesh: &Mesh, colors: &[[f32; 4]]) -> usize {
+        if !self.use_compressed_vertices {
+            return self.upload_mesh(mesh);
+        }
+        let bytes = Self::mesh_upload_bytes(mesh, true);
+        if !self.memory_would_fit(MemoryCategory::Meshes, bytes) {
+            self.log_memory_reject(MemoryCategory::Meshes, "mesh upload");
+            return usize::MAX;
+        }
+        let compressed = crate::mesh::compress::compress_vertices_with_colors(
+            &mesh.vertices,
+            &mesh.aabb,
+            colors,
+        );
+        let vertex_bytes: Vec<u8> = bytemuck::cast_slice(&compressed).to_vec();
+        let vb = buffer::create_vertex_buffer(&self.device, "mesh_vb", &vertex_bytes);
+        let ib = buffer::create_index_buffer(
+            &self.device,
+            "mesh_ib",
+            bytemuck::cast_slice(&mesh.indices),
+        );
+        self.registry.insert_mesh_slot(GpuMesh {
+            vertex_buffer: vb,
+            index_buffer: ib,
+            index_count: mesh.index_count(),
+            local_bounds: mesh.aabb,
+        })
+    }
+
     /// Overwrites the vertices of an uploaded mesh in place (skinning, morphing).
     ///
     /// Positions are quantised against the bounds the mesh was uploaded with, so deformed

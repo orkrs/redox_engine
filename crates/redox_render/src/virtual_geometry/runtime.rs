@@ -121,6 +121,16 @@ pub struct VGSystem {
 }
 
 impl VGSystem {
+    /// Rebuilds the GPU cull pass from the current shader source (hot-reload, spec F2-10).
+    /// The old pass's scratch buffers are dropped with it; cull state re-derives next frame.
+    pub fn rebuild_gpu_cull(&mut self, device: &wgpu::Device) {
+        self.gpu_cull = VgGpuCull::new(device);
+    }
+
+    /// Rebuilds the DAG traversal pipelines from the current shader source (hot-reload, F2-10).
+    pub fn rebuild_dag_pipelines(&mut self, device: &wgpu::Device) {
+        self.dag.traversal.rebuild_pipelines(device);
+    }
     /// Bytes held by the large geometry, instance and meshlet buffers.
     pub fn gpu_bytes(&self) -> u64 {
         self.vertex_buffer.size()
@@ -514,6 +524,9 @@ impl VGSystem {
                     .iter()
                     .filter(|i| i.meshlet_count > 0)
                     .count() as u32,
+                streamed_pages_in: self.streaming_stats().0,
+                streamed_pages_out: self.streaming_stats().1,
+                streamed_resident_pages: self.streaming_resident_pages() as u32,
             };
             return;
         }
@@ -548,6 +561,9 @@ impl VGSystem {
                     .iter()
                     .filter(|i| i.meshlet_count > 0)
                     .count() as u32,
+                streamed_pages_in: self.streaming_stats().0,
+                streamed_pages_out: self.streaming_stats().1,
+                streamed_resident_pages: self.streaming_resident_pages() as u32,
             };
         } else {
             // GPU cull runs in Renderer::render_frame_into; seed CPU cull once.
@@ -578,6 +594,9 @@ impl VGSystem {
                     .iter()
                     .filter(|i| i.meshlet_count > 0)
                     .count() as u32,
+                streamed_pages_in: self.streaming_stats().0,
+                streamed_pages_out: self.streaming_stats().1,
+                streamed_resident_pages: self.streaming_resident_pages() as u32,
             };
         }
     }

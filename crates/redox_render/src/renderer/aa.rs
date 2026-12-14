@@ -61,6 +61,14 @@ impl Renderer {
             .unwrap_or(&self.taa_pass.reactive_fallback_view)
     }
 
+    /// The allocated reactive-mask texture. Panics when none was allocated yet
+    /// (the first geometry pass allocates it via `ensure_reactive_texture`).
+    pub fn reactive_mask_texture(&self) -> &wgpu::Texture {
+        self.reactive_texture
+            .as_ref()
+            .expect("reactive texture allocated by the first frame")
+    }
+
     /// Allocates the internal-resolution R8 reactive mask used by particles / TAA.
     pub fn ensure_reactive_texture(&mut self) {
         let size = wgpu::Extent3d {
@@ -75,7 +83,9 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());

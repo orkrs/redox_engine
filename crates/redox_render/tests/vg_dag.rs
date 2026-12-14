@@ -369,12 +369,24 @@ fn pages_to_load_skips_resident_and_duplicates_and_obeys_the_budget() {
     assert!(pages_to_load(&[], &pool, 5).is_empty());
 }
 
+#[test]
+fn hold_frames_protect_recently_used_pages_from_eviction() {
+    let mut pool = PagePool::new(1);
+    pool.allocate(1, 10).unwrap();
+    // Idle 1 frame with a hold of 5: protected, allocation fails instead of evicting.
+    assert!(pool.allocate_holding(2, 11, 5).is_none());
+    // Idle 10 frames: evictable again.
+    let (_slot, evicted) = pool.allocate_holding(2, 20, 5).unwrap();
+    assert_eq!(evicted, Some(1));
+    assert!(pool.is_resident(2));
+}
+
 // ---------------------------------------------------------------- the .rvg file
 
 #[test]
 fn rvg_roundtrips_pages_and_detects_corruption() {
     let mesh = sphere();
-    let asset = build_vg_dag_asset(&mesh, &DagParams::default(), 0).unwrap();
+    let asset = build_vg_dag_asset(&mesh, &DagParams::default(), 7).unwrap();
     let bytes_per_cluster: Vec<u32> = asset
         .dag
         .clusters
@@ -387,6 +399,17 @@ fn rvg_roundtrips_pages_and_detects_corruption() {
     let head_len = header_len(&file[..16]).unwrap();
     let index = read_index(&file[..head_len]).unwrap();
     assert_eq!(index.page_count(), plan.pages.len());
+    assert_eq!(index.material_index, 7);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for v in &asset.vertices {
+        for i in 0..3 {
+            lo[i] = lo[i].min(v.position[i]);
+            hi[i] = hi[i].max(v.position[i]);
+        }
+    }
+    assert_eq!(index.bounds_min, lo);
+    assert_eq!(index.bounds_max, hi);
 
     for page in 0..index.page_count() as u32 {
         let entry = index.page_entry(page).unwrap();
@@ -425,5 +448,47 @@ fn a_truncated_rvg_index_is_an_error() {
     let head_len = header_len(&file[..16]).unwrap();
     for cut in [0usize, 4, 15, head_len / 2, head_len - 1] {
         assert!(read_index(&file[..cut]).is_err(), "cut at {cut}");
+    }
+}
+
+/// The cook producer (`build_rvg_bytes`, spec F3-01 step 6) round-trips: every page
+/// decodes, and each cluster's page-local indices map back to the asset's vertices.
+#[test]
+fn build_rvg_bytes_roundtrips_through_the_reader() {
+    let mesh = sphere();
+    let bytes = redox_render::virtual_geometry::rvg::build_rvg_bytes(
+        &mesh,
+        &DagParams::default(),
+        7,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    let index = read_index(&bytes).unwrap();
+    assert_eq!(index.material_index, 7);
+    assert!(
+        index.page_count() >= 2,
+        "small page budget must produce several pages"
+    );
+    let asset = build_vg_dag_asset(&mesh, &DagParams::default(), 7).unwrap();
+    assert_eq!(index.dag.clusters.len(), asset.dag.clusters.len());
+    for page in 0..index.page_count() as u32 {
+        let entry = index.page_entry(page).unwrap();
+        let slice = &bytes[entry.offset as usize..(entry.offset + entry.len as u64) as usize];
+        let data = decode_page(slice, &index, page).unwrap();
+        for pc in &data.clusters {
+            let cluster = &asset.dag.clusters[pc.cluster as usize];
+            assert_eq!(pc.index_count, cluster.index_count);
+            let global = &asset.indices[cluster.index_offset as usize
+                ..(cluster.index_offset + cluster.index_count) as usize];
+            let local = &data.indices
+                [pc.index_offset as usize..(pc.index_offset + pc.index_count) as usize];
+            assert_eq!(local.len(), global.len());
+            for (l, g) in local.iter().zip(global) {
+                assert_eq!(
+                    data.vertices[*l as usize].position,
+                    asset.vertices[*g as usize].position
+                );
+            }
+        }
     }
 }

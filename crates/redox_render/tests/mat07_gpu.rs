@@ -253,3 +253,78 @@ fn bounds_grow_by_the_declared_wpo_offset() {
         "the culled-looking cube vanished (diff {diff}/255)"
     );
 }
+
+/// Graph with a grey base and the clearcoat driven from the graph ports (F3-04):
+/// `coat`/`coat_roughness` `None` leaves the ports unconnected (defaults 0 / 0.1).
+fn coat_graph(coat: Option<f32>, coat_roughness: Option<f32>) -> redox_matgraph::MaterialGraph {
+    use redox_matgraph::{Node, NodeKind, PortRef};
+    let mut nodes = vec![Node {
+        id: 1,
+        kind: NodeKind::ConstVec3([0.4, 0.1, 0.1]),
+        inputs: vec![],
+    }];
+    let mut next = 2u32;
+    let mut link = |value: f32, nodes: &mut Vec<Node>| {
+        let id = next;
+        next += 1;
+        nodes.push(Node {
+            id,
+            kind: NodeKind::ConstF32(value),
+            inputs: vec![],
+        });
+        PortRef { node: id, port: 0 }
+    };
+    // Base roughness 0.6 (paired with the reddish base, the coat highlight shows).
+    let rough_base = link(0.6, &mut nodes);
+    let coat_link = coat.map(|v| link(v, &mut nodes));
+    let rough_link = coat_roughness.map(|v| link(v, &mut nodes));
+    nodes.push(Node {
+        id: next,
+        kind: NodeKind::SurfaceOutput,
+        inputs: vec![
+            Some(PortRef { node: 1, port: 0 }),
+            None,
+            None,
+            None,
+            Some(rough_base),
+            None,
+            coat_link,
+            rough_link,
+            None,
+        ],
+    });
+    redox_matgraph::MaterialGraph {
+        version: 1,
+        name: "coat_graph".into(),
+        nodes,
+    }
+}
+
+/// A graph-driven clearcoat is applied from the graph ports (F3-04): switching the
+/// slot's graph from no-coat to coat=1/roughness=0.05 changes the picture (the coat
+/// layer attenuates the base at grazing angles and adds its own specular).
+/// One renderer on purpose: pipelines of two sequential renderers can alias through
+/// the process-global wgpu pipeline cache.
+#[test]
+fn a_graph_coat_changes_the_picture() {
+    let _gpu = lock();
+    let Some(mut rig) = rig(false) else { return };
+    let sphere = rig
+        .renderer
+        .upload_mesh(&redox_render::mesh::primitive::create_sphere(0.5, 32));
+    let slot = rig.renderer.add_material(Material::solid(Vec3::ONE));
+    let object = rig.object(sphere, slot, 1, Vec3::new(0.0, 0.0, -2.5), Vec3::splat(2.0));
+    rig.renderer
+        .set_material_graph(slot, &coat_graph(None, None), &[])
+        .expect("plain graph");
+    let plain = rig.settle(&[object.clone()], 4);
+    rig.renderer
+        .set_material_graph(slot, &coat_graph(Some(1.0), Some(0.05)), &[])
+        .expect("coat graph");
+    let coated = rig.settle(&[object], 4);
+    let diff = max_diff(&plain, &coated);
+    assert!(
+        diff > 15,
+        "graph coat must change the picture (max diff {diff}/255)"
+    );
+}

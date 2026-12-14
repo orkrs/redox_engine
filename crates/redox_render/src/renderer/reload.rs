@@ -80,13 +80,45 @@ pub enum ReloadablePass {
     Tonemap,
     /// Virtual geometry visibility, resolve and shadow raster passes.
     VirtualGeometry,
+    /// Hi-Z pyramid build (copy + downsample).
+    HiZ,
+    /// VSM page depth raster.
+    VsmDepth,
+    /// Masked (alpha-tested) shadow + VSM depth rasters.
+    MaskedShadow,
+    /// SMAA edge/blend/neighborhood passes.
+    Smaa,
+    /// GPU skinning compute pipeline.
+    Skinning,
+    /// GPU cluster-light cull dispatch.
+    ClusterCull,
+    /// VG GPU-cull dispatch.
+    VgCull,
+    /// Frame-debug quadrant overlay (lazily created; reload drops it).
+    FrameDebug,
+    /// Post-chain effects (SSR, SSS, DoF, motion blur, fog, GI reflect apply).
+    PostFx,
+    /// GI probe trace/card-light/relocate/atlas update pipelines.
+    Gi,
+    /// GI cache reflection trace pipeline (output texture preserved).
+    GiReflect,
+    /// Skybox cubemap pass (keeps the procedural sky, rebuilds its pass too).
+    Skybox,
+    /// Procedural atmosphere composite pass (LUTs re-baked when their shaders change).
+    SkyAtmosphere,
+    /// GPU particle simulation + billboard draw pipelines.
+    Particles,
+    /// VG DAG traversal pipelines.
+    DagTraversal,
+    /// IBL convolution processor + regenerated maps from the owned cubemap.
+    Ibl,
 }
 
 impl ReloadablePass {
     /// The pass built from the shader with file stem `stem`, if it can be rebuilt.
     pub fn for_shader(stem: &str) -> Option<Self> {
         Some(match stem {
-            "pbr" | "forward" => Self::Pbr,
+            "pbr" | "forward" | "material_surface" => Self::Pbr,
             "shadow" => Self::Shadow,
             "normal" => Self::Normal,
             "gtao" | "gtao_blur" | "gtao_upsample" => Self::Ssao,
@@ -99,6 +131,27 @@ impl ReloadablePass {
             "debug_lines" => Self::DebugLines,
             "tone_mapping" => Self::Tonemap,
             "vg_vis" | "vg_resolve" | "vg_shadow" | "vertex_compressed" => Self::VirtualGeometry,
+            "hiz_copy" | "hiz_downsample" => Self::HiZ,
+            "vsm_depth" => Self::VsmDepth,
+            "vsm_depth_masked" | "shadow_masked" => Self::MaskedShadow,
+            "smaa_edge" | "smaa_blend" | "smaa_neighborhood" => Self::Smaa,
+            "skin_compute" => Self::Skinning,
+            "cluster_cull_lights" => Self::ClusterCull,
+            "vg_cull" => Self::VgCull,
+            "frame_debug" => Self::FrameDebug,
+            "ssr" | "sss_blur" | "dof" | "motion_blur" | "motion_blur_tiles" | "fog"
+            | "fog_composite" | "fog_inject" | "fog_integrate" | "gi_reflect_apply" => Self::PostFx,
+            "gi_trace" | "gi_card_light" | "gi_relocate" | "gi_update" | "gi_common" => Self::Gi,
+            "gi_reflect" => Self::GiReflect,
+            "skybox" => Self::Skybox,
+            "sky" | "sky_view" | "sky_cube" | "sky_transmittance" | "sky_multiscatter"
+            | "sky_common" | "sky_lookup" => Self::SkyAtmosphere,
+            "particle_sim" | "particle_billboard" => Self::Particles,
+            "vg_dag_traverse" => Self::DagTraversal,
+            "equirect_to_cube"
+            | "irradiance_convolution"
+            | "prefilter_convolution"
+            | "brdf_lut" => Self::Ibl,
             _ => return None,
         })
     }
@@ -118,6 +171,14 @@ impl Renderer {
             .collect();
         passes.sort_by_key(|p| *p as u8);
         passes.dedup();
+
+        let sky_transmittance = stems
+            .iter()
+            .any(|s| matches!(*s, "sky_transmittance" | "sky_common"));
+        let sky_multiscatter = sky_transmittance
+            || stems
+                .iter()
+                .any(|s| matches!(*s, "sky_multiscatter" | "sky_common" | "sky_lookup"));
 
         let hdr = wgpu::TextureFormat::Rgba16Float;
         let msaa = self.msaa_sample_count;
@@ -176,6 +237,141 @@ impl Renderer {
                     self.debug_lines_pass =
                         DebugLinesPass::new(&self.device, &self.shared_layouts.camera_bgl, msaa);
                 }
+                ReloadablePass::HiZ => {
+                    self.hiz = crate::virtual_geometry::hiz::HiZPyramid::new(
+                        &self.device,
+                        self.hiz.width,
+                        self.hiz.height,
+                    );
+                }
+                ReloadablePass::VsmDepth => {
+                    self.vsm_depth_pass =
+                        crate::shadow::depth_pass::VsmDepthPass::new(&self.device);
+                }
+                ReloadablePass::MaskedShadow => {
+                    self.masked_shadow = crate::shadow::masked::MaskedShadow::new(
+                        &self.device,
+                        &self.shadow_pass.bind_group_layout,
+                        &self.shadow_pass.model_bgl,
+                        &self.vsm_depth_pass.bind_group_layout,
+                        &self.pbr_pass.material_bgl,
+                    );
+                }
+                ReloadablePass::Smaa => {
+                    self.smaa_pass = SmaaPass::new(&self.device, &self.queue);
+                    self.smaa_pass
+                        .resize(&self.device, self.config.width, self.config.height);
+                }
+                ReloadablePass::Skinning => {
+                    if let Some(pipeline) = self.skin_pipeline.get_mut() {
+                        *pipeline = crate::skinning_gpu::SkinPipeline::new(&self.device);
+                    }
+                }
+                ReloadablePass::ClusterCull => {
+                    self.cluster_manager.rebuild_gpu_cull(&self.device);
+                }
+                ReloadablePass::VgCull => {
+                    if let Some(vg) = self.vg_system.as_mut() {
+                        vg.rebuild_gpu_cull(&self.device);
+                    }
+                }
+                ReloadablePass::FrameDebug => {
+                    self.frame_debug.reset_gpu();
+                }
+                ReloadablePass::PostFx => {
+                    let hdr = self.hdr_view.clone();
+                    let depth = self.depth_view.clone();
+                    let normal = self.normal_view.clone();
+                    let history = [
+                        self.taa_history_view[0].clone(),
+                        self.taa_history_view[1].clone(),
+                    ];
+                    let velocity = self.taa_velocity_view.clone();
+                    let surface = self.material_surface_view.clone();
+                    let reflect = self.gi_reflect.view().clone();
+                    let bloom = self.bloom_mip_views[0].clone();
+                    let vsm_pages = self.vsm_pages_array_view.clone();
+                    self.post_fx.rebuild_effect_passes(
+                        &self.device,
+                        &PostFxInputs {
+                            hdr_view: &hdr,
+                            history_views: [&history[0], &history[1]],
+                            velocity_view: &velocity,
+                            depth_view: &depth,
+                            normal_view: &normal,
+                            surface_view: &surface,
+                            diffuse_view: &self.diffuse_view,
+                            reflect_view: &reflect,
+                            bloom_view: &bloom,
+                            tone_pipeline: &self.tone_mapping_pipeline,
+                            tone_uniform: &self.tonemap_uniform_buffer,
+                            sampler: &self.hdr_sampler,
+                            vsm_info: &self.vsm_info_buffer,
+                            vsm_pages: &vsm_pages,
+                        },
+                    );
+                }
+                ReloadablePass::Gi => {
+                    self.gi_probes.rebuild_tracer(&self.device);
+                    self.gi_probes.rebuild_card_light(&self.device);
+                    self.gi_probes.rebuild_relocator(&self.device);
+                    self.gi_probes.rebuild_atlas_pipelines(&self.device);
+                }
+                ReloadablePass::GiReflect => {
+                    self.gi_reflect.rebuild_pipeline(&self.device);
+                }
+                ReloadablePass::Skybox => {
+                    if let Some(skybox) = self.skybox_pass.as_mut() {
+                        skybox.rebuild(
+                            &self.device,
+                            &self.camera_buffer,
+                            &self.ibl_resource.environment_view,
+                            &self.ibl_processor.sampler,
+                            hdr,
+                            msaa,
+                        );
+                    }
+                }
+                ReloadablePass::SkyAtmosphere => {
+                    if let Some(sky) = self
+                        .skybox_pass
+                        .as_mut()
+                        .and_then(|skybox| skybox.sky.as_mut())
+                    {
+                        sky.rebuild_pass(&self.device, &self.camera_buffer, hdr, msaa);
+                        sky.rebuild_view_cube_pipelines(&self.device);
+                        if sky_transmittance || sky_multiscatter {
+                            sky.rebake_luts(
+                                &self.device,
+                                &self.queue,
+                                sky_transmittance,
+                                sky_multiscatter,
+                            );
+                        }
+                    }
+                }
+                ReloadablePass::Particles => {
+                    if let Some(ps) = self.particle_system.as_mut() {
+                        ps.rebuild_pipelines(&self.device, hdr);
+                    }
+                }
+                ReloadablePass::DagTraversal => {
+                    if let Some(vg) = self.vg_system.as_mut() {
+                        vg.rebuild_dag_pipelines(&self.device);
+                    }
+                }
+                ReloadablePass::Ibl => {
+                    self.ibl_processor = crate::resource::ibl::IBLProcessor::new(&self.device);
+                    if let Some((cubemap, view)) = self.ibl_resource.cubemap() {
+                        let regenerated = crate::resource::ibl::IBLResource::from_skybox(
+                            &self.device,
+                            &self.queue,
+                            &self.ibl_processor,
+                            crate::resource::ibl::Skybox { cubemap, view },
+                        );
+                        self.swap_ibl_resource(regenerated);
+                    }
+                }
             }
         }
         if !passes.is_empty() {
@@ -204,6 +400,71 @@ mod tests {
             ReloadablePass::for_shader("vg_resolve"),
             Some(ReloadablePass::VirtualGeometry)
         );
-        assert_eq!(ReloadablePass::for_shader("vg_cull"), None);
+        assert_eq!(
+            ReloadablePass::for_shader("vg_cull"),
+            Some(ReloadablePass::VgCull)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("hiz_copy"),
+            Some(ReloadablePass::HiZ)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("vsm_depth_masked"),
+            Some(ReloadablePass::MaskedShadow)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("smaa_edge"),
+            Some(ReloadablePass::Smaa)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("skin_compute"),
+            Some(ReloadablePass::Skinning)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("ssr"),
+            Some(ReloadablePass::PostFx)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("gi_trace"),
+            Some(ReloadablePass::Gi)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("gi_reflect"),
+            Some(ReloadablePass::GiReflect)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("skybox"),
+            Some(ReloadablePass::Skybox)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("sky"),
+            Some(ReloadablePass::SkyAtmosphere)
+        );
+        for stem in [
+            "sky_view",
+            "sky_cube",
+            "sky_transmittance",
+            "sky_multiscatter",
+            "sky_common",
+            "sky_lookup",
+        ] {
+            assert_eq!(
+                ReloadablePass::for_shader(stem),
+                Some(ReloadablePass::SkyAtmosphere),
+                "{stem} must rebuild the procedural sky (incl. LUT re-bake)"
+            );
+        }
+        assert_eq!(
+            ReloadablePass::for_shader("particle_sim"),
+            Some(ReloadablePass::Particles)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("vg_dag_traverse"),
+            Some(ReloadablePass::DagTraversal)
+        );
+        assert_eq!(
+            ReloadablePass::for_shader("brdf_lut"),
+            Some(ReloadablePass::Ibl)
+        );
     }
 }

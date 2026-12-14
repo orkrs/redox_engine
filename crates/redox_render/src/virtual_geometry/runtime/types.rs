@@ -59,6 +59,12 @@ pub struct VGStats {
     pub registered_assets: u32,
     /// Instances that are drawn.
     pub active_instances: u32,
+    /// Streamed pages loaded since creation (spec F3-01).
+    pub streamed_pages_in: u64,
+    /// Streamed pages evicted since creation.
+    pub streamed_pages_out: u64,
+    /// Currently resident streamed pages.
+    pub streamed_resident_pages: u32,
 }
 
 // ── Asset handle ──────────────────────────────────────────────────────────────

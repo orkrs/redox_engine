@@ -153,6 +153,7 @@ fn light(
             sdf: &s.sdf,
             prev_grid: &s.grid,
             prev_irradiance: &s.irradiance,
+            prev_visibility: &s.irradiance,
             probe_offset: &s.probe_offset,
             sun_dir,
             sun_radiance,
@@ -353,7 +354,7 @@ fn only_a_quarter_of_the_atlas_is_updated_per_frame() {
 
 #[test]
 fn the_card_atlas_is_counted_in_the_memory_report() {
-    // 2048² texels at 16 bytes (albedo 4, normal/depth 4, radiance 8) is 64 MiB.
+    // 2048² texels at 19 bytes (albedo 4, normal/depth 4, radiance 8 + mip chain ≈ 11) is 76 MiB.
     let bytes = u64::from(redox_render::gi::card_atlas::CARD_ATLAS_SIZE).pow(2) * CARD_TEXEL_BYTES;
-    assert_eq!(bytes, 64 * 1024 * 1024);
+    assert_eq!(bytes, 79_691_776);
 }

@@ -202,6 +202,7 @@ fn lit_scene(
                 sdf: &gpu_sdf,
                 prev_grid: &previous.grid,
                 prev_irradiance: &previous.irradiance,
+                prev_visibility: &previous.irradiance,
                 probe_offset: &previous.offsets,
                 sun_dir,
                 sun_radiance: Vec3::ONE,
@@ -241,6 +242,7 @@ fn trace_probe(
         sky: &sky,
         prev_grid: &previous.grid,
         prev_irradiance: &previous.irradiance,
+        prev_visibility: &previous.irradiance,
         probe_offset: &previous.offsets,
         cards,
     };

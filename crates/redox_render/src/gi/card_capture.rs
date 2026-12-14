@@ -9,8 +9,8 @@
 //! * `albedo`: `rgb` = material albedo, `a` = emission / [`EMISSION_SCALE`] (0..255);
 //! * `normal`: `xyz` = world normal mapped to `[0, 255]`, `a` = depth code, `255` = empty.
 //!
-//! ASSUMPTION: the card stores a scalar emission only, so an emitter's colour is white. The
-//! global SDF keeps a per-voxel colour; cards do not.
+//! The emission magnitude is scalar per texel (alpha); its colour direction lives in the
+//! atlas table (`CardObjectGpu.emissive`, spec F3-06), so emitters keep their hue.
 
 use redox_math::{Mat4, Vec2, Vec3};
 
@@ -51,6 +51,10 @@ pub struct ObjectCards {
     pub aabb_min: Vec3,
     /// World-space AABB of the captured object (maximum corner).
     pub aabb_max: Vec3,
+    /// Normalised emission colour direction (spec F3-06): the material emissive colour
+    /// divided by its largest channel (zero when nothing is emitted). The albedo alpha
+    /// texel carries the magnitude; this carries the colour.
+    pub emissive: Vec3,
     /// Faces in [`CardFace::ALL`] order.
     pub faces: [CardImage; CARD_FACES],
 }
@@ -109,8 +113,17 @@ pub fn capture_object(
     ObjectCards {
         aabb_min,
         aabb_max,
+        emissive: emission_direction(material.emissive),
         faces,
     }
+}
+
+/// Emission colour direction: the emissive colour scaled by its largest channel, so
+/// `direction * (max_channel / EMISSION_SCALE clamped) * EMISSION_SCALE` rebuilds the
+/// colour the texel alpha encodes (spec F3-06).
+fn emission_direction(emissive: Vec3) -> Vec3 {
+    let m = emissive.max_element();
+    if m > 0.0 { emissive / m } else { Vec3::ZERO }
 }
 
 fn world_vertices(mesh: &Mesh, model: &Mat4) -> Vec<WorldVertex> {
@@ -432,6 +445,19 @@ mod tests {
         dilate_once(&mut image);
         assert_eq!(image.normal[4][3], 10);
         assert_eq!(image.albedo[4], [9, 9, 9, 0]);
+    }
+
+    #[test]
+    fn a_coloured_emitter_keeps_its_direction() {
+        let material = CardMaterial {
+            albedo: Vec3::ZERO,
+            emissive: Vec3::new(8.0, 2.0, 0.0),
+        };
+        let cards = capture_object(&cube(1.0), &Mat4::IDENTITY, &material, 0.25);
+        assert_eq!(cards.emissive, Vec3::new(1.0, 0.25, 0.0));
+        // Magnitude still rides the alpha texel: 8 / EMISSION_SCALE = 0.5.
+        let face = &cards.faces[CardFace::PosX.index()];
+        assert!(face.albedo.iter().all(|a| (a[3] as i32 - 128).abs() <= 1));
     }
 
     #[test]

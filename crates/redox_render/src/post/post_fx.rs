@@ -439,6 +439,8 @@ pub(crate) struct PostFxInputs<'a> {
     pub normal_view: &'a wgpu::TextureView,
     /// Material surface target (`Rg8Unorm`: roughness, metallic); SSR reads it.
     pub surface_view: &'a wgpu::TextureView,
+    /// Diffuse-only radiance target (spec F3-04); the SSS lanes blur this, not the colour.
+    pub diffuse_view: &'a wgpu::TextureView,
     /// GI cache reflection `(radiance, weight)` the blend pass reads.
     pub reflect_view: &'a wgpu::TextureView,
     /// Bloom mip 0, which the tone-mapping bind groups read.
@@ -622,6 +624,38 @@ impl PostFx {
         self.lanes = lanes;
     }
 
+    /// Recreates every effect pipeline from the current shader sources and rebuilds
+    /// all lanes over the existing targets (shader hot-reload, spec F2-10). The
+    /// effect targets themselves are kept; tile targets are recreated for the
+    /// rebuilt tile passes and the froxel volume is recreated whole.
+    pub(crate) fn rebuild_effect_passes(
+        &mut self,
+        device: &wgpu::Device,
+        inputs: &PostFxInputs<'_>,
+    ) {
+        self.passes = create_passes(device);
+        self.tile_passes = TilePasses::new(device);
+        self.froxel = FroxelVolume::new(device, inputs.vsm_info, inputs.vsm_pages);
+        let size = self._textures[0].size();
+        self.tiles = TileTargets::new(
+            device,
+            &self.tile_passes,
+            size.width,
+            size.height,
+            inputs.velocity_view,
+        );
+        let (tone_bgs, lanes) = build_bindings(
+            device,
+            &self.passes,
+            &self.views,
+            self.tiles.neighbor_view(),
+            inputs,
+            &self.froxel.integrated_view,
+        );
+        self.tone_bgs = tone_bgs;
+        self.lanes = lanes;
+    }
+
     /// Records the enabled effects in order SSR, motion blur, DoF, fog.
     ///
     /// Returns the index of the target that holds the result, or `None` when no effect is on.
@@ -766,8 +800,9 @@ fn create_passes(device: &wgpu::Device) -> EffectPasses {
                 texture_entry(0, FILTERABLE),
                 texture_entry(1, FILTERABLE),
                 texture_entry(2, FILTERABLE),
-                sampler_entry(3),
-                uniform_entry(4),
+                texture_entry(3, FILTERABLE),
+                sampler_entry(4),
+                uniform_entry(5),
             ],
             std::mem::size_of::<crate::post::sss::SssUniform>() as u64,
         )
@@ -921,7 +956,7 @@ fn build_bindings(
             hdr,
             history,
             views,
-            &[inputs.normal_view, inputs.surface_view],
+            &[inputs.normal_view, inputs.surface_view, inputs.diffuse_view],
         ),
         sss_v: lane_bindings(
             device,
@@ -929,7 +964,7 @@ fn build_bindings(
             hdr,
             history,
             views,
-            &[inputs.normal_view, inputs.surface_view],
+            &[inputs.normal_view, inputs.surface_view, inputs.diffuse_view],
         ),
         ssr: lane_bindings(
             device,

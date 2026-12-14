@@ -3,25 +3,14 @@
 use super::super::*;
 use super::FrameState;
 
-/// Graph material slots drawn by the VG resolve. Further graph slots keep the base shading.
-const MAX_VG_GRAPH_MATERIALS: usize = 8;
-
 impl Renderer {
-    /// Builds the VG resolve pipelines of the graph slots (at most [`MAX_VG_GRAPH_MATERIALS`])
-    /// and returns the slots ready to draw. Slots beyond the limit are logged once.
+    /// Builds the VG resolve pipelines of every graph slot and returns the slots ready
+    /// to draw (no slot limit, spec F3-03; each slot's module differs because each graph
+    /// program differs, so modules stay per-slot while the count is unbounded).
     fn prepare_vg_graph_pipelines(&mut self) -> Vec<usize> {
-        let slots = self.matgraphs.vg_graph_slots();
-        if slots.len() > MAX_VG_GRAPH_MATERIALS {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                log::warn!(
-                    "VG resolve draws at most {MAX_VG_GRAPH_MATERIALS} graph materials; the rest keep the base shading"
-                );
-            });
-        }
-        slots
+        self.matgraphs
+            .vg_graph_slots()
             .into_iter()
-            .take(MAX_VG_GRAPH_MATERIALS)
             .filter(|&slot| {
                 self.matgraphs
                     .ensure_vg_pipeline(&self.device, slot, &self.vg_resolve_pass)

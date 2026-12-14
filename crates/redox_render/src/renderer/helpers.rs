@@ -180,6 +180,31 @@ pub(super) fn create_hdr_msaa_texture(
     (texture, view)
 }
 
+/// Multisampled reactive-mask target matching the geometry MSAA sample count (spec F3-04).
+pub(super) fn create_reactive_msaa_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reactive_msaa_texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 /// Multisampled depth target matching HDR MSAA sample count.
 pub(super) fn create_depth_msaa_texture(
     device: &wgpu::Device,

@@ -105,6 +105,18 @@ impl HlodRuntime {
     pub fn advance(&mut self, cell: PartitionCell, viewer: Vec3, dt: f32) -> (f32, f32) {
         let centre = self.centre(cell);
         let distance = Vec3::new(centre.x - viewer.x, 0.0, centre.z - viewer.z).length();
+        self.advance_with_distance(cell, distance, dt)
+    }
+
+    /// Like [`Self::advance`], but with a caller-measured distance — e.g. from the
+    /// GPU screen-size chooser (`HlodChooser`, spec F3-02), which measures the true
+    /// view-space distance instead of the ground-plane approximation.
+    pub fn advance_with_distance(
+        &mut self,
+        cell: PartitionCell,
+        distance: f32,
+        dt: f32,
+    ) -> (f32, f32) {
         let next = step_cell_lod(self.state(cell), distance, dt, &self.config);
         self.states.insert(cell, next);
         let (detail, proxy) = opacities(next);
@@ -123,6 +135,30 @@ impl HlodRuntime {
                 continue;
             }
             let (detail, _) = self.advance(cell, viewer, dt);
+            for &id in members.get(&cell).into_iter().flatten() {
+                self.detail_opacity.insert(id, detail);
+            }
+        }
+    }
+
+    /// Like [`Self::update`], but distances come from the caller (e.g. the GPU
+    /// chooser) keyed by cell; cells without a measured distance keep their state.
+    pub fn update_with_distances(
+        &mut self,
+        members: &HashMap<PartitionCell, Vec<u32>>,
+        distances: &HashMap<PartitionCell, f32>,
+        dt: f32,
+    ) {
+        self.detail_opacity.clear();
+        let baked: Vec<PartitionCell> = self.baked.iter().copied().collect();
+        for cell in baked {
+            if !self.proxies.contains_key(&cell) {
+                continue;
+            }
+            let Some(&distance) = distances.get(&cell) else {
+                continue;
+            };
+            let (detail, _) = self.advance_with_distance(cell, distance, dt);
             for &id in members.get(&cell).into_iter().flatten() {
                 self.detail_opacity.insert(id, detail);
             }

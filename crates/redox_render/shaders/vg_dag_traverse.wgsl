@@ -42,8 +42,11 @@ struct DagCluster {
     child_count: u32,
     // 1 for the first cluster of its group: only it queues the children shared by the group.
     leader: u32,
-    _p1: u32,
-    _p2: u32,
+    // Per-cluster vertex base in the global vertex buffer (streaming pages rewrite this
+    // on page-in, spec F3-01; for fully resident assets it is the hierarchy base).
+    vertex_base: u32,
+    // Global streamed-page id, or 0xFFFFFFFF when the cluster is always resident.
+    page_id: u32,
     _p3: u32,
 };
 
@@ -110,6 +113,10 @@ const ROOT_PARENT_PX: f32 = 3.0e38;
 // Prepare-pass bindings (separate bind group layout; the counters are shared).
 @group(0) @binding(12) var<storage, read_write> dispatch_args: array<u32>;
 @group(0) @binding(13) var<uniform> prepare_params: PrepareParams;
+// Streamed-page residency and GPU requests (spec F3-01 step 4): a cluster whose page
+// is not resident is skipped and bumps its page counter for the CPU loader.
+@group(0) @binding(14) var<storage, read> page_resident: array<u32>;
+@group(0) @binding(15) var<storage, read_write> page_requests: array<atomic<u32>>;
 
 fn cluster_centre(c: DagCluster) -> vec3<f32> {
     return vec3<f32>(c.cx, c.cy, c.cz);
@@ -129,7 +136,11 @@ fn projected_px(error: f32, centre: vec3<f32>, radius: f32, eye: vec3<f32>) -> f
     return error * dag_params.pixels_per_unit / d;
 }
 
-fn emit_cluster(inst_idx: u32, base_vertex: i32, c: DagCluster) {
+fn emit_cluster(inst_idx: u32, _base_vertex: i32, c: DagCluster) {
+    if (c.page_id != 0xFFFFFFFFu && page_resident[c.page_id] == 0u) {
+        atomicAdd(&page_requests[c.page_id], 1u);
+        return;
+    }
     let slot = atomicAdd(&counters[COUNTER_CMD], 1u);
     if (slot >= arrayLength(&commands)) {
         return;
@@ -137,7 +148,7 @@ fn emit_cluster(inst_idx: u32, base_vertex: i32, c: DagCluster) {
     commands[slot].index_count = c.index_count;
     commands[slot].instance_count = 1u;
     commands[slot].first_index = c.index_offset;
-    commands[slot].base_vertex = base_vertex;
+    commands[slot].base_vertex = i32(c.vertex_base);
     commands[slot].first_instance = inst_idx;
 }
 

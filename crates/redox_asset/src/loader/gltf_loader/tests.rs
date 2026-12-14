@@ -469,6 +469,31 @@ fn alpha_modes_and_double_sided_are_read() {
 }
 
 #[test]
+fn double_sided_primitive_gets_back_faces_duplicated() {
+    let root = r#", "materials": [ { "doubleSided": true }, {} ]"#;
+    let scene =
+        load_with_base(&tri_glb(false, r#", "material": 0"#, root)).expect("load should succeed");
+    let mesh = &scene.meshes[0];
+    assert_eq!(mesh.positions.len(), 6);
+    assert_eq!(mesh.indices, vec![0, 1, 2, 3, 5, 4]);
+    assert_eq!(mesh.positions[3], mesh.positions[0]);
+    assert_eq!(
+        mesh.normals[3],
+        [
+            -mesh.normals[0][0],
+            -mesh.normals[0][1],
+            -mesh.normals[0][2]
+        ]
+    );
+
+    let scene =
+        load_with_base(&tri_glb(false, r#", "material": 1"#, root)).expect("load should succeed");
+    let mesh = &scene.meshes[0];
+    assert_eq!(mesh.positions.len(), 3);
+    assert_eq!(mesh.indices, vec![0, 1, 2]);
+}
+
+#[test]
 fn sixteen_bit_normals_are_converted() {
     let root = format!(
         r#", "materials": [{{ "normalTexture": {{ "index": 0 }} }}],

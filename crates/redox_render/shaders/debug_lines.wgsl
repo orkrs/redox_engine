@@ -19,7 +19,13 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.color = in.color;
     return out;
 }
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) velocity: vec4<f32>,
+    @location(2) diffuse: vec4<f32>,
+    @location(3) reactive: vec4<f32>,
+}
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return in.color;
+fn fs_main(in: VertexOutput) -> FsOut {
+    return FsOut(in.color, vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0));
 }

@@ -132,7 +132,7 @@ fn irradiance_value(probe: u32, inner: vec2<u32>, origin: vec2<u32>, q: vec4<f32
         acc = acc + radiance * max(dot(n, rd), 0.0);
     }
     acc = acc * (4.0 * PI / f32(rays));
-    let target_value = pow(max(acc, vec3<f32>(1e-8)), vec3<f32>(PERCEPTUAL_POWER));
+        let target_value = pow(max(acc, vec3<f32>(1e-8)), vec3<f32>(PERCEPTUAL_POWER));
     let old = textureLoad(t_irr_old, vec2<i32>(origin + vec2<u32>(1u) + inner), 0).rgb;
     let mixed = mix(target_value, old, params.blend.x);
     return vec4<f32>(mixed, 1.0);

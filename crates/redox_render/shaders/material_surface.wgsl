@@ -63,6 +63,12 @@ struct SurfaceData {
     layer1: vec4<f32>,
     layer1_params: vec4<f32>,
     sheen: f32,
+    // Clearcoat/anisotropy (MAT-04, extended to graphs by F3-04): weight 0..1,
+    // coat roughness, anisotropy amount (0 = isotropic). For plain materials these
+    // mirror `coat_params` (x, y, w); graph materials drive them from the graph.
+    coat: f32,
+    coat_roughness: f32,
+    anisotropy: f32,
 };
 
 /// Material surface of one fragment: albedo and alpha, alpha test, shading normal and
@@ -142,5 +148,8 @@ fn material_surface(in: SurfaceInput, mat: Material, tex: TextureSamples) -> Sur
         mat.layer1_color,
         mat.layer1_params,
         mat.sheen,
+        mat.coat_params.x,
+        mat.coat_params.y,
+        mat.coat_params.w,
     );
 }

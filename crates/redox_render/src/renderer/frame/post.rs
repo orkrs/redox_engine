@@ -13,6 +13,13 @@ impl Renderer {
         jittered_vp: Mat4,
         unjittered_vp: Mat4,
     ) {
+        // Reflection probe capture (spec F3-08): the faces are linear HDR, so the whole
+        // bloom/TAA/tonemap chain is bypassed — the HDR scene buffer is copied unchanged
+        // into the (Rgba16Float) capture target and values above 1.0 survive.
+        if self.probe_capture_active {
+            self.record_hdr_present(encoder, surface_view);
+            return;
+        }
         // ── Tone-mapping uniform (shared by both call sites below) ─────────
         self.queue.write_buffer(
             &self.tonemap_uniform_buffer,
@@ -37,6 +44,89 @@ impl Renderer {
         } else {
             self.record_standard_post(encoder, surface_view, jittered_vp, unjittered_vp);
         }
+    }
+
+    /// Linear HDR present for probe captures: fullscreen copy of the HDR scene buffer
+    /// into `target` (an `Rgba16Float` face view), no tone mapping/bloom/TAA (F3-08).
+    fn record_hdr_present(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) {
+        if self.hdr_copy_pipeline.is_none() {
+            let module = crate::shader::create_shader_module(
+                &self.device,
+                "hdr_copy",
+                crate::shader::HDR_COPY_WGSL,
+            );
+            self.hdr_copy_pipeline = Some(self.device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("hdr_copy_pipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            ));
+        }
+        let pipeline = self.hdr_copy_pipeline.as_ref().unwrap();
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr_copy_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr_copy_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hdr_copy_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     fn chain_frame(&self) -> ChainFrame<'_> {
@@ -67,6 +157,12 @@ impl Renderer {
                     grid: self.gi_probes.grid_buffer(),
                     irradiance: self.gi_probes.irradiance_view(),
                     probe_offset: self.gi_probes.probe_offset(),
+                    card_radiance: self.gi.cards().map(|a| &a.radiance_view),
+                    card_nd: self.gi.cards().map(|a| &a.normal_depth_view),
+                    card_table: self.gi.cards().map(|a| &a.table),
+                    card_table_len: self.gi.cards().map(|a| a.table_len).unwrap_or(0),
+                    card_objects: Some(&self.gi.global_sdf.object_id_view),
+                    prev_visibility: Some(self.gi_probes.visibility_view()),
                 },
             );
         } else {
@@ -76,12 +172,70 @@ impl Renderer {
     }
 
     /// Velocity buffer for motion blur when TAA is off (camera plus moving objects).
+    /// Fullscreen camera-motion velocity into `taa_velocity` (depth-reconstructed).
+    /// Used by the TAA path, and by the forward pass as the prelude when
+    /// `velocity_in_forward` is on (spec F2-05).
+    pub(super) fn record_fullscreen_velocity(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        jittered_vp: Mat4,
+    ) {
+        let inv_jittered_vp = jittered_vp.inverse();
+        let jitter = crate::post::tsr::jitter_ndc(
+            self.taa_frame_count,
+            self.render_scale,
+            self.internal_width,
+            self.internal_height,
+        );
+        let vel_uniform = VelocityUniform {
+            inv_curr_vp: inv_jittered_vp.to_cols_array_2d(),
+            prev_vp: self.taa_prev_vp_unjittered.to_cols_array_2d(),
+            screen_size: [self.internal_width as f32, self.internal_height as f32],
+            jitter_uv: [jitter[0] * 0.5, -jitter[1] * 0.5],
+        };
+        self.queue.write_buffer(
+            &self.velocity_pass.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&vel_uniform),
+        );
+        {
+            let mut vel_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("velocity_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: &self.taa_velocity_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            vel_pass.set_pipeline(&self.velocity_pass.pipeline);
+            vel_pass.set_bind_group(0, &self.velocity_bg, &[]);
+            vel_pass.draw(0..3, 0..1);
+        }
+    }
+
     fn record_velocity_for_motion_blur(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         jittered_vp: Mat4,
     ) {
         if self.post_fx_settings.motion_blur.is_none() {
+            return;
+        }
+        if self.velocity_in_forward {
+            // Forward already wrote object+camera motion (spec F2-05).
             return;
         }
         let inv_jittered_vp = jittered_vp.inverse();
@@ -140,45 +294,10 @@ impl Renderer {
             self.internal_width,
             self.internal_height,
         );
-        let vel_uniform = VelocityUniform {
-            inv_curr_vp: inv_jittered_vp.to_cols_array_2d(),
-            prev_vp: self.taa_prev_vp_unjittered.to_cols_array_2d(),
-            screen_size: [self.internal_width as f32, self.internal_height as f32],
-            jitter_uv: [jitter[0] * 0.5, -jitter[1] * 0.5],
-        };
-        self.queue.write_buffer(
-            &self.velocity_pass.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&vel_uniform),
-        );
-
-        {
-            let mut vel_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("velocity_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
-                    view: &self.taa_velocity_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            vel_pass.set_pipeline(&self.velocity_pass.pipeline);
-            vel_pass.set_bind_group(0, &self.velocity_bg, &[]);
-            vel_pass.draw(0..3, 0..1);
+        if !self.velocity_in_forward {
+            self.record_fullscreen_velocity(encoder, jittered_vp);
+            self.record_object_velocity(encoder);
         }
-        self.record_object_velocity(encoder);
 
         let is_first_frame = self.taa_frame_count == 0;
         let jitter = crate::post::tsr::jitter_ndc(

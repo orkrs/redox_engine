@@ -24,10 +24,10 @@ pub const FORWARD_WGSL: &str = include_str!("../../shaders/forward.wgsl");
 /// Source of `material_surface.wgsl`: shared material types and `material_surface` (MAT-01).
 pub const MATERIAL_SURFACE_WGSL: &str = include_str!("../../shaders/material_surface.wgsl");
 /// Source of `pbr.wgsl` alone (without the material surface prelude).
-#[cfg(feature = "shader-hot-reload")]
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
 const PBR_BODY_WGSL: &str = include_str!("../../shaders/pbr.wgsl");
 /// Source of `reflection_probe.wgsl`: probe table types and parallax lookup (RFL-01).
-#[cfg(feature = "shader-hot-reload")]
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
 const REFLECTION_PROBE_WGSL: &str = include_str!("../../shaders/reflection_probe.wgsl");
 /// Full `pbr.wgsl` module: the material surface prelude, the probe helpers, then the pass shader.
 pub const PBR_WGSL: &str = concat!(
@@ -83,6 +83,8 @@ pub const VG_WGSL: &str = include_str!("../../shaders/vg.wgsl");
 pub const VG_VIS_WGSL: &str = include_str!("../../shaders/vg_vis.wgsl");
 /// Source of `vg_resolve.wgsl`.
 pub const VG_RESOLVE_WGSL: &str = include_str!("../../shaders/vg_resolve.wgsl");
+/// Source of `hdr_copy.wgsl` (linear HDR capture present, spec F3-08).
+pub const HDR_COPY_WGSL: &str = include_str!("../../shaders/hdr_copy.wgsl");
 /// Source of `vg_shadow.wgsl`.
 pub const VG_SHADOW_WGSL: &str = include_str!("../../shaders/vg_shadow.wgsl");
 /// Source of `vg_cull.wgsl`.
@@ -90,7 +92,7 @@ pub const VG_SHADOW_WGSL: &str = include_str!("../../shaders/vg_shadow.wgsl");
 pub const VG_COMMON_WGSL: &str = include_str!("../../shaders/vg_common.wgsl");
 
 /// Body of `vg_cull.wgsl`, without the shared helpers (hot-reload only).
-#[cfg(feature = "shader-hot-reload")]
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
 const VG_CULL_BODY_WGSL: &str = include_str!("../../shaders/vg_cull.wgsl");
 
 /// Source of `vg_cull.wgsl` with the shared helpers in front.
@@ -106,12 +108,68 @@ pub const VG_DAG_TRAVERSE_WGSL: &str = concat!(
 );
 /// Source of `hiz_copy.wgsl`.
 pub const HIZ_COPY_WGSL: &str = include_str!("../../shaders/hiz_copy.wgsl");
+/// Source of `hlod_choose.wgsl` (GPU screen-size measurement of HLOD cells, F3-02).
+pub const HLOD_CHOOSE_WGSL: &str = include_str!("../../shaders/hlod_choose.wgsl");
+/// Source of `card_mips.wgsl` (radiance atlas mip chain, spec F3-06).
+pub const CARD_MIPS_WGSL: &str = include_str!("../../shaders/card_mips.wgsl");
 /// Source of `hiz_downsample.wgsl`.
 pub const HIZ_DOWNSAMPLE_WGSL: &str = include_str!("../../shaders/hiz_downsample.wgsl");
 /// Source of `vertex_compressed.wgsl`.
 pub const VERTEX_COMPRESSED_WGSL: &str = include_str!("../../shaders/vertex_compressed.wgsl");
 /// Source of `skybox.wgsl`.
 pub const SKYBOX_WGSL: &str = include_str!("../../shaders/skybox.wgsl");
+/// Shared atmosphere prelude (SKY-02).
+pub const SKY_COMMON_WGSL: &str = include_str!("../../shaders/sky_common.wgsl");
+/// Planetary parameter mappings prelude (SKY-02).
+pub const SKY_LOOKUP_WGSL: &str = include_str!("../../shaders/sky_lookup.wgsl");
+/// `sky_transmittance.wgsl` with the common prelude in front.
+pub const SKY_TRANSMITTANCE_WGSL: &str = concat!(
+    include_str!("../../shaders/sky_common.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_transmittance.wgsl")
+);
+/// `sky_multiscatter.wgsl` with common + lookup preludes in front.
+pub const SKY_MULTISCATTER_WGSL: &str = concat!(
+    include_str!("../../shaders/sky_common.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_lookup.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_multiscatter.wgsl")
+);
+/// `sky_view.wgsl` with common + lookup preludes in front.
+pub const SKY_VIEW_WGSL: &str = concat!(
+    include_str!("../../shaders/sky_common.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_lookup.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_view.wgsl")
+);
+/// `sky_cube.wgsl` with common + lookup preludes in front.
+pub const SKY_CUBE_WGSL: &str = concat!(
+    include_str!("../../shaders/sky_common.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_lookup.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_cube.wgsl")
+);
+/// `sky.wgsl` (atmosphere composite pass) with common + lookup preludes in front.
+pub const SKY_WGSL: &str = concat!(
+    include_str!("../../shaders/sky_common.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky_lookup.wgsl"),
+    "\n",
+    include_str!("../../shaders/sky.wgsl")
+);
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const SKY_TRANSMITTANCE_BODY_WGSL: &str = include_str!("../../shaders/sky_transmittance.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const SKY_MULTISCATTER_BODY_WGSL: &str = include_str!("../../shaders/sky_multiscatter.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const SKY_VIEW_BODY_WGSL: &str = include_str!("../../shaders/sky_view.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const SKY_CUBE_BODY_WGSL: &str = include_str!("../../shaders/sky_cube.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const SKY_BODY_WGSL: &str = include_str!("../../shaders/sky.wgsl");
 /// Source of `vsm_depth.wgsl`.
 pub const VSM_DEPTH_WGSL: &str = include_str!("../../shaders/vsm_depth.wgsl");
 /// Source of `vsm_depth_masked.wgsl`.
@@ -128,6 +186,8 @@ pub const SCATTER_LIGHT_WGSL: &str = include_str!("../../shaders/scatter_light.w
 pub const BLOOM_WGSL: &str = include_str!("../../shaders/bloom.wgsl");
 /// Source of `cluster_cull_lights.wgsl`.
 pub const CLUSTER_CULL_LIGHTS_WGSL: &str = include_str!("../../shaders/cluster_cull_lights.wgsl");
+/// Source of `forward_cull.wgsl` (GPU frustum cull of forward instances, F2-04).
+pub const FORWARD_CULL_WGSL: &str = include_str!("../../shaders/forward_cull.wgsl");
 /// Source of `particle_sim.wgsl`.
 pub const PARTICLE_SIM_WGSL: &str = include_str!("../../shaders/particle_sim.wgsl");
 /// Source of `particle_billboard.wgsl`.
@@ -156,6 +216,10 @@ const GI_COMMON_WGSL: &str = include_str!("../../shaders/gi_common.wgsl");
 const GI_TRACE_BODY_WGSL: &str = include_str!("../../shaders/gi_trace.wgsl");
 #[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
 const GI_CARD_LIGHT_BODY_WGSL: &str = include_str!("../../shaders/gi_card_light.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const GI_REFLECT_BODY_WGSL: &str = include_str!("../../shaders/gi_reflect.wgsl");
+#[cfg_attr(not(feature = "shader-hot-reload"), allow(dead_code))]
+const VG_DAG_TRAVERSE_BODY_WGSL: &str = include_str!("../../shaders/vg_dag_traverse.wgsl");
 /// Source of `gi_relocate.wgsl` (probe relocation out of geometry).
 pub const GI_RELOCATE_WGSL: &str = include_str!("../../shaders/gi_relocate.wgsl");
 /// Source of `gi_update.wgsl` (probe atlas irradiance and visibility update).
@@ -166,6 +230,28 @@ pub const SMAA_EDGE_WGSL: &str = include_str!("../../shaders/smaa/edge.wgsl");
 pub const SMAA_BLEND_WGSL: &str = include_str!("../../shaders/smaa/blend_weights.wgsl");
 /// Source of `smaa/neighborhood.wgsl`.
 pub const SMAA_NEIGHBORHOOD_WGSL: &str = include_str!("../../shaders/smaa/neighborhood.wgsl");
+/// Source of `bloom_composite.wgsl`.
+pub const BLOOM_COMPOSITE_WGSL: &str = include_str!("../../shaders/bloom_composite.wgsl");
+/// Source of `dof.wgsl`.
+pub const DOF_WGSL: &str = include_str!("../../shaders/dof.wgsl");
+/// Source of `motion_blur.wgsl`.
+pub const MOTION_BLUR_WGSL: &str = include_str!("../../shaders/motion_blur.wgsl");
+/// Source of `fog.wgsl`.
+pub const FOG_WGSL: &str = include_str!("../../shaders/fog.wgsl");
+/// Source of `fog_composite.wgsl`.
+pub const FOG_COMPOSITE_WGSL: &str = include_str!("../../shaders/fog_composite.wgsl");
+/// Source of `fog_inject.wgsl`.
+pub const FOG_INJECT_WGSL: &str = include_str!("../../shaders/fog_inject.wgsl");
+/// Source of `fog_integrate.wgsl`.
+pub const FOG_INTEGRATE_WGSL: &str = include_str!("../../shaders/fog_integrate.wgsl");
+/// Source of `foliage_cull.wgsl`.
+pub const FOLIAGE_CULL_WGSL: &str = include_str!("../../shaders/foliage_cull.wgsl");
+/// Source of `gi_reflect_apply.wgsl`.
+pub const GI_REFLECT_APPLY_WGSL: &str = include_str!("../../shaders/gi_reflect_apply.wgsl");
+/// Source of `ssr.wgsl`.
+pub const SSR_WGSL: &str = include_str!("../../shaders/ssr.wgsl");
+/// Source of `sss_blur.wgsl`.
+pub const SSS_BLUR_WGSL: &str = include_str!("../../shaders/sss_blur.wgsl");
 
 /// Every embedded shader: (file stem, path relative to `shaders/`, embedded source).
 ///
@@ -229,9 +315,12 @@ const EMBEDDED: &[(&str, &str, &str)] = &[
     ("vg", "vg.wgsl", VG_WGSL),
     ("vg_vis", "vg_vis.wgsl", VG_VIS_WGSL),
     ("vg_resolve", "vg_resolve.wgsl", VG_RESOLVE_WGSL),
+    ("hdr_copy", "hdr_copy.wgsl", HDR_COPY_WGSL),
     ("vg_shadow", "vg_shadow.wgsl", VG_SHADOW_WGSL),
     ("vg_cull", "vg_cull.wgsl", VG_CULL_WGSL),
     ("hiz_copy", "hiz_copy.wgsl", HIZ_COPY_WGSL),
+    ("hlod_choose", "hlod_choose.wgsl", HLOD_CHOOSE_WGSL),
+    ("card_mips", "card_mips.wgsl", CARD_MIPS_WGSL),
     ("hiz_downsample", "hiz_downsample.wgsl", HIZ_DOWNSAMPLE_WGSL),
     (
         "vertex_compressed",
@@ -254,6 +343,7 @@ const EMBEDDED: &[(&str, &str, &str)] = &[
         "cluster_cull_lights.wgsl",
         CLUSTER_CULL_LIGHTS_WGSL,
     ),
+    ("forward_cull", "forward_cull.wgsl", FORWARD_CULL_WGSL),
     ("particle_sim", "particle_sim.wgsl", PARTICLE_SIM_WGSL),
     (
         "particle_billboard",
@@ -272,18 +362,67 @@ const EMBEDDED: &[(&str, &str, &str)] = &[
         "smaa/neighborhood.wgsl",
         SMAA_NEIGHBORHOOD_WGSL,
     ),
+    ("gi_reflect", "gi_reflect.wgsl", GI_REFLECT_WGSL),
+    (
+        "vg_dag_traverse",
+        "vg_dag_traverse.wgsl",
+        VG_DAG_TRAVERSE_WGSL,
+    ),
+    ("gi_common", "gi_common.wgsl", GI_COMMON_WGSL),
+    ("vg_common", "vg_common.wgsl", VG_COMMON_WGSL),
+    (
+        "reflection_probe",
+        "reflection_probe.wgsl",
+        REFLECTION_PROBE_WGSL,
+    ),
+    (
+        "bloom_composite",
+        "bloom_composite.wgsl",
+        BLOOM_COMPOSITE_WGSL,
+    ),
+    ("dof", "dof.wgsl", DOF_WGSL),
+    ("motion_blur", "motion_blur.wgsl", MOTION_BLUR_WGSL),
+    ("fog", "fog.wgsl", FOG_WGSL),
+    ("fog_composite", "fog_composite.wgsl", FOG_COMPOSITE_WGSL),
+    ("fog_inject", "fog_inject.wgsl", FOG_INJECT_WGSL),
+    ("fog_integrate", "fog_integrate.wgsl", FOG_INTEGRATE_WGSL),
+    ("foliage_cull", "foliage_cull.wgsl", FOLIAGE_CULL_WGSL),
+    (
+        "gi_reflect_apply",
+        "gi_reflect_apply.wgsl",
+        GI_REFLECT_APPLY_WGSL,
+    ),
+    ("ssr", "ssr.wgsl", SSR_WGSL),
+    ("sss_blur", "sss_blur.wgsl", SSS_BLUR_WGSL),
+    ("sky_common", "sky_common.wgsl", SKY_COMMON_WGSL),
+    ("sky_lookup", "sky_lookup.wgsl", SKY_LOOKUP_WGSL),
+    (
+        "sky_transmittance",
+        "sky_transmittance.wgsl",
+        SKY_TRANSMITTANCE_WGSL,
+    ),
+    (
+        "sky_multiscatter",
+        "sky_multiscatter.wgsl",
+        SKY_MULTISCATTER_WGSL,
+    ),
+    ("sky_view", "sky_view.wgsl", SKY_VIEW_WGSL),
+    ("sky_cube", "sky_cube.wgsl", SKY_CUBE_WGSL),
+    ("sky", "sky.wgsl", SKY_WGSL),
 ];
 
 /// Shaders that are compiled with the shared compressed-vertex decode prelude.
 const WITH_VERTEX_DECODE: &[&str] = &[
     "pbr",
     "shadow",
+    "shadow_masked",
     "normal",
     "object_velocity",
     "vg",
     "vg_vis",
     "vg_shadow",
     "vsm_depth",
+    "vsm_depth_masked",
 ];
 
 /// Compile-time copy of a shader, keyed by file stem (e.g. `"pbr"` -> [`PBR_WGSL`]).
@@ -316,6 +455,63 @@ pub(crate) fn shaders_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders")
 }
 
+/// Disk parts `(relative path, embedded fallback)` of assembled shaders, in join
+/// order with `"\n"`. Shared by [`load`] and the watcher's `read`.
+fn assembly_parts(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    match name {
+        "pbr" => Some(&[
+            ("material_surface.wgsl", MATERIAL_SURFACE_WGSL),
+            ("reflection_probe.wgsl", REFLECTION_PROBE_WGSL),
+            ("pbr.wgsl", PBR_BODY_WGSL),
+        ]),
+        "gi_trace" => Some(&[
+            ("gi_common.wgsl", GI_COMMON_WGSL),
+            ("gi_trace.wgsl", GI_TRACE_BODY_WGSL),
+        ]),
+        "gi_card_light" => Some(&[
+            ("gi_common.wgsl", GI_COMMON_WGSL),
+            ("gi_card_light.wgsl", GI_CARD_LIGHT_BODY_WGSL),
+        ]),
+        "gi_reflect" => Some(&[
+            ("gi_common.wgsl", GI_COMMON_WGSL),
+            ("gi_reflect.wgsl", GI_REFLECT_BODY_WGSL),
+        ]),
+        "vg_cull" => Some(&[
+            ("vg_common.wgsl", VG_COMMON_WGSL),
+            ("vg_cull.wgsl", VG_CULL_BODY_WGSL),
+        ]),
+        "vg_dag_traverse" => Some(&[
+            ("vg_common.wgsl", VG_COMMON_WGSL),
+            ("vg_dag_traverse.wgsl", VG_DAG_TRAVERSE_BODY_WGSL),
+        ]),
+        "sky_transmittance" => Some(&[
+            ("sky_common.wgsl", SKY_COMMON_WGSL),
+            ("sky_transmittance.wgsl", SKY_TRANSMITTANCE_BODY_WGSL),
+        ]),
+        "sky_multiscatter" => Some(&[
+            ("sky_common.wgsl", SKY_COMMON_WGSL),
+            ("sky_lookup.wgsl", SKY_LOOKUP_WGSL),
+            ("sky_multiscatter.wgsl", SKY_MULTISCATTER_BODY_WGSL),
+        ]),
+        "sky_view" => Some(&[
+            ("sky_common.wgsl", SKY_COMMON_WGSL),
+            ("sky_lookup.wgsl", SKY_LOOKUP_WGSL),
+            ("sky_view.wgsl", SKY_VIEW_BODY_WGSL),
+        ]),
+        "sky_cube" => Some(&[
+            ("sky_common.wgsl", SKY_COMMON_WGSL),
+            ("sky_lookup.wgsl", SKY_LOOKUP_WGSL),
+            ("sky_cube.wgsl", SKY_CUBE_BODY_WGSL),
+        ]),
+        "sky" => Some(&[
+            ("sky_common.wgsl", SKY_COMMON_WGSL),
+            ("sky_lookup.wgsl", SKY_LOOKUP_WGSL),
+            ("sky.wgsl", SKY_BODY_WGSL),
+        ]),
+        _ => None,
+    }
+}
+
 /// Load a shader by file stem (e.g. `"pbr"`).
 ///
 /// With `shader-hot-reload`: read `shaders/<path>.wgsl` from disk so an edited shader is
@@ -324,6 +520,13 @@ pub(crate) fn shaders_dir() -> std::path::PathBuf {
 /// Without the feature: return the embedded copy (zero I/O).
 #[cfg(feature = "shader-hot-reload")]
 pub fn load(name: &str) -> String {
+    if let Some(parts) = assembly_parts(name) {
+        return parts
+            .iter()
+            .map(|(rel, embedded)| read_part(rel, embedded))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     if name == "pbr" {
         // `pbr` is built from two files; see [`PBR_WGSL`].
         return [
@@ -370,6 +573,14 @@ fn read_part(rel: &str, embedded: &str) -> String {
 #[cfg(not(feature = "shader-hot-reload"))]
 pub fn load(name: &str) -> &'static str {
     fallback(name)
+}
+
+/// Current source of shader `name` as an owned string: the on-disk text under
+/// `shader-hot-reload`, the embedded copy otherwise. For templates that splice a shader
+/// file into generated text (material graphs), where `create_shader_module`'s resolve
+/// cannot reach.
+pub fn current_source(name: &str) -> String {
+    load(name).to_string()
 }
 
 /// Source to compile for `src`: with `shader-hot-reload`, the on-disk version of an embedded
@@ -456,12 +667,46 @@ mod tests {
                 "{stem}: content lookup"
             );
         }
+        // Reverse direction (F2-10): every .wgsl on disk is embedded, so the watcher
+        // sees all of them. Only `smaa/` holds shaders below the top level today.
+        let mut disk = std::collections::BTreeSet::new();
+        let mut stack = vec![(super::shaders_dir(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if prefix.is_empty() && name == "smaa" {
+                        stack.push((path, format!("{name}/")));
+                    }
+                } else if name.ends_with(".wgsl") {
+                    disk.insert(format!("{prefix}{name}"));
+                }
+            }
+        }
+        let embedded: std::collections::BTreeSet<&str> =
+            super::EMBEDDED.iter().map(|(_, rel, _)| *rel).collect();
+        let disk_refs: std::collections::BTreeSet<&str> = disk.iter().map(String::as_str).collect();
+        assert_eq!(
+            disk_refs, embedded,
+            "every .wgsl file must be embedded (and vice versa)"
+        );
     }
 
     #[test]
     fn embedded_stem_ignores_foreign_sources() {
         assert_eq!(super::embedded_stem("fn main() {}"), None);
         assert_eq!(super::embedded_stem(super::PBR_WGSL), Some("pbr"));
+        assert_eq!(super::embedded_stem(super::SKY_WGSL), Some("sky"));
+        assert_eq!(
+            super::embedded_stem(super::GI_REFLECT_WGSL),
+            Some("gi_reflect")
+        );
+        assert_eq!(
+            super::embedded_stem(super::VG_DAG_TRAVERSE_WGSL),
+            Some("vg_dag_traverse")
+        );
     }
 
     #[test]
@@ -507,6 +752,8 @@ mod tests {
             ("vg_cull", super::VG_CULL_WGSL),
             ("vg_dag_traverse", super::VG_DAG_TRAVERSE_WGSL),
             ("hiz_copy", super::HIZ_COPY_WGSL),
+            ("hlod_choose", super::HLOD_CHOOSE_WGSL),
+            ("card_mips", super::CARD_MIPS_WGSL),
             ("hiz_downsample", super::HIZ_DOWNSAMPLE_WGSL),
             ("skybox", super::SKYBOX_WGSL),
             ("vsm_visibility", super::VSM_VISIBILITY_WGSL),
@@ -525,6 +772,22 @@ mod tests {
             ("smaa_edge", super::SMAA_EDGE_WGSL),
             ("smaa_blend", super::SMAA_BLEND_WGSL),
             ("smaa_neighborhood", super::SMAA_NEIGHBORHOOD_WGSL),
+            ("bloom_composite", super::BLOOM_COMPOSITE_WGSL),
+            ("dof", super::DOF_WGSL),
+            ("motion_blur", super::MOTION_BLUR_WGSL),
+            ("fog", super::FOG_WGSL),
+            ("fog_composite", super::FOG_COMPOSITE_WGSL),
+            ("fog_inject", super::FOG_INJECT_WGSL),
+            ("fog_integrate", super::FOG_INTEGRATE_WGSL),
+            ("foliage_cull", super::FOLIAGE_CULL_WGSL),
+            ("gi_reflect_apply", super::GI_REFLECT_APPLY_WGSL),
+            ("ssr", super::SSR_WGSL),
+            ("sss_blur", super::SSS_BLUR_WGSL),
+            ("sky_transmittance", super::SKY_TRANSMITTANCE_WGSL),
+            ("sky_multiscatter", super::SKY_MULTISCATTER_WGSL),
+            ("sky_view", super::SKY_VIEW_WGSL),
+            ("sky_cube", super::SKY_CUBE_WGSL),
+            ("sky", super::SKY_WGSL),
         ];
         for (name, src) in standalone {
             validate_wgsl(name, src);

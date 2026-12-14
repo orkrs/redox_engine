@@ -308,8 +308,58 @@ fn a_captured_probe_contains_the_colour_of_the_wall_it_faces() {
         SIZE / 2,
         SIZE / 2,
     );
-    assert!(texel[0] > 0.5, "red channel {}", texel[0]);
+    // Captures are linear HDR now (F3-08): the sun-lit red wall sits well below the old
+    // tone-mapped range, but red still dominates blue by a wide margin.
+    assert!(texel[0] > 0.25, "red channel {}", texel[0]);
+    assert!(
+        texel[0] > texel[2] * 2.0,
+        "red {} must dominate blue {}",
+        texel[0],
+        texel[2]
+    );
     assert!(texel[2] < 0.2, "blue channel {}", texel[2]);
+}
+
+#[test]
+fn a_captured_probe_keeps_values_above_one() {
+    let _guard = lock();
+    let Some(adapter) = common::adapter() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let Some(mut renderer) = common::renderer(&adapter, SIZE) else {
+        eprintln!("no device, skipping");
+        return;
+    };
+    let mut scene = scene(&mut renderer);
+    let cube = renderer.upload_mesh(&create_cube());
+    let bright = renderer
+        .add_material(Material::solid(Vec3::new(1.0, 0.0, 0.0)).emissive(Vec3::new(6.0, 3.0, 0.0)));
+    scene.objects.push(object(
+        cube,
+        bright,
+        9,
+        Vec3::new(4.0, 0.0, 0.0),
+        Vec3::splat(2.0),
+    ));
+    renderer.set_reflection_probes(&[probe(Vec3::ZERO, 0)]);
+
+    renderer
+        .capture_reflection_probe(0, &scene.objects, &scene.lights)
+        .expect("capture");
+
+    let texel = read_probe_texel(
+        &renderer,
+        &renderer.reflection_probes,
+        0,
+        SIZE / 2,
+        SIZE / 2,
+    );
+    assert!(
+        texel[0] > 1.0,
+        "bright emissive must not clip at 1.0 in an HDR capture, got {}",
+        texel[0]
+    );
 }
 
 #[test]

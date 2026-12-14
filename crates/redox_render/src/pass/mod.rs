@@ -2,6 +2,7 @@
 
 pub mod debug_lines;
 pub mod forward;
+pub mod forward_cull;
 pub mod msaa_resolve;
 pub mod normal;
 pub mod particles;

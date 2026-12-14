@@ -10,6 +10,21 @@ impl Renderer {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Current capacity (in objects) of the per-frame model buffers (spec F1-08).
+    pub fn model_buffer_capacity(&self) -> usize {
+        self.model_capacity
+    }
+
+    /// Objects dropped by the hard cap in the last frame (0 when the frame fit).
+    pub fn last_frame_dropped_objects(&self) -> usize {
+        self.dropped_objects_last_frame
+    }
+
+    /// Visible-instance count from the last completed forward-cull readback (F2-04).
+    pub fn forward_visible_count(&self) -> Option<u32> {
+        self.forward_cull.visible_count()
+    }
+
     /// Frame-graph declarations that the last frame's passes did not match (debug builds only).
     /// Empty means every recorded texture use is declared and every declared texture was used.
     #[cfg(debug_assertions)]

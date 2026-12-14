@@ -17,11 +17,11 @@ pub(super) fn build_pipeline(
         immediate_size: 0,
     });
 
-    let shader_src = crate::shader::shader_with_vertex_decode(crate::shader::VG_WGSL);
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("vg_shader"),
-        source: wgpu::ShaderSource::Wgsl(shader_src.into()),
-    });
+    let shader = crate::shader::create_shader_with_vertex_decode(
+        device,
+        "vg_shader",
+        crate::shader::VG_WGSL,
+    );
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         cache: crate::pipeline_cache::get(),

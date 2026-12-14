@@ -141,6 +141,7 @@ fn trace(
         sky,
         prev_grid: &prev_grid,
         prev_irradiance: &prev_view,
+        prev_visibility: &prev_view,
         probe_offset: &offsets,
         cards: None,
     };

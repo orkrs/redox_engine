@@ -52,10 +52,11 @@ impl DebugLinesPass {
         camera_bgl: &wgpu::BindGroupLayout,
         sample_count: u32,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("debug_lines_shader"),
-            source: wgpu::ShaderSource::Wgsl(crate::shader::DEBUG_LINES_WGSL.into()),
-        });
+        let shader = crate::shader::create_shader_module(
+            device,
+            "debug_lines_shader",
+            crate::shader::DEBUG_LINES_WGSL,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("debug_lines_layout"),
@@ -91,11 +92,22 @@ impl DebugLinesPass {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    // Velocity (spec F2-05 MRT layout): debug lines write zero motion.
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    // Diffuse + reactive (spec F3-04 MRT layout): lines write neither.
+                    Some(crate::pass::pbr::diffuse_target_state()),
+                    Some(crate::pass::pbr::reactive_target_state()),
+                ],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {

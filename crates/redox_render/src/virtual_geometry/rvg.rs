@@ -3,13 +3,16 @@
 //! Layout (all integers and floats little-endian):
 //!
 //! ```text
-//! header (fixed, 20 bytes):
+//! header (fixed, 48 bytes):
 //!   magic            [u8; 4]  = b"RVG1"
-//!   version          u16      = 1
+//!   version          u16      = 2
 //!   resident_pages   u16      = pages 0..resident_pages are resident
 //!   cluster_count   u32
 //!   page_count      u32
 //!   root_count      u32      (ClusterDag::root_count)
+//!   bounds_min       [f32; 3] (from asset vertices; streaming compression needs it)
+//!   bounds_max       [f32; 3]
+//!   material_index   u32
 //! page table: page_count x { offset u64, len u32, hash u32 }
 //! cluster_page:   cluster_count x u32
 //! cluster records: cluster_count x DagCluster (72 bytes each)
@@ -26,9 +29,9 @@ use super::pages::{PagePlan, PageSpan};
 use crate::mesh::Vertex;
 
 const MAGIC: [u8; 4] = *b"RVG1";
-const VERSION: u16 = 1;
-/// Fixed header plus the root count.
-const HEADER_PREFIX_BYTES: usize = 20;
+const VERSION: u16 = 2;
+/// Fixed header: magic..root_count (20 bytes) + bounds/material (28 bytes, v2).
+const HEADER_PREFIX_BYTES: usize = 48;
 const PAGE_ENTRY_BYTES: usize = 16;
 const CLUSTER_PAGE_BYTES: usize = 4;
 const CLUSTER_RECORD_BYTES: usize = 72;
@@ -88,6 +91,13 @@ pub struct RvgIndex {
     pub entries: Vec<PageEntry>,
     /// Number of leading pages that are always resident.
     pub resident_page_count: u32,
+    /// Asset bounds (min corner) from the header (v2); the streaming loader needs
+    /// them to compress vertices on page-in (spec F3-01).
+    pub bounds_min: [f32; 3],
+    /// Asset bounds (max corner) from the header (v2).
+    pub bounds_max: [f32; 3],
+    /// Material slot of the asset from the header (v2).
+    pub material_index: u32,
     header_len: usize,
 }
 
@@ -174,6 +184,10 @@ pub fn write_rvg(asset: &VGDagAsset, plan: &PagePlan) -> Result<Vec<u8>, RvgErro
     put_u32(&mut out, to_u32(cluster_count)?);
     put_u32(&mut out, to_u32(plan.pages.len())?);
     put_u32(&mut out, asset.dag.root_count);
+    let (bounds_min, bounds_max) = asset_bounds(asset);
+    put_f32s(&mut out, &bounds_min);
+    put_f32s(&mut out, &bounds_max);
+    put_u32(&mut out, asset.material_index);
     for entry in &entries {
         put_u64(&mut out, entry.offset);
         put_u32(&mut out, entry.len);
@@ -189,6 +203,27 @@ pub fn write_rvg(asset: &VGDagAsset, plan: &PagePlan) -> Result<Vec<u8>, RvgErro
         out.extend_from_slice(blob);
     }
     Ok(out)
+}
+
+/// Builds a DAG asset from `mesh` and serialises it as `.rvg` bytes with pages of
+/// at most about `page_bytes` (cook-producer entry point, spec F3-01 step 6).
+pub fn build_rvg_bytes(
+    mesh: &crate::mesh::Mesh,
+    dag_params: &super::dag::DagParams,
+    material_index: u32,
+    page_bytes: usize,
+) -> Result<Vec<u8>, RvgError> {
+    let asset = super::dag::build_vg_dag_asset(mesh, dag_params, material_index)
+        .map_err(|_| RvgError::InvalidPlan("DAG build failed"))?;
+    let bytes_per_cluster: Vec<u32> = asset
+        .dag
+        .clusters
+        .iter()
+        .map(|c| c.index_count.saturating_mul(4).saturating_add(4096))
+        .collect();
+    let plan = super::pages::plan_pages(&asset.dag, &bytes_per_cluster, page_bytes)
+        .map_err(|_| RvgError::InvalidPlan("page planning failed"))?;
+    write_rvg(&asset, &plan)
 }
 
 /// Returns the header length implied by the first 16 bytes of a file.
@@ -224,6 +259,9 @@ pub fn read_index(head: &[u8]) -> Result<RvgIndex, RvgError> {
     let cluster_count = to_usize(reader.u32()?)?;
     let page_count = to_usize(reader.u32()?)?;
     let root_count = reader.u32()?;
+    let bounds_min = reader.f32x3()?;
+    let bounds_max = reader.f32x3()?;
+    let material_index = reader.u32()?;
 
     if usize::try_from(resident).map_err(|_| RvgError::Truncated)? > page_count {
         return Err(RvgError::Corrupt("more resident pages than pages"));
@@ -259,6 +297,9 @@ pub fn read_index(head: &[u8]) -> Result<RvgIndex, RvgError> {
         cluster_page,
         entries,
         resident_page_count: resident,
+        bounds_min,
+        bounds_max,
+        material_index,
         header_len: total,
     })
 }
@@ -316,6 +357,23 @@ pub fn decode_page(bytes: &[u8], index: &RvgIndex, page: u32) -> Result<PageData
         vertices,
         indices,
     })
+}
+
+/// Axis-aligned bounds of the asset's vertices (zero box for an empty asset).
+fn asset_bounds(asset: &VGDagAsset) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for vertex in &asset.vertices {
+        for i in 0..3 {
+            lo[i] = lo[i].min(vertex.position[i]);
+            hi[i] = hi[i].max(vertex.position[i]);
+        }
+    }
+    if asset.vertices.is_empty() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        (lo, hi)
+    }
 }
 
 /// Checks the plan against the asset before anything is written.

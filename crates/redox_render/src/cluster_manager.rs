@@ -118,6 +118,11 @@ impl ClusterManager {
         }
     }
 
+    /// Rebuilds the GPU cluster-cull pass (shader hot-reload, spec F2-10).
+    pub fn rebuild_gpu_cull(&mut self, device: &wgpu::Device) {
+        self.gpu_cull_pass = ClusterGpuCull::new(device);
+    }
+
     fn invalidate_bounds_cache(&mut self) {
         self.cached_cluster_bounds.clear();
         self.bounds_cache_near = f32::NAN;

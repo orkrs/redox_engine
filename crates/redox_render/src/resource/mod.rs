@@ -5,6 +5,7 @@ pub mod buffer;
 /// Image-based lighting resources.
 pub mod ibl;
 pub mod staging_ring;
+pub mod suballoc;
 pub mod texture;
 pub mod texture_stream;
 pub mod toksvig;

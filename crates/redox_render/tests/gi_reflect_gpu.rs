@@ -133,8 +133,14 @@ use redox_render::gi::sdf_ref::cornell_box;
 use redox_render::post::gi_reflect::GiReflectSettings;
 
 /// A glossy metal floor in the Cornell room, seen from the green wall towards the red one.
-/// `reflections`: `None` leaves the effect off. Returns the settled frame.
-fn room_frame(reflections: Option<GiReflectSettings>, open_sky: bool) -> Option<Vec<u8>> {
+/// `reflections`: `None` leaves the effect off. `cards`: also capture the red wall (box 4)
+/// as a surface card with a strong red emission, so card-fed reflections carry detail the
+/// probes blur away (spec F3-06). Returns the settled frame.
+fn room_frame(
+    reflections: Option<GiReflectSettings>,
+    open_sky: bool,
+    cards: bool,
+) -> Option<Vec<u8>> {
     let mut rig = rig(true)?;
     let mut boxes = cornell_box().boxes;
     if open_sky {
@@ -143,6 +149,23 @@ fn room_frame(reflections: Option<GiReflectSettings>, open_sky: bool) -> Option<
     }
     rig.renderer.set_gi_static_geometry(&boxes);
     rig.renderer.set_gi_reflections(reflections);
+    if cards {
+        use redox_render::gi::card_capture::{CardMaterial, capture_object};
+        let wall = &boxes[4];
+        let size = wall.max - wall.min;
+        let centre = (wall.min + wall.max) * 0.5;
+        let model = Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, centre);
+        let captured = capture_object(
+            &create_cube(),
+            &model,
+            &CardMaterial {
+                albedo: wall.albedo,
+                emissive: Vec3::new(6.0, 0.4, 0.2),
+            },
+            0.05,
+        );
+        rig.renderer.set_gi_cards(&[(captured, 4)]);
+    }
     rig.lights = LightScene::new(DirectionalLight::new(
         Vec3::new(0.0, -1.0, 0.0),
         Vec3::ONE,
@@ -194,8 +217,8 @@ fn mean_rgb(frame: &[u8], rect: (u32, u32, u32, u32)) -> [f32; 3] {
 fn a_glossy_floor_in_front_of_a_red_wall_reflects_red() {
     let _gpu = lock();
     let (Some(on), Some(off)) = (
-        room_frame(Some(GiReflectSettings::default()), false),
-        room_frame(None, false),
+        room_frame(Some(GiReflectSettings::default()), false, false),
+        room_frame(None, false, false),
     ) else {
         return;
     };
@@ -217,13 +240,33 @@ fn a_glossy_floor_in_front_of_a_red_wall_reflects_red() {
 fn a_ray_into_the_open_sky_is_a_miss() {
     let _gpu = lock();
     let (Some(on), Some(off)) = (
-        room_frame(Some(GiReflectSettings::default()), true),
-        room_frame(None, true),
+        room_frame(Some(GiReflectSettings::default()), true, false),
+        room_frame(None, true, false),
     ) else {
         return;
     };
     let diff = max_diff(&on, &off);
     assert!(diff <= 2, "missed rays changed the frame by {diff}");
+}
+
+/// With the red wall captured as an emissive card, the floor reflection carries the
+/// card's red emission (F3-06); without cards the same reflection stays dark because
+/// the room has no light source for the probes.
+#[test]
+fn a_floor_reflects_the_red_wall_card() {
+    let _gpu = lock();
+    let (Some(with_cards), Some(without)) = (
+        room_frame(Some(GiReflectSettings::default()), false, true),
+        room_frame(Some(GiReflectSettings::default()), false, false),
+    ) else {
+        return;
+    };
+    let rect = (SIZE / 4, SIZE * 5 / 8, SIZE * 3 / 4, SIZE - 4);
+    let (a, b) = (mean_rgb(&with_cards, rect), mean_rgb(&without, rect));
+    assert!(
+        a[0] > b[0] + 40.0,
+        "card reflection must add the emissive wall's red: cards {a:?} plain {b:?}"
+    );
 }
 
 fn px(frame: &[u8], x: u32, y: u32) -> [f32; 3] {

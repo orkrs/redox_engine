@@ -82,6 +82,9 @@ pub fn generate(ir: &Ir, opts: &CodegenOptions) -> Generated {
                 metallic: id,
                 roughness: id,
                 emissive: id,
+                coat: id,
+                coat_roughness: id,
+                anisotropy: id,
             },
             offset: None,
             wpo_max: 0.0,
@@ -182,7 +185,7 @@ fn vertex_offset_text(offset: Option<&Ir>) -> String {
     )
 }
 
-/// `SurfaceData(...)` constructor with the six graph values (zero for fields the pass drops).
+/// `SurfaceData(...)` constructor with the nine graph values (zero for fields the pass drops).
 fn return_expr(ir: &Ir, pass: Pass) -> String {
     let keep = |field: bool, id: u32, ty: Ty| {
         if field { format!("v{id}") } else { zero(ty) }
@@ -190,13 +193,16 @@ fn return_expr(ir: &Ir, pass: Pass) -> String {
     let main = pass == Pass::Main;
     let outs = ir.outputs;
     format!(
-        "SurfaceData({}, {}, {}, {}, {}, {}, vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0)",
+        "SurfaceData({}, {}, {}, {}, {}, {}, vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0, {}, {}, {})",
         keep(main, outs.base_color, Ty::Vec3),
         keep(true, outs.opacity, Ty::F32),
         keep(main, outs.normal, Ty::Vec3),
         keep(main, outs.metallic, Ty::F32),
         keep(main, outs.roughness, Ty::F32),
         keep(main, outs.emissive, Ty::Vec3),
+        keep(main, outs.coat, Ty::F32),
+        keep(main, outs.coat_roughness, Ty::F32),
+        keep(main, outs.anisotropy, Ty::F32),
     )
 }
 

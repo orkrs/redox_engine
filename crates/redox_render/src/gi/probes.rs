@@ -142,19 +142,25 @@ impl GiProbes {
         let grid_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gi_grid_uniform"),
             size: std::mem::size_of::<GiGridGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let prev_grid_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gi_prev_grid_uniform"),
             size: std::mem::size_of::<GiGridGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let probe_offset = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gi_probe_offset"),
             size: u64::from(total) * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         Self {
@@ -184,6 +190,27 @@ impl GiProbes {
             enabled: false,
             cards_enabled: true,
         }
+    }
+
+    /// Rebuilds the probe tracer from the current shader source (hot-reload, F2-10).
+    pub fn rebuild_tracer(&mut self, device: &wgpu::Device) {
+        self.tracer = GiTracer::new(device, PROBES_PER_CASCADE * GI_CASCADE_COUNT as u32);
+    }
+
+    /// Rebuilds the surface-card lighter (hot-reload, F2-10); params rewrite per record.
+    pub fn rebuild_card_light(&mut self, device: &wgpu::Device) {
+        self.card_light = CardLighter::new(device);
+    }
+
+    /// Rebuilds the probe relocator (hot-reload, F2-10).
+    pub fn rebuild_relocator(&mut self, device: &wgpu::Device) {
+        self.relocator = GiRelocator::new(device);
+    }
+
+    /// Rebuilds only the atlas update pipelines, preserving accumulated atlases
+    /// (hot-reload, F2-10).
+    pub fn rebuild_atlas_pipelines(&mut self, device: &wgpu::Device) {
+        self.atlas.rebuild_pipelines(device);
     }
 
     /// Switches the probes on or off. Off, they are neither traced nor read (the frame is as before GI).
@@ -275,6 +302,11 @@ impl GiProbes {
         &self.irradiance_view
     }
 
+    /// The stable irradiance atlas texture (diagnostics/tests).
+    pub fn irradiance_texture(&self) -> &wgpu::Texture {
+        &self.irradiance
+    }
+
     /// Stable visibility atlas view (`@binding(23)`).
     pub fn visibility_view(&self) -> &wgpu::TextureView {
         &self.visibility_view
@@ -356,6 +388,7 @@ impl GiProbes {
                     sdf: frame.sdf,
                     prev_grid: &self.prev_grid_buffer,
                     prev_irradiance: &self.irradiance_view,
+                    prev_visibility: &self.visibility_view,
                     probe_offset: &self.probe_offset,
                     sun_dir: frame.sun_dir,
                     sun_radiance: frame.sun_radiance,
@@ -371,6 +404,7 @@ impl GiProbes {
             sky: frame.sky,
             prev_grid: &self.prev_grid_buffer,
             prev_irradiance: &self.irradiance_view,
+            prev_visibility: &self.visibility_view,
             probe_offset: &self.probe_offset,
             cards,
         };
@@ -483,7 +517,9 @@ fn stable_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::T
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }

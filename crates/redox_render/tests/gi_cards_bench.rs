@@ -184,6 +184,7 @@ fn gi_cards_cost_for_200_static_objects() {
                         sdf: &gpu_sdf,
                         prev_grid: &grid,
                         prev_irradiance: &irradiance,
+                        prev_visibility: &irradiance,
                         probe_offset: &offsets,
                         sun_dir: sun,
                         sun_radiance: Vec3::ONE,
@@ -210,6 +211,7 @@ fn gi_cards_cost_for_200_static_objects() {
                     sky: &sky,
                     prev_grid: &grid,
                     prev_irradiance: &irradiance,
+                    prev_visibility: &irradiance,
                     probe_offset: &offsets,
                     cards: use_cards.then_some(&atlas),
                 };

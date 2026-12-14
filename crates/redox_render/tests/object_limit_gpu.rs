@@ -1,5 +1,5 @@
-//! FOL-01 step 1: a frame with more objects than the model buffers hold is cut, not a panic.
-//! Skipped without a GPU.
+//! F1-08: a frame with more objects than the initial model-buffer capacity grows the
+//! buffers (up to the hard cap) instead of dropping objects or panicking. Skipped without a GPU.
 
 #![allow(clippy::unwrap_used)]
 
@@ -16,9 +16,9 @@ use redox_render::shadow::ShadowClass;
 use redox_render::systems::RenderObject;
 
 const SIZE: u32 = 128;
-/// Buffer capacity of the renderer (`renderer::init::MAX_OBJECTS_PER_FRAME`).
+/// Buffer initial capacity of the renderer (`renderer::init::MAX_OBJECTS_PER_FRAME`).
 const CAPACITY: usize = 10_000;
-/// Objects past the capacity: they must be dropped, not drawn.
+/// Objects past the initial capacity: the buffer must grow and draw them.
 const EXTRA: usize = 500;
 
 fn cube_at(
@@ -96,8 +96,8 @@ fn a_frame_with_more_objects_than_the_buffer_holds_does_not_panic() {
         (1..CAPACITY as u32)
             .map(|i| cube_at(mesh, material, off_screen, 0.1, [0.0, 0.0, 1.0, 1.0], i)),
     );
-    // Past the capacity: a green cube in front of the red one. If it were drawn, the centre
-    // pixel would be green.
+    // Past the initial capacity: a green cube in front of the red one. With the growing
+    // buffer it is drawn, so the centre pixel must be green (pre-F1-08 it stayed red).
     objects.extend((0..EXTRA as u32).map(|i| {
         cube_at(
             mesh,
@@ -122,7 +122,30 @@ fn a_frame_with_more_objects_than_the_buffer_holds_does_not_panic() {
     let centre = ((SIZE / 2) * SIZE + SIZE / 2) as usize * 4;
     let (r, g) = (pixels[centre], pixels[centre + 1]);
     assert!(
-        r > 2 * g,
-        "centre pixel should be the red object drawn from the first {CAPACITY} objects, got r={r} g={g}"
+        g > 2 * r,
+        "centre pixel should be the green object past the initial capacity, got r={r} g={g}"
+    );
+    assert!(
+        renderer.model_buffer_capacity() >= 16_384,
+        "model buffers should have grown, capacity={}",
+        renderer.model_buffer_capacity()
+    );
+    assert_eq!(renderer.last_frame_dropped_objects(), 0);
+
+    // Second frame with the same renderer: capacity is retained (never shrinks) and the
+    // grown buffers (incl. prev-model for object velocity) stay valid.
+    let frame = FrameView::new(&camera, &objects, &lights);
+    renderer
+        .render_frame_view(&frame, &view)
+        .expect("second grown frame must render");
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+    let pixels = read_texture_ktx2(&renderer.device, &renderer.queue, &target, false)
+        .unwrap()
+        .levels
+        .swap_remove(0);
+    let (r, g) = (pixels[centre], pixels[centre + 1]);
+    assert!(
+        g > 2 * r,
+        "second grown frame centre should stay green, got r={r} g={g}"
     );
 }

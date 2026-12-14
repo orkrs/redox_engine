@@ -7,7 +7,7 @@ use redox_math::Vec3;
 use super::card_atlas::CardAtlas;
 use super::cards::CARD_FACES;
 use crate::sdf::global_gpu::GlobalSdfGpu;
-use crate::shader::{GI_CARD_LIGHT_WGSL, create_shader_module};
+use crate::shader::{CARD_MIPS_WGSL, GI_CARD_LIGHT_WGSL, create_shader_module};
 
 /// Point lights the pass considers per frame (the light uniform holds at most this many).
 pub const MAX_CARD_POINTS: usize = 128;
@@ -48,6 +48,8 @@ pub struct CardLightInputs<'a> {
     pub prev_grid: &'a wgpu::Buffer,
     /// Stable irradiance atlas of the previous frame.
     pub prev_irradiance: &'a wgpu::TextureView,
+    /// Visibility moments atlas of the previous frame (spec F3-05).
+    pub prev_visibility: &'a wgpu::TextureView,
     /// Relocated probe offsets, one `vec4` per atlas index.
     pub probe_offset: &'a wgpu::Buffer,
     /// Unit direction towards the sun (zero disables the sun term).
@@ -67,6 +69,8 @@ pub struct CardLighter {
     params: wgpu::Buffer,
     points: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// Radiance mip downsample (spec F3-06): fullscreen blit from level n to n+1.
+    mip_pipeline: wgpu::RenderPipeline,
 }
 
 impl CardLighter {
@@ -117,6 +121,11 @@ impl CardLighter {
                 ),
                 storage_entry(10, true),
                 storage_entry(11, true),
+                texture_entry(
+                    12,
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -154,12 +163,39 @@ impl CardLighter {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let mip_module = create_shader_module(device, "card_mips", CARD_MIPS_WGSL);
+        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            cache: crate::pipeline_cache::get(),
+            label: Some("card_mips_pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &mip_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mip_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+        });
         Self {
             pipeline,
             bgl,
             params,
             points,
             sampler,
+            mip_pipeline,
         }
     }
 
@@ -208,7 +244,10 @@ impl CardLighter {
                     wgpu::BindingResource::TextureView(&atlas.normal_depth_view),
                 ),
                 bind(6, atlas.table.as_entire_binding()),
-                bind(7, wgpu::BindingResource::TextureView(&atlas.radiance_view)),
+                bind(
+                    7,
+                    wgpu::BindingResource::TextureView(&atlas.radiance_mip_view(0)),
+                ),
                 bind(8, inputs.prev_grid.as_entire_binding()),
                 bind(
                     9,
@@ -216,6 +255,10 @@ impl CardLighter {
                 ),
                 bind(10, inputs.probe_offset.as_entire_binding()),
                 bind(11, self.points.as_entire_binding()),
+                bind(
+                    12,
+                    wgpu::BindingResource::TextureView(inputs.prev_visibility),
+                ),
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -227,6 +270,41 @@ impl CardLighter {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups, groups, slots);
+        drop(pass);
+        // Radiance mip chain (spec F3-06): downsample level n into n+1 so distant
+        // trace samples read a prefiltered level instead of level 0.
+        let mip_bg_layout = self.mip_pipeline.get_bind_group_layout(0);
+        for level in 1..atlas.radiance_mips {
+            let src = atlas.radiance_mip_view(level - 1);
+            let dst = atlas.radiance_mip_view(level);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("card_mips_bg"),
+                layout: &mip_bg_layout,
+                entries: &[
+                    bind(0, wgpu::BindingResource::TextureView(&src)),
+                    bind(1, wgpu::BindingResource::Sampler(&self.sampler)),
+                ],
+            });
+            let mut mip_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("card_mips_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: &dst,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            mip_pass.set_pipeline(&self.mip_pipeline);
+            mip_pass.set_bind_group(0, &bg, &[]);
+            mip_pass.draw(0..3, 0..1);
+        }
     }
 }
 

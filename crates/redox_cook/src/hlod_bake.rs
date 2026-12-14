@@ -245,12 +245,116 @@ pub fn bake_hlod(world: &Path, out: &Path, options: &HlodOptions) -> Result<usiz
     Ok(written)
 }
 
+/// Options of `bake-rvg`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RvgOptions {
+    /// Material slot recorded in the `.rvg` header.
+    pub material_index: u32,
+    /// Approximate page size budget in bytes.
+    pub page_bytes: usize,
+}
+
+/// Parses the flags of `bake-rvg`: `--material <n>`, `--page-bytes <n>`.
+///
+/// # Errors
+/// A message for an unknown flag or a bad number.
+pub fn parse_rvg_options(flags: &[&str]) -> Result<RvgOptions, String> {
+    let mut options = RvgOptions {
+        material_index: 0,
+        page_bytes: 256 * 1024,
+    };
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        match *flag {
+            "--material" => {
+                let value = it.next().ok_or("--material needs a number")?;
+                options.material_index = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("bad --material: {value}"))?;
+            }
+            "--page-bytes" => {
+                let value = it.next().ok_or("--page-bytes needs a number")?;
+                options.page_bytes = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| format!("bad --page-bytes: {value}"))?;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    Ok(options)
+}
+
+/// Bakes one streamed DAG asset (`.rvg`) from a glTF/GLB mesh (spec F3-01 step 6):
+/// all triangle primitives merged, smooth normals computed, DAG built and paged.
+/// Returns the number of pages written.
+///
+/// # Errors
+/// A readable message when the mesh cannot be read or the file written.
+pub fn bake_rvg(input: &Path, out: &Path, options: &RvgOptions) -> Result<usize, String> {
+    use redox_render::mesh::{Mesh, Vertex};
+    let parts = load_mesh_parts(input)?;
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for part in &parts {
+        let base = positions.len() as u32;
+        positions.extend_from_slice(&part.positions);
+        indices.extend(part.indices.iter().map(|i| i + base));
+    }
+    // Smooth vertex normals from face normals (the glTF reader above keeps positions only).
+    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (
+            redox_math::Vec3::from_array(positions[tri[0] as usize]),
+            redox_math::Vec3::from_array(positions[tri[1] as usize]),
+            redox_math::Vec3::from_array(positions[tri[2] as usize]),
+        );
+        let n = (b - a).cross(c - a);
+        for &i in tri {
+            let slot = &mut normals[i as usize];
+            slot[0] += n.x;
+            slot[1] += n.y;
+            slot[2] += n.z;
+        }
+    }
+    let vertices: Vec<Vertex> = positions
+        .iter()
+        .zip(&normals)
+        .map(|(p, n)| {
+            let n = redox_math::Vec3::from_array(*n)
+                .normalize_or_zero()
+                .to_array();
+            Vertex {
+                position: *p,
+                normal: n,
+                uv: [0.0, 0.0],
+                uv2: [0.0, 0.0],
+                tangent: [0.0, 0.0, 0.0],
+            }
+        })
+        .collect();
+    let mesh = Mesh::new(vertices, indices);
+    let bytes = redox_render::virtual_geometry::rvg::build_rvg_bytes(
+        &mesh,
+        &redox_render::virtual_geometry::DagParams::default(),
+        options.material_index,
+        options.page_bytes,
+    )
+    .map_err(|e| format!("{}: {e}", input.display()))?;
+    let pages = redox_render::virtual_geometry::rvg::read_index(&bytes)
+        .map(|index| index.page_count())
+        .unwrap_or(0);
+    fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(pages)
+}
+
 /// Options of `bake-sdf`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdfOptions {
     /// Kind table; default `actor_kinds.ron` next to the world file.
     pub kinds: Option<PathBuf>,
-    /// Largest brick edge, metres (a bigger mesh gets one brick of this size).
+    /// Largest brick edge, metres (bigger meshes are tiled into bricks of at most this size).
     pub max_world_size: f32,
 }
 
@@ -283,18 +387,41 @@ pub fn parse_sdf_options(flags: &[&str]) -> Result<SdfOptions, String> {
     Ok(options)
 }
 
-/// One brick for a mesh placed by `transform`: the mesh is moved to world space and baked
-/// over a cube around its world AABB (edge = longest AABB edge plus a margin, at most
-/// `max_world_size`). Rotated meshes are therefore baked in world axes.
-pub fn bake_world_brick(
+/// All bricks for a mesh placed by `transform`, tiling its world AABB (padded by the
+/// historic 25% margin) into a regular grid of cubes no larger than `max_world_size`.
+/// A mesh that fits yields exactly one brick (the historic single-brick behaviour);
+/// bigger meshes yield a grid whose tiles jointly cover the padded AABB (spec F3-07).
+pub fn bake_world_bricks(
     positions: &[[f32; 3]],
     indices: &[u32],
     transform: redox_math::Mat4,
     max_world_size: f32,
-) -> Option<redox_render::sdf::atlas::SdfBrick> {
+) -> Vec<redox_render::sdf::atlas::SdfBrick> {
+    let mesh = world_mesh(positions, indices, transform);
+    let Some(mesh) = mesh else {
+        return Vec::new();
+    };
+    let (edge, start, counts) =
+        brick_grid(mesh.aabb.min, mesh.aabb.max - mesh.aabb.min, max_world_size);
+    let world_size = redox_math::Vec3::splat(edge);
+    let mut bricks = Vec::with_capacity(counts.0 * counts.1 * counts.2);
+    for kz in 0..counts.2 {
+        for ky in 0..counts.1 {
+            for kx in 0..counts.0 {
+                let centre = tile_centre(start, edge, kx, ky, kz);
+                bricks.push(bake_tile(&mesh, centre, world_size));
+            }
+        }
+    }
+    bricks
+}
+
+fn world_mesh(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    transform: redox_math::Mat4,
+) -> Option<redox_render::mesh::Mesh> {
     use redox_render::mesh::{Mesh, Vertex};
-    use redox_render::sdf::atlas::SdfBrick;
-    use redox_render::sdf::bake::bake_mesh;
     if positions.is_empty() || indices.len() < 3 {
         return None;
     }
@@ -310,16 +437,81 @@ pub fn bake_world_brick(
             tangent: [1.0, 0.0, 0.0],
         })
         .collect();
-    let mesh = Mesh::new(vertices, indices.to_vec());
-    let size = (mesh.aabb.max - mesh.aabb.min).max_element();
-    let edge = (size * 1.25).max(0.5).min(max_world_size);
-    let world_size = redox_math::Vec3::splat(edge);
-    let field = bake_mesh(&mesh, world_size);
-    Some(SdfBrick {
-        field,
-        origin_ws: (mesh.aabb.min + mesh.aabb.max) * 0.5,
+    Some(Mesh::new(vertices, indices.to_vec()))
+}
+
+/// Tile grid over a world AABB: `(edge, grid corner, tile counts)`. The padded extent
+/// (25% margin, min 0.5 m per axis) is split into whole tiles of one edge ≤ the limit.
+fn brick_grid(
+    min: redox_math::Vec3,
+    size: redox_math::Vec3,
+    max_world_size: f32,
+) -> (f32, redox_math::Vec3, (usize, usize, usize)) {
+    let padded = size * 1.25;
+    let padded = redox_math::Vec3::new(padded.x.max(0.5), padded.y.max(0.5), padded.z.max(0.5));
+    let counts = (
+        (padded.x / max_world_size).ceil().max(1.0) as usize,
+        (padded.y / max_world_size).ceil().max(1.0) as usize,
+        (padded.z / max_world_size).ceil().max(1.0) as usize,
+    );
+    let edge = (padded.x / counts.0 as f32)
+        .max(padded.y / counts.1 as f32)
+        .max(padded.z / counts.2 as f32)
+        .min(max_world_size);
+    let start = min - (padded - size) * 0.5;
+    (edge, start, counts)
+}
+
+fn tile_centre(
+    start: redox_math::Vec3,
+    edge: f32,
+    kx: usize,
+    ky: usize,
+    kz: usize,
+) -> redox_math::Vec3 {
+    start + redox_math::Vec3::new(kx as f32 + 0.5, ky as f32 + 0.5, kz as f32 + 0.5) * edge
+}
+
+fn bake_tile(
+    mesh: &redox_render::mesh::Mesh,
+    centre: redox_math::Vec3,
+    world_size: redox_math::Vec3,
+) -> redox_render::sdf::atlas::SdfBrick {
+    use redox_render::sdf::atlas::SdfBrick;
+    use redox_render::sdf::bake::bake_mesh_at;
+    SdfBrick {
+        field: bake_mesh_at(mesh, world_size, centre),
+        origin_ws: centre,
         world_size,
-    })
+    }
+}
+
+/// One brick for a mesh placed by `transform`: the tile containing the mesh AABB centre
+/// (the only tile when the mesh fits `max_world_size`). Prefer [`bake_world_bricks`] for
+/// meshes larger than the limit so every tile is baked.
+pub fn bake_world_brick(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    transform: redox_math::Mat4,
+    max_world_size: f32,
+) -> Option<redox_render::sdf::atlas::SdfBrick> {
+    let mesh = world_mesh(positions, indices, transform)?;
+    let size = mesh.aabb.max - mesh.aabb.min;
+    let (edge, start, counts) = brick_grid(mesh.aabb.min, size, max_world_size);
+    let centre = mesh.aabb.center();
+    let pick = |c: f32, s: f32, n: usize| {
+        (((c - s) / edge).floor() as i64).clamp(0, n as i64 - 1) as usize
+    };
+    let (kx, ky, kz) = (
+        pick(centre.x, start.x, counts.0),
+        pick(centre.y, start.y, counts.1),
+        pick(centre.z, start.z, counts.2),
+    );
+    Some(bake_tile(
+        &mesh,
+        tile_centre(start, edge, kx, ky, kz),
+        redox_math::Vec3::splat(edge),
+    ))
 }
 
 /// Bakes one `<x>_<y>.sdf` per non-empty cell of `world` into `out`. Returns the file count.
@@ -359,7 +551,7 @@ pub fn bake_sdf(world: &Path, out: &Path, options: &SdfOptions) -> Result<usize,
         let mut bricks = Vec::new();
         for instance in &instances {
             for part in cache.get(&instance.mesh).into_iter().flatten() {
-                bricks.extend(bake_world_brick(
+                bricks.extend(bake_world_bricks(
                     &part.positions,
                     &part.indices,
                     instance.transform,
@@ -421,6 +613,44 @@ mod sdf_tests {
             redox_render::sdf::format::write_bricks(&[a]),
             redox_render::sdf::format::write_bricks(&[b])
         );
+    }
+
+    #[test]
+    fn a_big_mesh_is_tiled_into_bricks_within_the_limit() {
+        let long = redox_math::Mat4::from_scale(redox_math::Vec3::new(20.0, 2.0, 2.0));
+        let bricks = bake_world_bricks(&CUBE, &CUBE_INDICES, long, 8.0);
+        assert!(
+            bricks.len() > 1,
+            "a 20 m mesh must tile, got {} bricks",
+            bricks.len()
+        );
+        for brick in &bricks {
+            assert!(brick.world_size.max_element() <= 8.0 + 1e-4);
+        }
+        // Tiles jointly cover the padded AABB along X: -12.5..12.5.
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for brick in &bricks {
+            min_x = min_x.min(brick.origin_ws.x - brick.half_size().x);
+            max_x = max_x.max(brick.origin_ws.x + brick.half_size().x);
+        }
+        assert!(
+            min_x <= -12.5 + 1e-3 && max_x >= 12.5 - 1e-3,
+            "cover {min_x}..{max_x}"
+        );
+        // A point inside the far end of the box samples negative in its tile.
+        let p = redox_math::Vec3::new(9.0, 0.0, 0.0);
+        let tile = bricks
+            .iter()
+            .find(|b| b.contains(p))
+            .expect("covering tile");
+        assert!(tile.sample_world(p) < 0.0);
+        let outside = redox_math::Vec3::new(9.0, 3.0, 0.0);
+        let tile = bricks
+            .iter()
+            .find(|b| b.contains(outside))
+            .expect("covering tile");
+        assert!(tile.sample_world(outside) > 0.0);
     }
 
     #[test]

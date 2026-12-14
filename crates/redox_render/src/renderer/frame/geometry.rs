@@ -89,7 +89,14 @@ impl Renderer {
     pub(super) fn pass_forward(&mut self, f: &mut FrameState<'_>) {
         f.touch("hdr_color");
         f.touch("depth");
+        f.touch("taa_velocity");
+        f.touch("diffuse");
+        f.touch("reactive");
         f.touch_scene_reads();
+        // The MRT layout always attaches the reactive mask (spec F3-04): allocate once.
+        if self.reactive_view.is_none() {
+            self.ensure_reactive_texture();
+        }
         let objects = f.objects;
         // Procedural sky: sky-view LUT (and IBL cube when the sun moved) before the pass.
         self.prepare_procedural_sky(&mut f.encoder, f.cam_eye);
@@ -101,22 +108,42 @@ impl Renderer {
             self.debug_lines_pass
                 .upload_lines(&self.queue, &debug_lines);
         }
+        if self.forward_gpu_cull {
+            let vp = Mat4::from_cols_array_2d(&self.camera_uniform.view_proj);
+            self.forward_cull.record(
+                encoder,
+                &self.device,
+                &self.queue,
+                &vp,
+                objects.len() as u32,
+                true,
+            );
+        }
+        // Skybox first in its own single-target pass (its pipeline has one output);
+        // opaque geometry then renders as MRT (colour + motion vectors, spec F2-05).
+        // Debug lines draw in the MRT pass (two-target pipeline since F2-05).
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forward_pass_hdr"),
-                color_attachments: &[Some(Self::hdr_color_attachment(
-                    &self.hdr_view,
-                    &self.hdr_msaa_view,
-                    msaa_sample_count,
-                    wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.05,
-                        g: 0.05,
-                        b: 0.08,
-                        a: 1.0,
-                    }),
-                    hdr_resolve_pass,
-                    HdrGeometryResolvePass::Forward,
-                ))],
+            let sky_view = if msaa_sample_count > 1 {
+                &self.hdr_msaa_view
+            } else {
+                &self.hdr_view
+            };
+            let mut sky_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("forward_pass_skybox"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: sky_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.05,
+                            g: 0.05,
+                            b: 0.08,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
                 depth_stencil_attachment: Some(
                     self.geometry_depth_attachment(wgpu::LoadOp::Clear(1.0)),
                 ),
@@ -131,10 +158,63 @@ impl Renderer {
             if let Some(sb) = &self.skybox_pass
                 && (sb.sky.is_some() || !self.ibl_resource.is_dummy())
             {
-                sb.draw(&mut render_pass);
+                sb.draw(&mut sky_pass);
             }
+        }
+        if self.velocity_in_forward {
+            // Camera-motion prelude: sky/background pixels keep fullscreen velocity,
+            // geometry pixels are overwritten by the MRT pass below (spec F2-05).
+            self.record_fullscreen_velocity(encoder, f.jittered_vp);
+        }
+        {
+            let vel_load = if self.velocity_in_forward {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                })
+            };
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("forward_pass_hdr"),
+                color_attachments: &[
+                    Some(Self::hdr_color_attachment(
+                        &self.hdr_view,
+                        &self.hdr_msaa_view,
+                        msaa_sample_count,
+                        wgpu::LoadOp::Load,
+                        hdr_resolve_pass,
+                        HdrGeometryResolvePass::Forward,
+                    )),
+                    Some(self.velocity_color_attachment(
+                        vel_load,
+                        hdr_resolve_pass,
+                        HdrGeometryResolvePass::Forward,
+                    )),
+                    Some(self.diffuse_color_attachment(
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        hdr_resolve_pass,
+                        HdrGeometryResolvePass::Forward,
+                    )),
+                    Some(self.reactive_color_attachment(
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        hdr_resolve_pass,
+                        HdrGeometryResolvePass::Forward,
+                    )),
+                ],
+                depth_stencil_attachment: Some(self.geometry_depth_attachment(wgpu::LoadOp::Load)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
-            self.record_draw(&mut render_pass, objects, &self.main_vis_scratch);
+            if self.forward_gpu_cull {
+                self.record_draw_gpu(&mut render_pass);
+            } else {
+                self.record_draw(&mut render_pass, objects, &self.main_vis_scratch);
+            }
             if !debug_lines.is_empty() {
                 self.debug_lines_pass
                     .draw(&self.camera_bind_group, &mut render_pass);
@@ -229,6 +309,9 @@ impl Renderer {
     pub(super) fn pass_transparent(&mut self, f: &mut FrameState<'_>) {
         f.touch("hdr_color");
         f.touch("depth");
+        f.touch("taa_velocity");
+        f.touch("diffuse");
+        f.touch("reactive");
         f.touch_scene_reads();
         let objects = f.objects;
         let encoder = &mut f.encoder;
@@ -239,14 +322,40 @@ impl Renderer {
             let mut transparent_render_pass =
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("transparent_pass"),
-                    color_attachments: &[Some(Self::hdr_color_attachment(
-                        &self.hdr_view,
-                        &self.hdr_msaa_view,
-                        msaa_sample_count,
-                        wgpu::LoadOp::Load,
-                        hdr_resolve_pass,
-                        HdrGeometryResolvePass::Transparent,
-                    ))],
+                    color_attachments: &[
+                        Some(Self::hdr_color_attachment(
+                            &self.hdr_view,
+                            &self.hdr_msaa_view,
+                            msaa_sample_count,
+                            wgpu::LoadOp::Load,
+                            hdr_resolve_pass,
+                            HdrGeometryResolvePass::Transparent,
+                        )),
+                        Some(self.velocity_color_attachment(
+                            if self.velocity_in_forward {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 1.0,
+                                })
+                            },
+                            hdr_resolve_pass,
+                            HdrGeometryResolvePass::Transparent,
+                        )),
+                        Some(self.diffuse_color_attachment(
+                            wgpu::LoadOp::Load,
+                            hdr_resolve_pass,
+                            HdrGeometryResolvePass::Transparent,
+                        )),
+                        Some(self.reactive_color_attachment(
+                            wgpu::LoadOp::Load,
+                            hdr_resolve_pass,
+                            HdrGeometryResolvePass::Transparent,
+                        )),
+                    ],
                     depth_stencil_attachment: Some(
                         self.geometry_depth_attachment(wgpu::LoadOp::Load),
                     ),
@@ -271,33 +380,37 @@ impl Renderer {
         // The resolve and the particle draw both use the HDR view and the depth view.
         f.touch("hdr_color");
         f.touch("depth");
+        f.touch("reactive");
         let encoder = &mut f.encoder;
         if self.aa_sharp && self.msaa_sample_count > 1 {
             self.msaa_resolve_pass
                 .record(encoder, &self.msaa_resolve_bg, &self.hdr_view);
+            // SmartResolve owns the HDR resolve, so the transparent pass could not
+            // resolve the reactive mask (spec F3-04): resolve it here with an empty
+            // pass (same trick as the scene-copy resolve), before particles add theirs.
+            if let Some(reactive) = &self.reactive_view {
+                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("reactive_msaa_resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
+                        view: &self.reactive_msaa_view,
+                        resolve_target: Some(reactive),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
         }
 
         // ── 5d. GPU particles (billboards + reactive mask) ─────────────────
-        if self.reactive_view.is_some()
-            && let Some(reactive) = &self.reactive_view
-        {
-            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("reactive_clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
-                    view: reactive,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        // The reactive mask is cleared by the forward MRT attachment (spec F3-04);
+        // glass marks from the transparent pass survive into particles/TAA.
         if let Some(ps) = &self.particle_system
             && (ps.last_alive_count > 0 || ps.gpu_sim_enabled)
         {

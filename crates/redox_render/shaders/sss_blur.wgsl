@@ -1,8 +1,9 @@
-// Screen-space subsurface blur (MAT-05 step 3): one separable pass of the HDR colour, only on
-// pixels the normal prepass marked as subsurface (`surface.b`), with weights per colour channel
-// (red scatters furthest) and a depth test so the blur does not cross silhouettes.
+// Screen-space subsurface blur (MAT-05 step 3, diffuse split by F3-04): one separable
+// pass over the diffuse-only target, only on pixels the normal prepass marked as
+// subsurface (`surface.b`), composited back as `colour - diffuse + blurred_diffuse`
+// so specular highlights stay sharp. The per-material radius scale rides in the
+// diffuse alpha (`radius_mm / 8` from the material's subsurface profile).
 // Runs twice per frame, horizontally then vertically. Mirrors `src/post/sss.rs`.
-// v1 simplification: the whole colour of the pixel is blurred, not only its diffuse part.
 
 struct SssUniform {
     direction       : vec2<f32>,
@@ -21,8 +22,9 @@ const MAX_RADIUS_PX : f32 = 24.0;
 @group(0) @binding(0) var t_color   : texture_2d<f32>;
 @group(0) @binding(1) var t_normal  : texture_2d<f32>;
 @group(0) @binding(2) var t_surface : texture_2d<f32>;
-@group(0) @binding(3) var s_linear  : sampler;
-@group(0) @binding(4) var<uniform>   sss : SssUniform;
+@group(0) @binding(3) var t_diffuse : texture_2d<f32>;
+@group(0) @binding(4) var s_linear  : sampler;
+@group(0) @binding(5) var<uniform>   sss : SssUniform;
 
 struct VsOut {
     @builtin(position) clip_pos : vec4<f32>,
@@ -53,16 +55,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (surface.b < 0.5) {
         return centre;
     }
+    let centre_diffuse = load_px(t_diffuse, in.uv);
     let depth_c = load_px(t_normal, in.uv).a * NORMAL_DEPTH_RANGE;
-    // World radius -> pixels at this depth.
+    // World radius -> pixels at this depth, scaled by the material profile (F3-04).
+    // The minimum of 1px keeps the default 8mm radius visible at test/demo distances.
+    let radius_scale = select(1.0, centre_diffuse.a, centre_diffuse.a > 0.001);
     let radius_px = clamp(
-        sss.radius_m * sss.screen.y * sss.proj_y * 0.5 / max(depth_c, 0.05),
-        0.0,
+        sss.radius_m * radius_scale * sss.screen.y * sss.proj_y * 0.5 / max(depth_c, 0.05),
+        1.0,
         MAX_RADIUS_PX,
     );
-    if (radius_px < 0.5) {
-        return centre;
-    }
     let texel = 1.0 / sss.screen;
     var acc = vec3<f32>(0.0);
     var wsum = vec3<f32>(0.0);
@@ -76,9 +78,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         let sigma = max(sss.profile.xyz, vec3<f32>(0.05));
         let w = exp(-(t * t) * 0.5 / (sigma * sigma));
-        acc = acc + textureSampleLevel(t_color, s_linear, uv, 0.0).rgb * w;
+        acc = acc + load_px(t_diffuse, uv).rgb * w;
         wsum = wsum + w;
     }
-    let blurred = select(centre.rgb, acc / max(wsum, vec3<f32>(1.0e-5)), wsum.x > 0.0);
-    return vec4<f32>(blurred, centre.a);
+    let blurred = select(centre_diffuse.rgb, acc / max(wsum, vec3<f32>(1.0e-5)), wsum.x > 0.0);
+    return vec4<f32>(centre.rgb - centre_diffuse.rgb + blurred, centre.a);
 }

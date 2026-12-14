@@ -42,6 +42,10 @@ impl Renderer {
         self.hdr_texture = ht;
         self.hdr_view = hv;
         self.hdr_sampler = hs;
+        let (dft, dfv, _) =
+            create_hdr_texture(&self.device, self.internal_width, self.internal_height);
+        self.diffuse_texture = dft;
+        self.diffuse_view = dfv;
 
         if self.msaa_sample_count > 1 {
             let (mt, mv) = create_hdr_msaa_texture(
@@ -60,6 +64,30 @@ impl Renderer {
             );
             self.depth_msaa_texture = dmt;
             self.depth_msaa_view = dmv;
+            let (vt, vv) = create_hdr_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.velocity_msaa_texture = vt;
+            self.velocity_msaa_view = vv;
+            let (dmt2, dmv2) = create_hdr_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.diffuse_msaa_texture = dmt2;
+            self.diffuse_msaa_view = dmv2;
+            let (rmt, rmv) = create_reactive_msaa_texture(
+                &self.device,
+                self.internal_width,
+                self.internal_height,
+                self.msaa_sample_count,
+            );
+            self.reactive_msaa_texture = rmt;
+            self.reactive_msaa_view = rmv;
             self.msaa_resolve_bg = self
                 .msaa_resolve_pass
                 .create_bind_group(&self.device, &self.hdr_msaa_view);
@@ -351,6 +379,7 @@ impl Renderer {
                 depth_view: &self.depth_view,
                 normal_view: &self.normal_view,
                 surface_view: &self.material_surface_view,
+                diffuse_view: &self.diffuse_view,
                 reflect_view: self.gi_reflect.view(),
                 bloom_view: &self.bloom_mip_views[0],
                 tone_pipeline: &self.tone_mapping_pipeline,

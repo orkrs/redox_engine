@@ -141,7 +141,7 @@ fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[test]
-fn a_dag_asset_enables_traversal() {
+fn a_dag_asset_does_not_enable_traversal() {
     let _guard = lock();
     let Some(adapter) = common::adapter() else {
         return;
@@ -156,7 +156,8 @@ fn a_dag_asset_enables_traversal() {
     let asset = build_vg_dag_asset(&mesh, &DagParams::default(), material as u32).expect("dag");
     let vg = renderer.vg_system.as_mut().expect("vg");
     assert!(vg.register_dag_asset(asset, &renderer.queue).is_some());
-    assert!(vg.config.dag_traverse);
+    // Registration alone must not enable the GPU traversal pass (spec F1-04).
+    assert!(!vg.config.dag_traverse);
 }
 
 #[test]
@@ -355,4 +356,105 @@ fn dag_bench_thousand_spheres() {
     if let Some(vg) = renderer.vg_system.as_ref() {
         eprintln!("vg gpu bytes (capacity): {}", vg.gpu_bytes());
     }
+}
+
+/// Streaming registration (spec F3-01 step 4): a multi-page `.rvg` sphere paints the
+/// same centre pixel as the fully resident DAG path once its pages stream in, and the
+/// page-in counter proves on-demand loads happened beyond the resident set.
+#[test]
+fn a_streamed_asset_paints_like_the_resident_one() {
+    // No lock here: frame_with locks internally (std Mutex is not reentrant).
+    let Some(adapter) = common::adapter() else {
+        eprintln!("no GPU adapter, skipping");
+        return;
+    };
+    let render_streamed = |frames: u32| -> Option<(Vec<u8>, u64, usize, u32)> {
+        let mut renderer = common::renderer(&adapter, SIZE)?;
+        let material = renderer.add_material(Material::solid(Vec3::new(0.8, 0.3, 0.2)));
+        renderer.init_virtual_geometry(VGConfig {
+            dag_traverse: true,
+            ..VGConfig::default()
+        });
+        let mesh = create_sphere(1.0, 48);
+        let bytes = redox_render::virtual_geometry::rvg::build_rvg_bytes(
+            &mesh,
+            &DagParams::default(),
+            material as u32,
+            65536,
+        )
+        .expect("rvg bytes");
+        let index = redox_render::virtual_geometry::rvg::read_index(&bytes).expect("rvg index");
+        let (pages, resident) = (index.page_count(), index.resident_page_count);
+        if pages < 2 {
+            return None;
+        }
+        let transform = Mat4::from_translation(Vec3::ZERO).to_cols_array_2d();
+        let (id, _stats_snapshot) = {
+            let vg = renderer.vg_system.as_mut().expect("vg");
+            let id = vg
+                .register_dag_asset_streaming(bytes, &renderer.queue, 4)
+                .expect("register streaming");
+            vg.spawn_dag_instance(id, transform).expect("spawn");
+            (id, vg.streaming_stats())
+        };
+        let _ = id;
+        let target = target(&renderer);
+        let camera = Camera::new(0.9, 1.0, 0.1, 200.0);
+        let lights = LightScene::new(DirectionalLight::new(
+            Vec3::new(0.3, -0.6, -1.0),
+            Vec3::ONE,
+            3.0,
+        ));
+        let mut last = Vec::new();
+        for _ in 0..frames {
+            renderer
+                .camera_uniform
+                .update(&camera, Vec3::new(0.0, 0.0, 6.0), Quat::IDENTITY);
+            renderer.update_camera_buffer();
+            let frame = FrameView::new(&camera, &[], &lights);
+            renderer
+                .render_frame_view(&frame, &target.view)
+                .expect("frame");
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+            last = read_texture_ktx2(&renderer.device, &renderer.queue, &target.texture, false)
+                .expect("readback")
+                .levels
+                .swap_remove(0);
+        }
+        let vg = renderer.vg_system.as_ref().expect("vg");
+        Some((
+            last,
+            vg.streaming_stats().0,
+            vg.streaming_resident_pages(),
+            resident as u32,
+        ))
+    };
+
+    let Some(reference) = frame_with(Some(Vec3::ZERO), Path::DagOn) else {
+        return;
+    };
+    let streamed_result = {
+        let _guard = lock();
+        render_streamed(40)
+    };
+    let Some((streamed, pages_in, resident_now, resident_pages)) = streamed_result else {
+        eprintln!("streaming asset had <2 pages, skipping");
+        return;
+    };
+    assert!(
+        pages_in > u64::from(resident_pages),
+        "on-demand page loads must exceed the resident set: in={pages_in} resident={resident_pages}"
+    );
+    assert!(resident_now <= 4, "pool bound exceeded: {resident_now}");
+    let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+    let diff = (0..3)
+        .map(|c| (streamed[at + c] as i32 - reference[at + c] as i32).abs())
+        .max()
+        .unwrap_or(255);
+    assert!(
+        diff <= 40,
+        "streamed centre pixel differs from resident path by {diff}/255: streamed {:?} reference {:?}",
+        &streamed[at..at + 3],
+        &reference[at..at + 3]
+    );
 }

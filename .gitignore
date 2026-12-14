@@ -1,6 +1,6 @@
 # Rust Build Artifacts
 target/
-Cargo.lock
+# Cargo.lock is tracked (reproducible builds, spec F0-04)
 **/*.rlib
 **/*.so
 **/*.dylib

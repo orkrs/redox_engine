@@ -44,6 +44,9 @@ const DISPATCH_STRIDE: u64 = 12;
 /// Bytes of one [`DagClusterGpu`].
 const CLUSTER_BYTES: u64 = std::mem::size_of::<DagClusterGpu>() as u64;
 
+/// Upper bound of streamed pages across all streaming assets (spec F3-01 step 4).
+pub const MAX_STREAM_PAGES: u32 = 8192;
+
 /// GPU mirror of one placed DAG instance (112 bytes, `DagInstanceGpu` in WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -155,6 +158,8 @@ impl DagSceneData {
                 let mut gpu = DagClusterGpu::from_cluster(c, child_base + first, count);
                 gpu.index_offset += index_base;
                 gpu._pad[0] = u32::from(group_leader.get(&c.group) == Some(&i));
+                gpu._pad[1] = vertex_base;
+                gpu._pad[2] = u32::MAX;
                 out.clusters.push(gpu);
                 out.max_level = out.max_level.max(c.level);
                 if c.parent_error == f32::INFINITY {
@@ -237,6 +242,11 @@ pub struct DagTraversal {
     child_ids: wgpu::Buffer,
     count_staging: wgpu::Buffer,
     count_pending: bool,
+    /// Streamed-page residency flags and GPU request counters (spec F3-01 step 4).
+    page_resident: wgpu::Buffer,
+    page_requests: wgpu::Buffer,
+    request_staging: wgpu::Buffer,
+    request_pending: bool,
     queue_capacity: u32,
     max_instances: u32,
     max_clusters: u32,
@@ -286,6 +296,8 @@ impl DagTraversal {
                     count: None,
                 },
                 storage_rw_entry(11),
+                storage_read_entry(14),
+                storage_rw_entry(15),
             ],
         });
         let bgl_prepare = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -396,12 +408,63 @@ impl DagTraversal {
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             ),
             count_pending: false,
+            page_resident: create_buffer(
+                device,
+                "vg_dag_page_resident",
+                MAX_STREAM_PAGES as u64 * 4,
+                storage,
+            ),
+            page_requests: create_buffer(
+                device,
+                "vg_dag_page_requests",
+                MAX_STREAM_PAGES as u64 * 4,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            ),
+            request_staging: create_buffer(
+                device,
+                "vg_dag_page_request_staging",
+                MAX_STREAM_PAGES as u64 * 4,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ),
+            request_pending: false,
             queue_capacity,
             max_instances,
             max_clusters,
             max_child_ids,
             scene: None,
         }
+    }
+
+    /// Recreates the three traversal pipelines from the current shader source,
+    /// preserving all buffers and the uploaded hierarchy (hot-reload, spec F2-10).
+    pub fn rebuild_pipelines(&mut self, device: &wgpu::Device) {
+        let shader = create_shader_module(device, "vg_dag_traverse_shader", VG_DAG_TRAVERSE_WGSL);
+        let traverse_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vg_dag_traverse_layout"),
+            bind_group_layouts: &[Some(&self.bgl_traverse)],
+            immediate_size: 0,
+        });
+        self.traverse =
+            create_pipeline(device, &shader, &traverse_layout, "main", "vg_dag_traverse");
+        self.retest = create_pipeline(
+            device,
+            &shader,
+            &traverse_layout,
+            "retest_rejects",
+            "vg_dag_retest",
+        );
+        let prepare_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vg_dag_prepare_layout"),
+            bind_group_layouts: &[Some(&self.bgl_prepare)],
+            immediate_size: 0,
+        });
+        self.prepare = create_pipeline(
+            device,
+            &shader,
+            &prepare_layout,
+            "prepare_args",
+            "vg_dag_prepare",
+        );
     }
 
     /// Uploads the static hierarchy of `dags`; instances refer to them by index.
@@ -508,7 +571,9 @@ impl DagTraversal {
             self.dispatch_prepare(encoder, &prepare_bg);
         }
         self.copy_command_count(encoder);
+        self.copy_page_requests(encoder);
         self.count_pending = true;
+        self.request_pending = true;
         passes
     }
 
@@ -539,7 +604,9 @@ impl DagTraversal {
             pass.dispatch_workgroups(self.queue_capacity.div_ceil(64), 1, 1);
         }
         self.copy_command_count(encoder);
+        self.copy_page_requests(encoder);
         self.count_pending = true;
+        self.request_pending = true;
     }
 
     /// Reads the draw-command count written by the last recorded frame, one frame late, as the
@@ -656,6 +723,81 @@ impl DagTraversal {
         );
     }
 
+    fn copy_page_requests(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_buffer_to_buffer(
+            &self.page_requests,
+            0,
+            &self.request_staging,
+            0,
+            MAX_STREAM_PAGES as u64 * 4,
+        );
+    }
+
+    /// Reads the page-request counters written by the last recorded frame (one frame
+    /// late, like the draw count). Returns per-page request counts, or `None` when no
+    /// copy is pending.
+    pub fn poll_page_requests(&mut self, device: &wgpu::Device) -> Option<Vec<u32>> {
+        if !self.request_pending {
+            return None;
+        }
+        let slice = self.request_staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = matches!(rx.try_recv(), Ok(Ok(())));
+        let counts = if mapped {
+            slice.get_mapped_range().ok().map(|data| {
+                data.chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+                    .collect()
+            })
+        } else {
+            None
+        };
+        self.request_staging.unmap();
+        self.request_pending = false;
+        counts
+    }
+
+    /// Marks a streamed page resident or not in the traversal's residency table.
+    pub fn set_page_resident(&self, queue: &wgpu::Queue, page: u32, resident: bool) {
+        queue.write_buffer(
+            &self.page_resident,
+            u64::from(page) * 4,
+            &u32::from(resident).to_le_bytes(),
+        );
+    }
+
+    /// Zeroes one page's request counter after the CPU loader consumed it.
+    pub fn clear_page_request(&self, queue: &wgpu::Queue, page: u32) {
+        queue.write_buffer(
+            &self.page_requests,
+            u64::from(page) * 4,
+            &0u32.to_le_bytes(),
+        );
+    }
+
+    /// The uploaded cluster records (for streaming rewrites, spec F3-01).
+    pub fn scene_clusters(&self) -> &[DagClusterGpu] {
+        self.scene.as_ref().map_or(&[], |s| &s.clusters)
+    }
+
+    /// Rewrites cluster records starting at global cluster `first` (streaming page-in).
+    pub fn write_cluster_records(
+        &self,
+        queue: &wgpu::Queue,
+        first: u32,
+        records: &[DagClusterGpu],
+    ) {
+        queue.write_buffer(
+            &self.clusters,
+            u64::from(first) * CLUSTER_BYTES,
+            bytemuck::cast_slice(records),
+        );
+    }
+
     fn dispatch_prepare(&self, encoder: &mut wgpu::CommandEncoder, bind_group: &wgpu::BindGroup) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("vg_dag_prepare_args"),
@@ -752,6 +894,14 @@ impl DagTraversal {
                 wgpu::BindGroupEntry {
                     binding: 11,
                     resource: self.rejects.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: self.page_resident.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: self.page_requests.as_entire_binding(),
                 },
             ],
         })

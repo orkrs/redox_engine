@@ -86,9 +86,9 @@ fn face_uniform(
 impl Renderer {
     /// Captures the scene around the probe in `slot` into the probe array.
     ///
-    /// Renders the six faces (sky and objects, post effects as the renderer applies them to
-    /// the frame), prefilters the cube and copies it into the slot. Call again after the
-    /// scene changes.
+    /// Renders the six faces (sky and objects) in linear HDR (`Rgba16Float`, no tone
+    /// mapping/bloom/TAA — spec F3-08), prefilters the cube and copies it into the slot.
+    /// Call again after the scene changes.
     ///
     /// Side effects: the capture leaves the renderer as it found it, so the next frame equals
     /// the frame of a run without the capture. The faces go through the frame path, so the
@@ -97,11 +97,9 @@ impl Renderer {
     /// VSM clipmap, page feedback and object motion, which are not updated at all while the
     /// faces render). See `renderer::capture_state`.
     ///
-    /// Known limitation: the faces go through the normal tone-mapped path, so the capture is
-    /// LDR in the surface format, not HDR; very bright sky or lights clip in reflections.
-    /// Moving the target to `Rgba16Float` is not local: the post chain (tone mapping, bloom,
-    /// TAA resolve) writes into the surface format, so faces would need a linear-HDR output
-    /// path first. Probes are not sampled while capturing.
+    /// HDR output (F3-08): while capturing, the post chain is replaced by a linear copy
+    /// of the HDR scene buffer into the `Rgba16Float` faces, so bright sources are not
+    /// clipped. Probes are not sampled while capturing.
     pub fn capture_reflection_probe(
         &mut self,
         slot: usize,
@@ -137,7 +135,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Cube texture the six faces are rendered into, in the surface format.
+    /// Cube texture the six faces are rendered into, linear HDR (spec F3-08).
     fn create_probe_capture_target(&self) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reflection_probe_capture"),
@@ -149,7 +147,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.surface_format(),
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })

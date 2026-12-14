@@ -47,13 +47,25 @@ impl PagePool {
     /// Returns `(slot, evicted_page)`. Returns `None` when every slot is in use
     /// in this frame. An already resident page is simply touched.
     pub fn allocate(&mut self, page: u32, frame: u64) -> Option<(u32, Option<u32>)> {
+        self.allocate_holding(page, frame, 0)
+    }
+
+    /// Like [`Self::allocate`], but pages used within the last `hold_frames` frames
+    /// are not evictable either (spec F3-01: USED bits arrive a frame late, so a
+    /// hold window prevents eviction thrash while the camera oscillates).
+    pub fn allocate_holding(
+        &mut self,
+        page: u32,
+        frame: u64,
+        hold_frames: u64,
+    ) -> Option<(u32, Option<u32>)> {
         if let Some(slot) = self.touch(page, frame) {
             return Some((slot, None));
         }
         let (slot, evicted) = match self.slots.iter().position(Option::is_none) {
             Some(free) => (free, None),
             None => {
-                let (victim_slot, victim_page) = self.least_recently_used(frame)?;
+                let (victim_slot, victim_page) = self.least_recently_used(frame, hold_frames)?;
                 (victim_slot, Some(victim_page))
             }
         };
@@ -79,14 +91,18 @@ impl PagePool {
     }
 
     /// Slot and page of the occupied slot with the smallest `last_used` among
-    /// those not used in `frame`. Ties go to the lower slot index.
-    fn least_recently_used(&self, frame: u64) -> Option<(usize, u32)> {
+    /// those idle for longer than `hold_frames`. Ties go to the lower slot index.
+    fn least_recently_used(&self, frame: u64, hold_frames: u64) -> Option<(usize, u32)> {
         self.slots
             .iter()
             .enumerate()
             .filter_map(|(slot, entry)| {
                 let entry = entry.as_ref()?;
-                (entry.last_used < frame).then_some((slot, entry.last_used, entry.page))
+                (frame.saturating_sub(entry.last_used) > hold_frames).then_some((
+                    slot,
+                    entry.last_used,
+                    entry.page,
+                ))
             })
             .min_by_key(|&(slot, last_used, _)| (last_used, slot))
             .map(|(slot, _, page)| (slot, page))

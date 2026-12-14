@@ -95,6 +95,9 @@ pub struct DagClusterGpu {
     pub child_count: u32,
     /// Padding to 96 bytes. `_pad[0]` is 1 for the first cluster of its group (the only one that
     /// queues the group's children during traversal, set by `DagSceneData::concat`).
+    /// `_pad[1]` is the per-cluster vertex base in the global vertex buffer (streaming
+    /// pages rewrite it on page-in, spec F3-01). `_pad[2]` is the global streamed-page id
+    /// or `u32::MAX` when always resident.
     pub _pad: [u32; 4],
 }
 

@@ -274,7 +274,10 @@ pub fn load(
                 })
                 .collect();
 
-            let masked = material.alpha_mode() != gltf::material::AlphaMode::Opaque;
+            // Back faces for masked AND double-sided glTF materials (MAT-08): this example
+            // reads glTF directly, so it cannot rely on the asset loader's duplication.
+            let masked = material.alpha_mode() != gltf::material::AlphaMode::Opaque
+                || material.double_sided();
             if masked {
                 let base = vertices.len() as u32;
                 let back: Vec<Vertex> = vertices

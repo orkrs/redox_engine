@@ -112,6 +112,55 @@ fn transmittance_lut_matches_the_cpu_reference() {
 }
 
 #[test]
+fn rebaked_luts_still_match_the_cpu_reference() {
+    let _g = lock();
+    let Some((device, queue, mut sky)) = sky_setup() else {
+        return;
+    };
+    assert_eq!(sky.transmittance_bakes(), 1, "creation bake counts as one");
+    assert_eq!(sky.multiscatter_bakes(), 1, "creation bake counts as one");
+
+    sky.rebake_luts(&device, &queue, false, true);
+    assert_eq!(
+        sky.transmittance_bakes(),
+        1,
+        "selective bake leaves transmittance"
+    );
+    assert_eq!(sky.multiscatter_bakes(), 2);
+
+    sky.rebake_luts(&device, &queue, true, false);
+    assert_eq!(sky.transmittance_bakes(), 2);
+    assert_eq!(
+        sky.multiscatter_bakes(),
+        3,
+        "a transmittance bake forces the multiscatter that samples it"
+    );
+
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let (w, h) = TRANSMITTANCE_SIZE;
+    let px = read_rgba16(&device, &queue, sky.transmittance_lut());
+    let params = *sky.params();
+    let mut worst = 0.0f32;
+    for k in 0..32u32 {
+        let x = (k * 53 + 7) % w;
+        let y = (k * 29 + 3) % h;
+        let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+        let (r, mu) = transmittance_uv_to_rmu(&params, uv);
+        let cpu = transmittance_reference(&params, r - params.planet_radius_km, mu);
+        let gpu = texel(&px, w, x, y);
+        for c in 0..3 {
+            if cpu[c] > 1e-4 {
+                worst = worst.max((gpu[c] - cpu[c]).abs() / cpu[c]);
+            }
+        }
+    }
+    assert!(
+        worst < 0.02,
+        "rebaked transmittance LUT error {worst} exceeds 2 %"
+    );
+}
+
+#[test]
 fn transmittance_is_one_at_zero_distance() {
     let _g = lock();
     let Some((device, queue, sky)) = sky_setup() else {

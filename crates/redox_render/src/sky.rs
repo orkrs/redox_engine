@@ -316,6 +316,95 @@ pub struct SkyAtmosphere {
     pass_bind_group: wgpu::BindGroup,
     cube_sun_dir: Option<[f32; 3]>,
     cube_builds: u32,
+    transmittance_bakes: u32,
+    multiscatter_bakes: u32,
+}
+
+/// Re-bakes (in one ordered submission) the LUTs that do not depend on the sun or the
+/// camera, from the current shader sources. The textures stay in place, so every bind
+/// group holding their views remains valid; multiscatter always follows transmittance
+/// because it samples it.
+fn bake_luts(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    uniform: &wgpu::Buffer,
+    luts: &Luts,
+    transmittance: bool,
+    multiscatter: bool,
+) {
+    if !transmittance && !multiscatter {
+        return;
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("sky_bake_encoder"),
+    });
+    if transmittance {
+        let pipeline = compute_pipeline(
+            device,
+            "sky_transmittance_pipeline",
+            &wgsl(&[SKY_COMMON_WGSL, SKY_TRANSMITTANCE_WGSL]),
+            "transmittance",
+        );
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky_transmittance_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&luts.transmittance_view),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sky_transmittance_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(TRANSMITTANCE_SIZE.0 / 8, TRANSMITTANCE_SIZE.1 / 8, 1);
+    }
+    if multiscatter {
+        let pipeline = compute_pipeline(
+            device,
+            "sky_multiscatter_pipeline",
+            &wgsl(&[SKY_COMMON_WGSL, SKY_LOOKUP_WGSL, SKY_MULTISCATTER_WGSL]),
+            "multiscatter",
+        );
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky_multiscatter_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&luts.transmittance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&luts.lut_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&luts.multiscatter_view),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sky_multiscatter_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(MULTISCATTER_SIZE / 8, MULTISCATTER_SIZE / 8, 1);
+    }
+    queue.submit(Some(encoder.finish()));
 }
 
 impl SkyAtmosphere {
@@ -368,18 +457,19 @@ impl SkyAtmosphere {
             ..Default::default()
         });
 
-        let transmittance_pipeline = compute_pipeline(
-            device,
-            "sky_transmittance_pipeline",
-            &wgsl(&[SKY_COMMON_WGSL, SKY_TRANSMITTANCE_WGSL]),
-            "transmittance",
-        );
-        let multiscatter_pipeline = compute_pipeline(
-            device,
-            "sky_multiscatter_pipeline",
-            &wgsl(&[SKY_COMMON_WGSL, SKY_LOOKUP_WGSL, SKY_MULTISCATTER_WGSL]),
-            "multiscatter",
-        );
+        let luts = Luts {
+            transmittance,
+            transmittance_view,
+            multiscatter,
+            multiscatter_view,
+            sky_view,
+            sky_view_view,
+            lut_sampler,
+            sky_sampler,
+        };
+
+        bake_luts(device, queue, &uniform, &luts, true, true);
+
         let sky_view_pipeline = compute_pipeline(
             device,
             "sky_view_pipeline",
@@ -393,66 +483,6 @@ impl SkyAtmosphere {
             "sky_cube",
         );
 
-        // One-off bake of the LUTs that do not depend on the sun or the camera.
-        let transmittance_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky_transmittance_bg"),
-            layout: &transmittance_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&transmittance_view),
-                },
-            ],
-        });
-        let multiscatter_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky_multiscatter_bg"),
-            layout: &multiscatter_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&transmittance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&lut_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&multiscatter_view),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sky_bake_encoder"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sky_transmittance_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&transmittance_pipeline);
-            pass.set_bind_group(0, &transmittance_bg, &[]);
-            pass.dispatch_workgroups(TRANSMITTANCE_SIZE.0 / 8, TRANSMITTANCE_SIZE.1 / 8, 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sky_multiscatter_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&multiscatter_pipeline);
-            pass.set_bind_group(0, &multiscatter_bg, &[]);
-            pass.dispatch_workgroups(MULTISCATTER_SIZE / 8, MULTISCATTER_SIZE / 8, 1);
-        }
-        queue.submit(Some(encoder.finish()));
-
         let sky_view_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky_view_bg"),
             layout: &sky_view_pipeline.get_bind_group_layout(0),
@@ -463,33 +493,23 @@ impl SkyAtmosphere {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&transmittance_view),
+                    resource: wgpu::BindingResource::TextureView(&luts.transmittance_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&lut_sampler),
+                    resource: wgpu::BindingResource::Sampler(&luts.lut_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&multiscatter_view),
+                    resource: wgpu::BindingResource::TextureView(&luts.multiscatter_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&sky_view_view),
+                    resource: wgpu::BindingResource::TextureView(&luts.sky_view_view),
                 },
             ],
         });
 
-        let luts = Luts {
-            transmittance,
-            transmittance_view,
-            multiscatter,
-            multiscatter_view,
-            sky_view,
-            sky_view_view,
-            lut_sampler,
-            sky_sampler,
-        };
         let (pass_pipeline, pass_bind_group) = build_pass(
             device,
             camera_buffer,
@@ -510,6 +530,8 @@ impl SkyAtmosphere {
             pass_bind_group,
             cube_sun_dir: None,
             cube_builds: 0,
+            transmittance_bakes: 1,
+            multiscatter_bakes: 1,
         }
     }
 
@@ -532,6 +554,67 @@ impl SkyAtmosphere {
         );
         self.pass_pipeline = pipeline;
         self.pass_bind_group = bind_group;
+    }
+
+    /// Recreates the sky-view and sky-cube compute pipelines from the current shader
+    /// sources (hot-reload, spec F2-10). LUT textures are kept; the IBL cube is
+    /// forced to rebuild with the new cube pipeline on its next refresh.
+    pub fn rebuild_view_cube_pipelines(&mut self, device: &wgpu::Device) {
+        self.sky_view_pipeline = compute_pipeline(
+            device,
+            "sky_view_pipeline",
+            &wgsl(&[SKY_COMMON_WGSL, SKY_LOOKUP_WGSL, SKY_VIEW_WGSL]),
+            "sky_view",
+        );
+        self.sky_cube_pipeline = compute_pipeline(
+            device,
+            "sky_cube_pipeline",
+            &wgsl(&[SKY_COMMON_WGSL, SKY_LOOKUP_WGSL, SKY_CUBE_WGSL]),
+            "sky_cube",
+        );
+        self.cube_sun_dir = None;
+    }
+
+    /// Re-bakes the selected one-off LUTs from the current shader sources (hot-reload of
+    /// `sky_transmittance` / `sky_multiscatter` / `sky_common` / `sky_lookup`, spec F2-10).
+    /// A baked transmittance always forces a multiscatter re-bake because the latter
+    /// samples the former. The IBL cube is invalidated so the next refresh regenerates it
+    /// from the fresh LUTs.
+    pub fn rebake_luts(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        transmittance: bool,
+        multiscatter: bool,
+    ) {
+        let multiscatter = multiscatter || transmittance;
+        bake_luts(
+            device,
+            queue,
+            &self.uniform,
+            &self.luts,
+            transmittance,
+            multiscatter,
+        );
+        if transmittance {
+            self.transmittance_bakes += 1;
+        }
+        if multiscatter {
+            self.multiscatter_bakes += 1;
+        }
+        if transmittance || multiscatter {
+            self.cube_sun_dir = None;
+        }
+    }
+
+    /// Number of transmittance LUT bakes since creation (creation bake counts as one).
+    pub fn transmittance_bakes(&self) -> u32 {
+        self.transmittance_bakes
+    }
+
+    /// Number of multiscatter LUT bakes since creation (creation bake counts as one).
+    pub fn multiscatter_bakes(&self) -> u32 {
+        self.multiscatter_bakes
     }
 
     /// Writes the frame uniform and records the sky-view LUT update into `encoder`.

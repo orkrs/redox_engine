@@ -14,6 +14,8 @@
 //!                                          per-cell HLOD proxies (`.hlod`, one file per cell)
 //! redox_cook bake-sdf <world.bin> <out-dir> [--kinds actor_kinds.ron] [--max-world-size 8]
 //!                                          per-cell SDF bricks (`.sdf`, one file per cell) for GI
+//! redox_cook bake-rvg <in.glb|gltf> <out.rvg> [--material 0] [--page-bytes 262144]
+//!                                          streamed VG DAG asset (`.rvg`, spec F3-01)
 //! redox_cook bake-navmesh <in.glb|gltf> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8]
 //!                                          [--step 0.4] [--slope 45]
 //!                                          bake walkable tiles for one agent to a .nav file
@@ -89,6 +91,11 @@ enum Command {
         world: PathBuf,
         out: PathBuf,
         options: hlod_bake::SdfOptions,
+    },
+    BakeRvg {
+        input: PathBuf,
+        out: PathBuf,
+        options: hlod_bake::RvgOptions,
     },
     Audit(audit::AuditJob),
     Validate(project_validate::ValidateJob),
@@ -167,6 +174,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             out: out.into(),
             options: hlod_bake::parse_sdf_options(flags)?,
         }),
+        ["bake-rvg", input, out, flags @ ..] => Ok(Command::BakeRvg {
+            input: input.into(),
+            out: out.into(),
+            options: hlod_bake::parse_rvg_options(flags)?,
+        }),
         ["bake-navmesh", args @ ..] => nav::parse_bake_navmesh(args).map(Command::BakeNavmesh),
         ["audio-check", args @ ..] => audio_check::parse_audio_check(args).map(Command::AudioCheck),
         ["validate", args @ ..] => project_validate::parse_validate(args).map(Command::Validate),
@@ -186,6 +198,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "bake-lightmap",
                 "bake-hlod",
                 "bake-sdf",
+                "bake-rvg",
                 "bake-navmesh",
                 "audio-check",
                 "audit",
@@ -307,6 +320,15 @@ fn run(command: Command) -> Result<u8, String> {
         } => {
             let written = hlod_bake::bake_sdf(&world, &out, &options)?;
             println!("wrote {written} SDF cell files to {}", out.display());
+            Ok(0)
+        }
+        Command::BakeRvg {
+            input,
+            out,
+            options,
+        } => {
+            let pages = hlod_bake::bake_rvg(&input, &out, &options)?;
+            println!("wrote {pages} streamed pages to {}", out.display());
             Ok(0)
         }
         Command::BakeNavmesh(job) => {
