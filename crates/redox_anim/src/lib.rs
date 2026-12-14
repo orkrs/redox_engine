@@ -3,6 +3,8 @@
 #![warn(missing_docs)]
 
 pub mod animator;
+/// Quantized `.rclip` clip storage: encode/decode (F7-07).
+pub mod clip_format;
 pub mod gltf_import;
 /// Parameters, state machines, blend trees, layers and root motion.
 pub mod graph;
@@ -16,6 +18,9 @@ pub mod skeleton;
 pub mod skinning;
 
 pub use animator::{Animator, DecodedImage, SkinnedMaterial, SkinnedModel};
+pub use clip_format::{
+    ClipEncodeOptions, ClipEncodeStats, culled_subtrack_count, decode_clip, encode_clip,
+};
 pub use graph::{
     AnimGraph, Compare, Condition, GraphOutput, GraphPlayer, LayerDef, Motion, Params, RootMotion,
     StateDef, TransitionDef,

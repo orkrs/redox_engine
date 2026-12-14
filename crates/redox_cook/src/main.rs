@@ -16,6 +16,8 @@
 //!                                          per-cell SDF bricks (`.sdf`, one file per cell) for GI
 //! redox_cook bake-rvg <in.glb|gltf> <out.rvg> [--material 0] [--page-bytes 262144]
 //!                                          streamed VG DAG asset (`.rvg`, spec F3-01)
+//! redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]
+//!                                          decimated + quantized `.rclip` clips (F7-07)
 //! redox_cook bake-navmesh <in.glb|gltf> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8]
 //!                                          [--step 0.4] [--slope 45]
 //!                                          bake walkable tiles for one agent to a .nav file
@@ -36,6 +38,7 @@ mod audio_check;
 mod audit;
 #[cfg(feature = "bake")]
 mod bake;
+mod clip_opt;
 mod hlod_bake;
 mod lightmap;
 mod nav;
@@ -51,7 +54,7 @@ use std::process::ExitCode;
 use redox_asset::{AssetRegistry, PakReader, PakWriter};
 
 const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
-  redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]";
+  redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]\n  redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq)]
@@ -96,6 +99,11 @@ enum Command {
         input: PathBuf,
         out: PathBuf,
         options: hlod_bake::RvgOptions,
+    },
+    BakeClips {
+        input: PathBuf,
+        out: PathBuf,
+        options: clip_opt::ClipOptions,
     },
     Audit(audit::AuditJob),
     Validate(project_validate::ValidateJob),
@@ -179,6 +187,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             out: out.into(),
             options: hlod_bake::parse_rvg_options(flags)?,
         }),
+        ["bake-clips", input, out, flags @ ..] => Ok(Command::BakeClips {
+            input: input.into(),
+            out: out.into(),
+            options: clip_opt::parse_options(flags)?,
+        }),
         ["bake-navmesh", args @ ..] => nav::parse_bake_navmesh(args).map(Command::BakeNavmesh),
         ["audio-check", args @ ..] => audio_check::parse_audio_check(args).map(Command::AudioCheck),
         ["validate", args @ ..] => project_validate::parse_validate(args).map(Command::Validate),
@@ -199,6 +212,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "bake-hlod",
                 "bake-sdf",
                 "bake-rvg",
+                "bake-clips",
                 "bake-navmesh",
                 "audio-check",
                 "audit",
@@ -329,6 +343,39 @@ fn run(command: Command) -> Result<u8, String> {
         } => {
             let pages = hlod_bake::bake_rvg(&input, &out, &options)?;
             println!("wrote {pages} streamed pages to {}", out.display());
+            Ok(0)
+        }
+        Command::BakeClips {
+            input,
+            out,
+            options,
+        } => {
+            let reports = clip_opt::bake_clips(&input, &out, &options)?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reports)
+                        .map_err(|e| format!("report json: {e}"))?
+                );
+            } else {
+                for report in &reports {
+                    println!(
+                        "{}: {} -> {} keys, {} -> {} bytes, max err {:.3} mm, px@2m {:.2}",
+                        report.clip,
+                        report.input_keys,
+                        report.output_keys,
+                        report.input_bytes_est,
+                        report.output_bytes,
+                        report.max_world_error_m * 1000.0,
+                        report.px_error_at_2m_1080p60
+                    );
+                }
+                println!(
+                    "wrote {} .rclip file(s) to {}",
+                    reports.len(),
+                    out.display()
+                );
+            }
             Ok(0)
         }
         Command::BakeNavmesh(job) => {
