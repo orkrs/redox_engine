@@ -84,13 +84,17 @@ impl ScriptRuntime {
         self.instantiate(&bytes)
     }
 
-    /// Replaces the module of `id` with `wasm`, keeping the id.
+    /// Replaces the module of `id` with `wasm`, keeping the id (F6-03).
     ///
-    /// The inputs set so far are kept. Outputs, queued events and commands, logs, globals and the
-    /// clock start over. The world installed with [`Self::set_world_queries`] is not carried over:
-    /// call it again after a reload. If the new module does not compile, link or export
-    /// `on_update`, the old module keeps running and the error is returned. A disabled (trapped)
-    /// instance is enabled again on success.
+    /// Host-side state migrates to the new module automatically: inputs,
+    /// action levels (edges are pulses and do not migrate), outputs, queued
+    /// events/commands, buffered logs, the guest clock, and the installed
+    /// world queries (the same `Box`, no re-registration call needed). Guest
+    /// memory (globals/statics) always starts fresh. The new module is
+    /// instantiated first: if it does not compile, link or export
+    /// `on_update`, the old module keeps running with everything intact and
+    /// the error is returned. A disabled (trapped) instance is enabled
+    /// again on success.
     ///
     /// # Errors
     ///
@@ -101,9 +105,42 @@ impl ScriptRuntime {
             .ok_or(ScriptError::Disabled)?
             .instance
             .inputs();
+        let actions = self
+            .slot(id)
+            .ok_or(ScriptError::Disabled)?
+            .instance
+            .actions();
+        // Instantiate first: a failed reload must leave the old module —
+        // including its queued events and installed world — untouched.
         let mut instance = self.backend.instantiate(wasm, &self.config)?;
+        let (outputs, events, commands, logs, clock, world) = {
+            let old = &mut self.slot_mut(id).ok_or(ScriptError::Disabled)?.instance;
+            (
+                old.outputs_snapshot(),
+                old.take_events(),
+                old.take_commands(),
+                old.take_logs(),
+                old.clock_seconds(),
+                old.take_world_queries(),
+            )
+        };
         for (name, value) in &inputs {
             instance.set_input(name, *value);
+        }
+        for (name, value) in &outputs {
+            instance.set_output(name, *value);
+        }
+        for (name, mut state) in actions {
+            state.pressed = false;
+            state.released = false;
+            instance.set_action_state(&name, state);
+        }
+        instance.restore_events(events);
+        instance.restore_commands(commands);
+        instance.restore_logs(logs);
+        instance.restore_clock(clock);
+        if let Some(world) = world {
+            instance.set_world_queries(world);
         }
         let slot = self.slot_mut(id).ok_or(ScriptError::Disabled)?;
         slot.instance = instance;

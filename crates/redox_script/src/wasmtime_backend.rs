@@ -588,6 +588,60 @@ impl BackendInstance for WasmtimeInstance {
         store_mut(&mut self.store).data_mut().host.set_world(world);
     }
 
+    fn take_world_queries(&mut self) -> Option<Box<dyn WorldQueries>> {
+        store_mut(&mut self.store).data_mut().host.take_world()
+    }
+
+    fn outputs_snapshot(&self) -> Vec<(String, f32)> {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .data()
+            .host
+            .outputs_snapshot()
+    }
+
+    fn set_output(&mut self, name: &str, value: f32) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .set_output(name, value);
+    }
+
+    fn clock_seconds(&self) -> f32 {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .data()
+            .host
+            .clock
+    }
+
+    fn restore_clock(&mut self, seconds: f32) {
+        store_mut(&mut self.store).data_mut().host.clock = seconds;
+    }
+
+    fn restore_events(&mut self, events: Vec<ScriptEvent>) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .restore_events(events);
+    }
+
+    fn restore_commands(&mut self, commands: Vec<ScriptCommand>) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .restore_commands(commands);
+    }
+
+    fn restore_logs(&mut self, logs: Vec<String>) {
+        store_mut(&mut self.store)
+            .data_mut()
+            .host
+            .restore_logs(logs);
+    }
+
     fn read_global_f32(&self, name: &str) -> Option<f32> {
         let mut store = self.store.lock().ok()?;
         let global = self.instance.get_global(&mut *store, name)?;

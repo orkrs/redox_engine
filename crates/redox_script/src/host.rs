@@ -483,6 +483,48 @@ impl HostData {
         }
     }
 
+    /// Copies every output stored so far (hot-reload migration, F6-03).
+    pub(crate) fn outputs_snapshot(&self) -> Vec<(String, f32)> {
+        self.outputs
+            .iter()
+            .map(|(name, value)| (name.clone(), *value))
+            .collect()
+    }
+
+    /// Takes the installed world queries out, leaving none behind (reload).
+    pub(crate) fn take_world(&mut self) -> Option<Box<dyn WorldQueries>> {
+        self.world.0.take()
+    }
+
+    /// Re-queues events carried over a hot reload, capped at [`MAX_EVENTS`].
+    pub(crate) fn restore_events(&mut self, events: Vec<ScriptEvent>) {
+        for event in events {
+            if self.events.len() < MAX_EVENTS {
+                self.events.push(event);
+            }
+        }
+    }
+
+    /// Re-queues commands carried over a hot reload, capped at
+    /// [`MAX_COMMANDS`] (they were already permission-gated when emitted).
+    pub(crate) fn restore_commands(&mut self, commands: Vec<ScriptCommand>) {
+        for command in commands {
+            if self.commands.len() < MAX_COMMANDS {
+                self.commands.push(command);
+            }
+        }
+    }
+
+    /// Re-buffers log lines carried over a hot reload, capped like `push_log`.
+    pub(crate) fn restore_logs(&mut self, logs: Vec<String>) {
+        for line in logs {
+            if self.logs.len() >= MAX_BUFFERED_LOGS {
+                self.logs.pop_front();
+            }
+            self.logs.push_back(line);
+        }
+    }
+
     /// Latest output stored under `name`.
     pub(crate) fn output(&self, name: &str) -> Option<f32> {
         self.outputs.get(name).copied()

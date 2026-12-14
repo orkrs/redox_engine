@@ -44,4 +44,20 @@ pub(crate) trait BackendInstance {
     fn take_commands(&mut self) -> Vec<ScriptCommand>;
     /// Installs the world answering `env.raycast`.
     fn set_world_queries(&mut self, world: Box<dyn WorldQueries>);
+    /// Takes the installed world queries out (hot-reload migration, F6-03).
+    fn take_world_queries(&mut self) -> Option<Box<dyn WorldQueries>>;
+    /// Copies every output stored so far (hot-reload migration).
+    fn outputs_snapshot(&self) -> Vec<(String, f32)>;
+    /// Stores an output value (hot-reload migration).
+    fn set_output(&mut self, name: &str, value: f32);
+    /// Accumulated guest clock seconds (hot-reload migration).
+    fn clock_seconds(&self) -> f32;
+    /// Restores the guest clock after a reload.
+    fn restore_clock(&mut self, seconds: f32);
+    /// Re-queues events carried over a reload (capped like `emit`).
+    fn restore_events(&mut self, events: Vec<ScriptEvent>);
+    /// Re-queues commands carried over a reload (capped like `emit_command`).
+    fn restore_commands(&mut self, commands: Vec<ScriptCommand>);
+    /// Re-buffers log lines carried over a reload.
+    fn restore_logs(&mut self, logs: Vec<String>);
 }

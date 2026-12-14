@@ -573,6 +573,38 @@ impl BackendInstance for WasmiInstance {
         self.store.data_mut().host.set_world(world);
     }
 
+    fn take_world_queries(&mut self) -> Option<Box<dyn WorldQueries>> {
+        self.store.data_mut().host.take_world()
+    }
+
+    fn outputs_snapshot(&self) -> Vec<(String, f32)> {
+        self.store.data().host.outputs_snapshot()
+    }
+
+    fn set_output(&mut self, name: &str, value: f32) {
+        self.store.data_mut().host.set_output(name, value);
+    }
+
+    fn clock_seconds(&self) -> f32 {
+        self.store.data().host.clock
+    }
+
+    fn restore_clock(&mut self, seconds: f32) {
+        self.store.data_mut().host.clock = seconds;
+    }
+
+    fn restore_events(&mut self, events: Vec<ScriptEvent>) {
+        self.store.data_mut().host.restore_events(events);
+    }
+
+    fn restore_commands(&mut self, commands: Vec<ScriptCommand>) {
+        self.store.data_mut().host.restore_commands(commands);
+    }
+
+    fn restore_logs(&mut self, logs: Vec<String>) {
+        self.store.data_mut().host.restore_logs(logs);
+    }
+
     fn read_global_f32(&self, name: &str) -> Option<f32> {
         match self
             .instance
