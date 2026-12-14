@@ -44,11 +44,6 @@ macro_rules! script {
     };
 }
 
-/// Address of a value the host writes into.
-pub(crate) fn addr_mut<T>(value: &mut T) -> i32 {
-    core::ptr::from_mut(value) as usize as i32
-}
-
 /// Address of the first element of a slice, as the host expects it.
 pub(crate) fn addr_of_slice<T>(items: &[T]) -> i32 {
     items.as_ptr() as usize as i32
@@ -57,4 +52,30 @@ pub(crate) fn addr_of_slice<T>(items: &[T]) -> i32 {
 /// Length as the host expects it; lengths beyond `i32::MAX` cannot occur for module memory.
 pub(crate) fn len_of<T>(items: &[T]) -> i32 {
     i32::try_from(items.len()).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::host::{fake_reset, fake_with};
+
+    fn upd(dt: f32) {
+        crate::output("last_dt", dt);
+        crate::emit("ticked", dt);
+    }
+
+    mod scripted {
+        use super::upd;
+        crate::script!(upd);
+    }
+
+    #[test]
+    fn script_macro_exports_on_update_that_runs_the_function() {
+        fake_reset();
+        scripted::on_update(0.25);
+        assert_eq!(fake_with(|h| h.outputs.get("last_dt").copied()), Some(0.25));
+        assert_eq!(
+            fake_with(|h| h.events.clone()),
+            vec![("ticked".to_string(), 0.25)]
+        );
+    }
 }

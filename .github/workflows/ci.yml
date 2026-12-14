@@ -171,6 +171,24 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # F6-01: script SDK unit tests + build the coins example for wasm32, then
+  # run it on the wasmi host (same job: the .wasm path does not survive
+  # between jobs). REDOX_REQUIRE_COINS_WASM makes a missing artifact fail.
+  script-sdk-wasm:
+    name: script sdk (wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p redox_script_sdk
+      - run: cargo build -p redox_script_sdk --example coins --target wasm32-unknown-unknown --release
+      - run: cargo test -p redox_script --test sdk_example
+        env:
+          REDOX_REQUIRE_COINS_WASM: "1"
+
   # Known red (run 47487900574): advisories failed on RustSec entries in the
   # optional wasmtime/Cranelift stack. See README Known limitations.
   deny:

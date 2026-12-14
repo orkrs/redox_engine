@@ -1,6 +1,6 @@
 //! Named values, events, commands and the single ray query that every script can use.
 
-use crate::{addr_of_slice, host, len_of};
+use crate::host;
 
 /// Longest name the host accepts, in bytes.
 pub const MAX_NAME_BYTES: usize = 64;
@@ -10,47 +10,23 @@ const SYSTEM_PREFIX: &str = "sys.";
 
 /// Reads the input `name` that the host set before this update. Unknown names read as `0.0`.
 pub fn input(name: &str) -> f32 {
-    // SAFETY: the host reads `name` during this call only; the slice outlives the call.
-    unsafe { host::get_f32(addr_of_slice(name.as_bytes()), len_of(name.as_bytes())) }
+    host::get_f32(name)
 }
 
 /// Writes the output `name`; the host reads it back after the update. Invalid names are ignored.
 pub fn output(name: &str, value: f32) {
-    // SAFETY: as in `input`.
-    unsafe {
-        host::set_f32(
-            addr_of_slice(name.as_bytes()),
-            len_of(name.as_bytes()),
-            value,
-        )
-    }
+    host::set_f32(name, value);
 }
 
 /// Emits the event `name` with `value`. The host collects events of this call (at most 256).
 pub fn emit(name: &str, value: f32) {
-    // SAFETY: as in `input`.
-    unsafe {
-        host::emit_event(
-            addr_of_slice(name.as_bytes()),
-            len_of(name.as_bytes()),
-            value,
-        )
-    }
+    host::emit_event(name, value);
 }
 
 /// Emits the command `name` with three numbers. The host applies the commands after the call,
 /// in the order they were emitted. Names starting with `sys.` are system commands.
 pub fn command(name: &str, a: f32, b: f32, c: f32) {
-    // SAFETY: as in `input`.
-    unsafe {
-        host::emit_command(
-            addr_of_slice(name.as_bytes()),
-            len_of(name.as_bytes()),
-            a,
-            b,
-            c,
-        )
-    }
+    host::emit_command(name, [a, b, c]);
 }
 
 /// Emits the system command `sys.<operation>`, for example `system_command("spawn.crate", x, y, z)`.
@@ -72,17 +48,65 @@ pub fn system_command(operation: &str, a: f32, b: f32, c: f32) {
 /// Distance from `origin` along the unit-length `direction` to the first solid surface within
 /// `max_distance`, or `None` when nothing is hit (also when the host has no world).
 pub fn raycast(origin: [f32; 3], direction: [f32; 3], max_distance: f32) -> Option<f32> {
-    // SAFETY: plain scalar arguments; the host answers -1.0 for a miss.
-    let distance = unsafe {
-        host::raycast(
-            origin[0],
-            origin[1],
-            origin[2],
-            direction[0],
-            direction[1],
-            direction[2],
-            max_distance,
-        )
-    };
+    let distance = host::raycast(origin, direction, max_distance);
     (distance >= 0.0).then_some(distance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{fake_reset, fake_with};
+
+    #[test]
+    fn input_reads_preset_values_and_defaults_to_zero() {
+        fake_reset();
+        fake_with(|h| {
+            h.inputs.insert("px".into(), 3.5);
+        });
+        assert_eq!(input("px"), 3.5);
+        assert_eq!(input("unknown"), 0.0);
+    }
+
+    #[test]
+    fn output_is_recorded_by_name() {
+        fake_reset();
+        output("score", 42.0);
+        assert_eq!(fake_with(|h| h.outputs.get("score").copied()), Some(42.0));
+    }
+
+    #[test]
+    fn emit_and_command_preserve_order_and_payloads() {
+        fake_reset();
+        emit("coin", 2.0);
+        emit("gem", 1.0);
+        command("move", 1.0, 2.0, 3.0);
+        let (events, commands) = fake_with(|h| (h.events.clone(), h.commands.clone()));
+        assert_eq!(
+            events,
+            vec![("coin".to_string(), 2.0), ("gem".to_string(), 1.0)]
+        );
+        assert_eq!(commands, vec![("move".to_string(), [1.0, 2.0, 3.0])]);
+    }
+
+    #[test]
+    fn system_command_adds_the_prefix_and_drops_overlong_names() {
+        fake_reset();
+        system_command("spawn.crate", 1.0, 2.0, 3.0);
+        let long = "x".repeat(MAX_NAME_BYTES);
+        system_command(&long, 0.0, 0.0, 0.0);
+        let commands = fake_with(|h| h.commands.clone());
+        assert_eq!(
+            commands,
+            vec![("sys.spawn.crate".to_string(), [1.0, 2.0, 3.0])],
+            "overlong operation must be dropped silently"
+        );
+    }
+
+    #[test]
+    fn raycast_maps_negative_to_none() {
+        fake_reset();
+        assert_eq!(raycast([0.0; 3], [0.0, 0.0, -1.0], 10.0), None);
+        fake_with(|h| h.raycast = 2.5);
+        assert_eq!(raycast([0.0; 3], [0.0, 0.0, -1.0], 10.0), Some(2.5));
+    }
 }

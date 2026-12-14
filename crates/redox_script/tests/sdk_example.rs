@@ -2,7 +2,9 @@
 //!
 //! The module is `target/wasm32-unknown-unknown/release/examples/coins.wasm`, written by
 //! `cargo build -p redox_script_sdk --example coins --target wasm32-unknown-unknown --release`.
-//! Without the file (CI without the wasm target) the test returns early and reports nothing.
+//! Without the file the test returns early (local workspace runs without the wasm target);
+//! with `REDOX_REQUIRE_COINS_WASM=1` (the CI `script-sdk-wasm` job) a missing file panics
+//! instead of silently passing (F6-01).
 
 #![allow(clippy::unwrap_used)]
 
@@ -16,6 +18,13 @@ const COINS_WASM: &str = concat!(
 #[test]
 fn sdk_coins_example_takes_a_coin_once_and_spawns_a_sparkle() {
     let Ok(bytes) = std::fs::read(COINS_WASM) else {
+        if std::env::var_os("REDOX_REQUIRE_COINS_WASM").is_some() {
+            panic!(
+                "REDOX_REQUIRE_COINS_WASM is set but {COINS_WASM} is missing; \
+                 build it first: cargo build -p redox_script_sdk --example coins \
+                 --target wasm32-unknown-unknown --release"
+            );
+        }
         return;
     };
     let mut runtime = ScriptRuntime::new(ScriptConfig::default());
