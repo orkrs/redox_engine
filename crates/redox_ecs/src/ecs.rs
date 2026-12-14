@@ -31,6 +31,8 @@ pub mod event;
 /// Parent/child relations and transform propagation.
 pub mod hierarchy;
 pub mod query;
+/// Sparse (out-of-archetype) component storage.
+pub mod sparse;
 /// The `World`: entities, components and resources.
 pub mod world;
 
@@ -42,6 +44,7 @@ pub use hierarchy::{Children, Parent, set_parent, transform_hierarchy_system};
 pub use query::filter::{Added, Changed};
 pub use query::{NullFilter, With, Without};
 pub use query::{ParallelQuery, Query, QueryData, QueryFilter, ReadOnlyQueryData};
+pub use sparse::{Sparse, SparseSet, SparseStoreAny, SparseStores};
 pub use world::{Bundle, World};
 
 /// The current version of the `redox_ecs` crate.

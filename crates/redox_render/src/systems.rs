@@ -4,13 +4,16 @@
 //! sync assets to the render context (e.g. [`sync_assets_to_render`]) before
 //! calling [`extract_render_objects`].
 
+use std::collections::{HashMap, HashSet};
+
 use redox_asset::{AssetId, Handle};
-use redox_ecs::World;
+use redox_ecs::{Entity, World};
 use redox_math::{GlobalTransform, Mat4};
 use redox_reflect::{Reflect, ReflectError, ReflectValue};
 
 use crate::asset_types::{MaterialData, MeshData};
 use crate::context::RenderContext;
+use crate::renderer::Renderer;
 
 pub use redox_math::Transform;
 
@@ -143,69 +146,215 @@ pub struct FrameRenderObjects(pub Vec<RenderObject>);
 // Systems
 // ---------------------------------------------------------------------------
 
+/// Legacy base color of a material slot, or opaque white when unregistered.
+fn legacy_color(renderer: &Renderer, material_index: usize) -> [f32; 4] {
+    match renderer.registry.legacy_material(material_index) {
+        Some(mat) => [mat.base_color.x, mat.base_color.y, mat.base_color.z, 1.0],
+        None => [1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// Builds one [`RenderObject`] from the entity's current components.
+fn build_render_object(
+    world: &World,
+    renderer: &Renderer,
+    entity: Entity,
+    transform: &Transform,
+    mesh_index: usize,
+    material_index: usize,
+) -> RenderObject {
+    let model_matrix = world
+        .get_component::<GlobalTransform>(entity)
+        .map(|g| g.matrix)
+        .unwrap_or_else(|| transform.matrix());
+    let bounds = renderer
+        .get_mesh_bounds(mesh_index)
+        .map(|b| b.transform(model_matrix))
+        .unwrap_or_else(redox_math::Aabb::empty);
+
+    RenderObject {
+        id: entity.id(),
+        shadow_class: crate::shadow::ShadowClass::Auto,
+        deforms: false,
+        pose_version: 0,
+        model_matrix,
+        mesh_index,
+        material_index,
+        color: legacy_color(renderer, material_index),
+        bounds,
+    }
+}
+
 /// Extracts render data into `out`, clearing it first.
 ///
 /// Uses an archetype query over `(Transform, MeshHandle, MaterialHandle)` so
-/// work scales with renderables, not total entity count.
+/// work scales with renderables, not total entity count. Accepts a
+/// `&Renderer` (a `&RenderContext` deref-coerces to it).
 pub fn extract_render_objects_into(
     world: &World,
-    render_context: &RenderContext,
+    renderer: &Renderer,
     out: &mut Vec<RenderObject>,
 ) {
     out.clear();
-    let rows: Vec<_> = world
-        .query::<(redox_ecs::Entity, &Transform, &MeshHandle, &MaterialHandle)>()
+    for (entity, transform, mesh, material) in world
+        .query::<(Entity, &Transform, &MeshHandle, &MaterialHandle)>()
         .iter(world)
-        .map(|(e, t, mesh, material)| (e, *t, *mesh, *material))
-        .collect();
-    for (entity, transform, mesh, material) in rows {
+    {
         if world.get_component::<redox_ecs::Inactive>(entity).is_some() {
             continue;
         }
-        let mesh_index = match render_context.get_mesh_index(mesh.0) {
-            Some(i) => i,
-            None => continue,
+        let Some(mesh_index) = renderer.get_mesh_index(mesh.0) else {
+            continue;
         };
-        let material_index = match render_context.get_material_index(material.0) {
-            Some(i) => i,
-            None => continue,
+        let Some(material_index) = renderer.get_material_index(material.0) else {
+            continue;
         };
-
-        let mut obj_color = [1.0, 1.0, 1.0, 1.0];
-        if let Some(mat) = render_context.registry.legacy_material(material_index) {
-            obj_color = [mat.base_color.x, mat.base_color.y, mat.base_color.z, 1.0];
-        }
-
-        let model_matrix = world
-            .get_component::<GlobalTransform>(entity)
-            .map(|g| g.matrix)
-            .unwrap_or_else(|| transform.matrix());
-        let bounds = render_context
-            .get_mesh_bounds(mesh_index)
-            .map(|b| b.transform(model_matrix))
-            .unwrap_or_else(redox_math::Aabb::empty);
-
-        out.push(RenderObject {
-            id: entity.id(),
-            shadow_class: crate::shadow::ShadowClass::Auto,
-            deforms: false,
-            pose_version: 0,
-            model_matrix,
+        out.push(build_render_object(
+            world,
+            renderer,
+            entity,
+            transform,
             mesh_index,
             material_index,
-            color: obj_color,
-            bounds,
-        });
+        ));
     }
 }
 
 /// Extracts render data from the ECS world. Entities with [`MeshHandle`] and
 /// [`MaterialHandle`] are included only if the render context has already
 /// uploaded those assets (e.g. after [`sync_assets_to_render`]).
-pub fn extract_render_objects(world: &World, render_context: &RenderContext) -> Vec<RenderObject> {
+pub fn extract_render_objects(world: &World, renderer: &Renderer) -> Vec<RenderObject> {
     let mut render_objects = Vec::new();
-    extract_render_objects_into(world, render_context, &mut render_objects);
+    extract_render_objects_into(world, renderer, &mut render_objects);
     render_objects
+}
+
+/// Cached entry of [`RenderExtractCache`]: the built object plus the inputs
+/// that produced it, so a later frame can prove reuse is exact.
+struct CachedEntry {
+    object: RenderObject,
+    mesh: MeshHandle,
+    material: MaterialHandle,
+    transform_tick: u32,
+    global_tick: u32,
+    mesh_index: usize,
+    material_index: usize,
+}
+
+/// Incremental render-object extraction (F4-05).
+///
+/// [`extract_render_objects_into`] rebuilds every [`RenderObject`] each call
+/// (bounds transform, material color lookup, matrix composition). For a
+/// mostly-static scene that is pure waste, so per-frame callers keep one of
+/// these and reuse entries whose inputs are provably unchanged: same entity,
+/// same mesh/material handles, same resolved slots, same legacy color, and
+/// same `Transform`/`GlobalTransform` change ticks
+/// ([`World::component_tick`]). Any ECS mutation bumps the component tick, so
+/// a stale reuse is impossible through public APIs; the counters
+/// ([`Self::rebuilds`]/[`Self::reuses`]) make the saving observable in tests.
+#[derive(Default)]
+pub struct RenderExtractCache {
+    entries: HashMap<Entity, CachedEntry>,
+    rebuilds: u64,
+    reuses: u64,
+}
+
+impl RenderExtractCache {
+    /// Creates an empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Objects rebuilt from scratch since creation.
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// Objects served from the cache since creation.
+    pub fn reuses(&self) -> u64 {
+        self.reuses
+    }
+
+    /// Entries currently retained.
+    pub fn cached(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drops every entry and resets both counters.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.rebuilds = 0;
+        self.reuses = 0;
+    }
+
+    /// Extracts into `out` (cleared first), reusing unchanged entries.
+    /// Entries for entities no longer yielded (despawned, deactivated, or
+    /// unresolvable) are pruned.
+    pub fn extract(&mut self, world: &World, renderer: &Renderer, out: &mut Vec<RenderObject>) {
+        out.clear();
+        let mut yielded: HashSet<Entity> = HashSet::new();
+
+        for (entity, transform, mesh, material) in world
+            .query::<(Entity, &Transform, &MeshHandle, &MaterialHandle)>()
+            .iter(world)
+        {
+            if world.get_component::<redox_ecs::Inactive>(entity).is_some() {
+                continue;
+            }
+            let Some(mesh_index) = renderer.get_mesh_index(mesh.0) else {
+                continue;
+            };
+            let Some(material_index) = renderer.get_material_index(material.0) else {
+                continue;
+            };
+            yielded.insert(entity);
+
+            let transform_tick = world.component_tick::<Transform>(entity).unwrap_or(0);
+            let global_tick = world.component_tick::<GlobalTransform>(entity).unwrap_or(0);
+            let color = legacy_color(renderer, material_index);
+
+            let valid = self.entries.get(&entity).is_some_and(|c| {
+                c.mesh == *mesh
+                    && c.material == *material
+                    && c.transform_tick == transform_tick
+                    && c.global_tick == global_tick
+                    && c.mesh_index == mesh_index
+                    && c.material_index == material_index
+                    && c.object.color == color
+            });
+            if valid {
+                let entry = self.entries.get(&entity).expect("validity checked above");
+                out.push(entry.object.clone());
+                self.reuses += 1;
+                continue;
+            }
+
+            let object = build_render_object(
+                world,
+                renderer,
+                entity,
+                transform,
+                mesh_index,
+                material_index,
+            );
+            self.entries.insert(
+                entity,
+                CachedEntry {
+                    object: object.clone(),
+                    mesh: *mesh,
+                    material: *material,
+                    transform_tick,
+                    global_tick,
+                    mesh_index,
+                    material_index,
+                },
+            );
+            self.rebuilds += 1;
+            out.push(object);
+        }
+
+        self.entries.retain(|entity, _| yielded.contains(entity));
+    }
 }
 
 /// Syncs loaded assets from the asset manager into the render context.

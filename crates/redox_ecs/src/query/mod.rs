@@ -32,6 +32,7 @@ pub use par_iter::ParallelQuery;
 
 use crate::archetype::Archetype;
 use crate::entity::Entity;
+use crate::sparse::SparseStores;
 use std::any::TypeId;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,7 @@ use std::any::TypeId;
 /// Implemented for:
 /// - `&T` and `&mut T` (single component references)
 /// - [`Entity`] (row identity)
+/// - [`Sparse<&T>`](crate::sparse::Sparse) / `Sparse<&mut T>` (sparse-stored components)
 /// - tuples `(A, B)`, `(A, B, C)`, … up to 8 elements (via macro)
 ///
 /// # Safety
@@ -92,6 +94,90 @@ pub unsafe trait QueryData {
     /// - Same as [`QueryData::fetch`]; the exclusive `&mut Archetype` proves
     ///   that no other reference to any row of this archetype is live.
     unsafe fn fetch_mut(archetype: &mut Archetype, row: usize) -> Self::Item<'_>;
+
+    /// Returns `true` if the row at `row` in `archetype` also satisfies any
+    /// sparse-store requirements of this fetch.
+    ///
+    /// The default is `true` (this fetch reads nothing from the sparse
+    /// stores). Sparse fetches (see [`Sparse`](crate::sparse::Sparse))
+    /// override it to check that the row's entity holds a value in the
+    /// relevant [`SparseStores`]. The sequential iterators check this per
+    /// row before fetching; the archetype-only parallel iterators never do
+    /// (sparse fetches panic on that path instead).
+    fn sparse_row_matches(sparse: &SparseStores, archetype: &Archetype, row: usize) -> bool {
+        let _ = (sparse, archetype, row);
+        true
+    }
+
+    /// Fetches the item for `row`, with access to the world's sparse stores.
+    ///
+    /// The default forwards to [`QueryData::fetch`] (archetype-only).
+    /// Sparse fetches override it to read from the stores instead.
+    ///
+    /// # Safety
+    /// - `archetype` must satisfy `matches(archetype) == true` and `row`
+    ///   must be a valid row index (as for [`QueryData::fetch`]).
+    /// - The caller must have checked
+    ///   `sparse_row_matches(sparse, archetype, row) == true` for this row
+    ///   (the sequential iterators do this before fetching).
+    /// - Aliasing rules are as for [`QueryData::fetch`], extended to the
+    ///   sparse stores: a mutable sparse fetch requires exclusive access to
+    ///   the stores for the returned lifetime.
+    ///
+    /// Implementations must not cause undefined behaviour when the
+    /// `sparse_row_matches` precondition was not met (store missing, or the
+    /// entity holds no sparse value): panicking with an `expect` message is
+    /// an acceptable -- and required -- safe failure mode.
+    unsafe fn fetch_with_sparse<'w>(
+        sparse: &'w SparseStores,
+        archetype: &'w Archetype,
+        row: usize,
+    ) -> Self::Item<'w> {
+        let _ = sparse;
+        // SAFETY: forwarded to `fetch`; the caller upholds the `fetch`
+        // contract (matching archetype, valid row, aliasing rules).
+        unsafe { Self::fetch(archetype, row) }
+    }
+
+    /// Stamps the sparse change tick of the row at `row` to `tick` for every
+    /// sparse component this fetch mutates. The default is a no-op (this
+    /// fetch mutates nothing in the sparse stores).
+    ///
+    /// Called by `QueryIterMut` (alongside the archetype column stamps)
+    /// before handing out a row's references.
+    fn stamp_sparse_mutation(
+        sparse: &mut SparseStores,
+        archetype: &Archetype,
+        row: usize,
+        tick: u32,
+    ) {
+        let _ = (sparse, archetype, row, tick);
+    }
+
+    /// Fetches the item for `row` with exclusive archetype **and** sparse
+    /// store access. This is the entry point used by mutable iteration.
+    ///
+    /// The default forwards to [`QueryData::fetch_mut`] (archetype-only).
+    /// Sparse fetches override it to read from the stores instead.
+    ///
+    /// # Safety
+    /// - Same preconditions as [`QueryData::fetch_with_sparse`], with the
+    ///   exclusive-access guarantees of [`QueryData::fetch_mut`] extended to
+    ///   the sparse stores: `sparse` and `archetype` are held mutably for
+    ///   `'w`, so no other reference to any fetched element may be live.
+    /// - On a `sparse_row_matches` mismatch implementations must panic
+    ///   (safe failure), never cause UB.
+    unsafe fn fetch_mut_with_sparse<'w>(
+        sparse: &'w mut SparseStores,
+        archetype: &'w mut Archetype,
+        row: usize,
+    ) -> Self::Item<'w> {
+        let _ = sparse;
+        // SAFETY: forwarded to `fetch_mut`; the caller upholds the
+        // `fetch_mut` contract (matching archetype, valid row, exclusive
+        // access proven by the `&mut` arguments).
+        unsafe { Self::fetch_mut(archetype, row) }
+    }
 }
 
 /// Marker trait for fetches that never yield mutable references (`&T`,
@@ -300,6 +386,65 @@ macro_rules! impl_query_data_tuple {
                 // component column (no duplicate mutable access, see above), so the
                 // resulting references are pairwise disjoint.
                 unsafe { ( $( $name::fetch_mut(&mut *arch_ptr, row), )+ ) }
+            }
+
+            #[inline]
+            fn sparse_row_matches(sparse: &SparseStores, archetype: &Archetype, row: usize) -> bool {
+                $( $name::sparse_row_matches(sparse, archetype, row) )&&+
+            }
+
+            /// # Safety
+            /// Same as [`QueryData::fetch_with_sparse`] for every element;
+            /// the caller has checked `sparse_row_matches` for the tuple
+            /// (i.e. for every element) before fetching.
+            #[inline]
+            unsafe fn fetch_with_sparse<'w>(
+                sparse: &'w SparseStores,
+                archetype: &'w Archetype,
+                row: usize,
+            ) -> Self::Item<'w> {
+                // SAFETY: forwarded; the caller upholds each element contract
+                // (shared borrows are reused per element, so no aliasing issue).
+                unsafe { ( $( $name::fetch_with_sparse(sparse, archetype, row), )+ ) }
+            }
+
+            #[inline]
+            fn stamp_sparse_mutation(
+                sparse: &mut SparseStores,
+                archetype: &Archetype,
+                row: usize,
+                tick: u32,
+            ) {
+                $( $name::stamp_sparse_mutation(&mut *sparse, archetype, row, tick); )+
+            }
+
+            /// # Safety
+            /// Same as [`QueryData::fetch_mut_with_sparse`] for every element;
+            /// additionally the elements must not access the same component
+            /// mutably, in archetypes or in sparse stores (checked by
+            /// `Query::iter_mut` through `for_each_access`, which reports
+            /// both storages under the same `TypeId`).
+            #[inline]
+            unsafe fn fetch_mut_with_sparse<'w>(
+                sparse: &'w mut SparseStores,
+                archetype: &'w mut Archetype,
+                row: usize,
+            ) -> Self::Item<'w> {
+                let sparse_ptr: *mut SparseStores = sparse;
+                let arch_ptr: *mut Archetype = archetype;
+                // SAFETY: both pointers are derived from live `&'w mut`
+                // arguments and reborrowed once per element. Each element
+                // touches a distinct component -- a dense column or a sparse
+                // store for a distinct `TypeId` (no duplicate mutable access,
+                // see above) -- so the resulting references are pairwise
+                // disjoint across both storages.
+                unsafe {
+                    (
+                        $(
+                            $name::fetch_mut_with_sparse(&mut *sparse_ptr, &mut *arch_ptr, row),
+                        )+
+                    )
+                }
             }
         }
 

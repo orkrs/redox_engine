@@ -2,6 +2,7 @@ use crate::archetype::Archetype;
 use crate::component::{Component, ComponentInfo};
 use crate::entity::{Entity, EntityAllocator};
 use crate::query::{NullFilter, Query, QueryData, QueryFilter};
+use crate::sparse::{SparseSet, SparseStores, sparse_store_mut, sparse_store_ref};
 use hashbrown::HashMap;
 use std::any::{Any, TypeId};
 use std::sync::Arc;
@@ -41,6 +42,11 @@ pub struct World {
     // Хранилище глобальных ресурсов
     resources: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 
+    /// Per-type sparse stores (see [`crate::sparse`]), keyed by the sparse
+    /// component's `TypeId`. A type present here never lives in an archetype:
+    /// every insertion routes to its set instead.
+    pub(crate) sparse_stores: SparseStores,
+
     /// Hooks run after a component of the given type was added (including via spawn).
     on_add_hooks: HashMap<TypeId, Vec<ComponentHook>>,
     /// Hooks run just before a component of the given type is removed (the value is
@@ -70,6 +76,7 @@ impl World {
             transition_cache_hits: 0,
             transition_cache_misses: 0,
             resources: HashMap::new(),
+            sparse_stores: HashMap::new(),
             on_add_hooks: HashMap::new(),
             on_remove_hooks: HashMap::new(),
             change_tick: 1,
@@ -124,27 +131,46 @@ impl World {
     // --- ДОСТУП К КОМПОНЕНТАМ ---
     /// Returns the entity's component of type `T`, if it has one.
     pub fn get_component<T: Component>(&self, entity: Entity) -> Option<&T> {
-        let (arch_idx, row) = *self.entity_locations.get(&entity)?;
         let type_id = TypeId::of::<T>();
-        let arch = &self.archetypes[arch_idx];
-        if !arch.table.has_component(type_id) {
-            return None;
+        if let Some(&(arch_idx, row)) = self.entity_locations.get(&entity) {
+            let arch = &self.archetypes[arch_idx];
+            if arch.table.has_component(type_id) {
+                // SAFETY: `has_component` confirmed a column keyed by `TypeId::of::<T>()`, which
+                // stores exactly `T` values with `T`'s alignment. `row` comes from
+                // `entity_locations`, which is kept in sync with the table, so it is `< len`.
+                // The `&self` borrow prevents any `&mut` access for the returned lifetime.
+                unsafe {
+                    let col = arch.table.columns.get(&type_id).expect(
+                        "archetype of a located entity has a column for each of its components",
+                    );
+                    return Some(&*(col.get(row) as *const T));
+                }
+            }
         }
-        // SAFETY: `has_component` confirmed a column keyed by `TypeId::of::<T>()`, which
-        // stores exactly `T` values with `T`'s alignment. `row` comes from
-        // `entity_locations`, which is kept in sync with the table, so it is `< len`.
-        // The `&self` borrow prevents any `&mut` access for the returned lifetime.
-        unsafe {
-            let col =
-                arch.table.columns.get(&type_id).expect(
-                    "archetype of a located entity has a column for each of its components",
-                );
-            Some(&*(col.get(row) as *const T))
-        }
+        // Sparse fallback (also covers entities with no archetype location at
+        // all): the store is keyed by `TypeId::of::<T>()` and downcasts back
+        // to `SparseSet<T>`, so `get` yields exactly a `&T` -- safe APIs only,
+        // no unsafe needed on this path.
+        sparse_store_ref::<T>(&self.sparse_stores)?.get(entity)
     }
 
     /// Returns the entity's component of type `T` mutably and stamps it as changed.
     pub fn get_component_mut<T: Component>(&mut self, entity: Entity) -> Option<&mut T> {
+        // Sparse path first: a registered sparse type never lives in an
+        // archetype, and its entity may have no archetype location at all.
+        // Presence is checked through the shared store first, so a miss does
+        // not bump the global tick; on a hit the tick is stamped into the set
+        // (insertion tick untouched) alongside the `&mut`.
+        if self.sparse_stores.contains_key(&TypeId::of::<T>()) {
+            let present =
+                sparse_store_ref::<T>(&self.sparse_stores).is_some_and(|set| set.contains(entity));
+            if !present {
+                return None;
+            }
+            let tick = self.next_tick();
+            return sparse_store_mut::<T>(&mut self.sparse_stores)
+                .and_then(|set| set.get_mut_with_tick(entity, tick));
+        }
         let (arch_idx, row) = *self.entity_locations.get(&entity)?;
         let type_id = TypeId::of::<T>();
         let tick = self.next_tick();
@@ -173,6 +199,19 @@ impl World {
     /// Returns `true` iff the entity currently has a `T` (only then is the
     /// global tick bumped).
     pub fn mark_changed<T: Component>(&mut self, entity: Entity) -> bool {
+        // Sparse path: stamp the store tick (only bump the global tick on a hit).
+        // Presence is probed through shared borrows first, so the `next_tick`
+        // call below does not overlap the mutable store borrow.
+        if self.sparse_stores.contains_key(&TypeId::of::<T>()) {
+            let present =
+                sparse_store_ref::<T>(&self.sparse_stores).is_some_and(|set| set.contains(entity));
+            if !present {
+                return false;
+            }
+            let tick = self.next_tick();
+            return sparse_store_mut::<T>(&mut self.sparse_stores)
+                .is_some_and(|set| set.set_tick(entity, tick));
+        }
         let Some(&(arch_idx, row)) = self.entity_locations.get(&entity) else {
             return false;
         };
@@ -194,6 +233,9 @@ impl World {
 
     /// Change stamp of the entity's component `T`, if it has one.
     pub fn component_tick<T: Component>(&self, entity: Entity) -> Option<u32> {
+        if let Some(set) = sparse_store_ref::<T>(&self.sparse_stores) {
+            return set.tick_of(entity);
+        }
         let (arch_idx, row) = *self.entity_locations.get(&entity)?;
         self.archetypes[arch_idx]
             .table
@@ -206,6 +248,9 @@ impl World {
     /// Overwriting `T` (via `add_component` on an existing component or
     /// `get_component_mut`) does not move this stamp.
     pub fn component_added_tick<T: Component>(&self, entity: Entity) -> Option<u32> {
+        if let Some(set) = sparse_store_ref::<T>(&self.sparse_stores) {
+            return set.added_tick_of(entity);
+        }
         let (arch_idx, row) = *self.entity_locations.get(&entity)?;
         self.archetypes[arch_idx]
             .table
@@ -220,6 +265,60 @@ impl World {
     /// and are not counted.
     pub fn transition_cache_stats(&self) -> (u64, u64) {
         (self.transition_cache_hits, self.transition_cache_misses)
+    }
+
+    // --- SPARSE КОМПОНЕНТЫ ---
+
+    /// Registers `T` as a sparse component stored outside archetypes (see
+    /// [`crate::sparse`]).
+    ///
+    /// Returns `true` on first registration, `false` if `T` was already
+    /// registered sparse. Once registered, every insertion of `T` (via
+    /// [`Self::add_component`], including through `Commands`) routes to the
+    /// sparse store, and `T` never appears in an archetype.
+    ///
+    /// # Panics
+    /// If `T` is already present in any archetype: register sparse
+    /// components before the first archetype insert of `T`.
+    pub fn register_sparse<T: Component>(&mut self) -> bool {
+        let type_id = TypeId::of::<T>();
+        if self.sparse_stores.contains_key(&type_id) {
+            return false;
+        }
+        assert!(
+            !self
+                .archetypes
+                .iter()
+                .any(|arch| arch.table.has_component(type_id)),
+            "register_sparse: cannot register {} as sparse: it is already present in an archetype; register sparse before the first archetype insert of this type",
+            std::any::type_name::<T>()
+        );
+        self.sparse_stores
+            .insert(type_id, Box::new(SparseSet::<T>::default()));
+        true
+    }
+
+    /// Returns `true` if `T` is registered as a sparse component.
+    pub fn is_sparse<T: Component>(&self) -> bool {
+        self.sparse_stores.contains_key(&TypeId::of::<T>())
+    }
+
+    /// Number of entities currently holding a sparse `T`.
+    ///
+    /// Returns `0` if `T` is not registered sparse.
+    pub fn sparse_len<T: Component>(&self) -> usize {
+        sparse_store_ref::<T>(&self.sparse_stores).map_or(0, |set| set.len())
+    }
+
+    /// Iterates over `(entity, &T)` for every entity holding a sparse `T`.
+    ///
+    /// Yields nothing if `T` is not registered sparse. Unlike queries, this
+    /// also reaches entities that hold *only* sparse components (no archetype
+    /// row), in dense storage order.
+    pub fn iter_sparse<T: Component>(&self) -> impl Iterator<Item = (Entity, &T)> + '_ {
+        sparse_store_ref::<T>(&self.sparse_stores)
+            .into_iter()
+            .flat_map(|set| set.iter())
     }
 
     // --- РЕСУРСЫ ---
@@ -277,9 +376,20 @@ impl World {
     }
 
     fn spawn_bundle_at_inner<B: Bundle>(&mut self, entity: Entity, bundle: B) {
+        let infos = B::component_infos();
+        // Bundles push straight into archetype columns, bypassing sparse
+        // routing -- a sparse type in a bundle would silently land in an
+        // archetype. Reject that loudly instead (documented limitation):
+        // spawn the dense components, then `add_component` the sparse one.
+        for info in &infos {
+            assert!(
+                !self.sparse_stores.contains_key(&info.type_id),
+                "spawn_bundle: {:?} is registered as a sparse component; bundles cannot carry sparse components -- spawn the dense components and add the sparse one with add_component instead",
+                info.type_id
+            );
+        }
         let tick = self.next_tick();
 
-        let infos = B::component_infos();
         // `push_into` pushes one value per bundle element; a duplicate component type
         // would push two values into one column and desynchronise it from the entity
         // list (breaking the table invariant that the unsafe code relies on).
@@ -322,6 +432,25 @@ impl World {
 
     fn add_component_inner<T: Component>(&mut self, entity: Entity, component: T) {
         let component_info = ComponentInfo::of::<T>();
+
+        // Sparse routing: a registered sparse type lives in its store, never
+        // in an archetype (no migration, no entity location created). The
+        // tick is taken before borrowing the store so the two `&mut`s do not
+        // overlap; `insert` preserves the added tick on overwrite. The
+        // `add_component` wrapper's `on_add` hooks (keyed on
+        // `has_component_type`, sparse-aware) run on a first insert exactly
+        // as on the archetype path.
+        if self.sparse_stores.contains_key(&component_info.type_id) {
+            let tick = self.next_tick();
+            if let Some(set) = sparse_store_mut::<T>(&mut self.sparse_stores) {
+                set.insert(entity, component, tick);
+                return;
+            }
+            // Unreachable in practice (the set is keyed by this exact
+            // `TypeId` at registration); fall through to the archetype path
+            // with `component` still owned if downcasting ever failed.
+        }
+
         let location = self.entity_locations.get(&entity).copied();
 
         // Overwrite in place when the entity already has `T`. Checking the
@@ -469,6 +598,16 @@ impl World {
     fn remove_component_inner<T: Component>(&mut self, entity: Entity) -> bool {
         // Логика удаления
         let component_info = ComponentInfo::of::<T>();
+
+        // Sparse routing: drop the value from its store. The `remove_component`
+        // wrapper has already run any `on_remove` hooks (via the sparse-aware
+        // `has_component_type`) while the value is still readable, exactly as
+        // on the archetype path. Unlike removing an entity's last dense
+        // component, this never despawns the entity.
+        if let Some(set) = sparse_store_mut::<T>(&mut self.sparse_stores) {
+            return set.remove(entity).is_some();
+        }
+
         let location = match self.entity_locations.get(&entity).copied() {
             Some(loc) => loc,
             None => return false,
@@ -596,6 +735,7 @@ impl World {
     }
 
     fn despawn_inner(&mut self, entity: Entity) {
+        let had_location = self.entity_locations.contains_key(&entity);
         if let Some((arch_idx, row)) = self.entity_locations.remove(&entity) {
             // SAFETY: `(arch_idx, row)` was just removed from `entity_locations`, which
             // always names a live row of that archetype, so `row < row_count()`.
@@ -606,6 +746,21 @@ impl World {
                     self.entity_locations.insert(moved_entity, (arch_idx, row));
                 }
             }
+            self.entities.deallocate(entity);
+        }
+        // Sparse values are dropped after the archetype row, across every
+        // registered store. An entity holding only sparse components has no
+        // archetype row; removing its sparse values still counts as a despawn
+        // for id-recycling purposes (a bare id with no values keeps the
+        // historical no-op behaviour, and a stale handle matches no store
+        // entry because stores are keyed by full `Entity`).
+        let mut removed_sparse = false;
+        for store in self.sparse_stores.values_mut() {
+            if store.remove_entity(entity) {
+                removed_sparse = true;
+            }
+        }
+        if !had_location && removed_sparse {
             self.entities.deallocate(entity);
         }
     }
@@ -637,9 +792,15 @@ impl World {
     }
 
     fn has_component_type(&self, entity: Entity, type_id: TypeId) -> bool {
-        self.entity_locations
+        let in_archetype = self
+            .entity_locations
             .get(&entity)
-            .is_some_and(|&(arch, _)| self.archetypes[arch].table.has_component(type_id))
+            .is_some_and(|&(arch, _)| self.archetypes[arch].table.has_component(type_id));
+        in_archetype
+            || self
+                .sparse_stores
+                .get(&type_id)
+                .is_some_and(|store| store.contains(entity))
     }
 
     fn run_hooks(&mut self, added: bool, type_id: TypeId, entity: Entity) {

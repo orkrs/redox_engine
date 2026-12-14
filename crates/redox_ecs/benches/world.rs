@@ -1,13 +1,15 @@
 //! ECS micro-benchmarks: `cargo bench -p redox_ecs`.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use redox_ecs::{ParallelQuery, Query, World};
+use redox_ecs::{Entity, ParallelQuery, Query, Sparse, World};
 use std::hint::black_box;
 
 #[derive(Clone, Copy)]
 struct Position(f32, #[allow(dead_code)] f32, #[allow(dead_code)] f32);
 #[derive(Clone, Copy)]
 struct Velocity(f32, #[allow(dead_code)] f32, #[allow(dead_code)] f32);
+#[derive(Clone, Copy)]
+struct Rare(u32);
 
 const N: usize = 100_000;
 
@@ -65,5 +67,52 @@ fn bench_migration(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_spawn, bench_iterate, bench_migration);
+fn bench_sparse(c: &mut Criterion) {
+    c.bench_function("sparse_insert_10k", |b| {
+        b.iter_batched(
+            || {
+                let mut world = World::new();
+                world.register_sparse::<Rare>();
+                let entities: Vec<_> = (0..10_000)
+                    .map(|i| world.spawn_bundle((Position(i as f32, 0.0, 0.0),)))
+                    .collect();
+                (world, entities)
+            },
+            |(mut world, entities)| {
+                for e in entities {
+                    world.add_component(e, Rare(1));
+                }
+                black_box(world)
+            },
+            BatchSize::LargeInput,
+        )
+    });
+
+    let mut world = World::new();
+    world.register_sparse::<Rare>();
+    for i in 0..10_000 {
+        let e = world.spawn_bundle((Position(i as f32, 0.0, 0.0), Velocity(1.0, 0.0, 0.0)));
+        world.add_component(e, Rare(i as u32));
+    }
+    let query = Query::<(Entity, &Position, Sparse<&Rare>)>::new();
+    c.bench_function("sparse_query_10k", |b| {
+        b.iter(|| {
+            let mut sum = 0.0f32;
+            let mut acc: u32 = 0;
+            for (_e, p, r) in query.iter(&world) {
+                sum += p.0;
+                acc += r.0;
+            }
+            black_box((sum, acc))
+        })
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_spawn,
+    bench_iterate,
+    bench_migration,
+    bench_sparse
+);
 criterion_main!(benches);

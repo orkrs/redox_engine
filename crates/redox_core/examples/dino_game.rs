@@ -25,7 +25,7 @@ use redox_render::{
     camera::Camera,
     light::{DirectionalLight, LightScene, PointLight},
     mesh::primitive::{create_cube, create_sphere},
-    systems::{MaterialHandle, MeshHandle, extract_render_objects, sync_assets_to_render},
+    systems::{MaterialHandle, MeshHandle, RenderExtractCache, sync_assets_to_render},
 };
 use redox_ui::context::UiContext;
 
@@ -197,6 +197,8 @@ async fn run() {
     );
 
     let mut last_time = Instant::now();
+    // Incremental extraction: unchanged objects are reused, not rebuilt.
+    let mut extract_cache = RenderExtractCache::new();
 
     let _ = event_loop.run_closure(move |event, control_flow| {
         if let Event::WindowEvent { event: ref we, .. } = event {
@@ -367,7 +369,8 @@ async fn run() {
                     ));
                 }
 
-                let render_objects = extract_render_objects(&world, &render_ctx);
+                let mut render_objects = Vec::new();
+                extract_cache.extract(&world, &render_ctx, &mut render_objects);
                 render_ctx.update_model_buffer(&render_objects);
 
                 // The renderer draws shadows, the scene and tone mapping; the HUD goes on top.

@@ -26,6 +26,7 @@
 
 use super::{NullFilter, QueryData, QueryFilter, ReadOnlyQueryData, TickCtx};
 use crate::archetype::Archetype;
+use crate::sparse::SparseStores;
 use crate::world::World;
 use std::marker::PhantomData;
 
@@ -68,6 +69,7 @@ where
     {
         QueryIter {
             archetypes: &world.archetypes,
+            sparse: &world.sparse_stores,
             ctx: TickCtx {
                 frame_tick: world.frame_tick,
             },
@@ -83,7 +85,10 @@ where
     /// at a time — this is what makes `&mut T` items sound.
     ///
     /// Every row yielded stamps its change tick on all components that `Q`
-    /// mutates, making them visible to [`Changed`](crate::query::filter::Changed).
+    /// mutates (archetype columns and sparse stores alike), making them
+    /// visible to [`Changed`](crate::query::filter::Changed) -- for sparse
+    /// components the stamp is observable through
+    /// [`World::component_tick`](crate::World::component_tick).
     pub fn iter_mut<'w>(&self, world: &'w mut World) -> QueryIterMut<'w, Q, F> {
         let ctx = TickCtx {
             frame_tick: world.frame_tick,
@@ -92,8 +97,16 @@ where
         // changed relative to the frame-start snapshot.
         let stamp_tick = world.next_tick();
         Self::assert_no_aliasing();
+        // Capture both storage fields of the exclusive `&mut World` as raw
+        // pointers (each `&mut` borrow ends at the conversion, so the two
+        // captures are sequential rather than simultaneous field borrows).
+        // The pointers are disjoint fields of the same consumed borrow:
+        // nothing else can access either storage during `'w`.
+        let archetypes_ptr: *mut [Archetype] = &mut world.archetypes[..];
+        let sparse_ptr: *mut SparseStores = &mut world.sparse_stores;
         QueryIterMut {
-            archetypes: &mut world.archetypes[..],
+            archetypes: archetypes_ptr,
+            sparse: sparse_ptr,
             ctx,
             stamp_tick,
             arch_index: 0,
@@ -142,6 +155,7 @@ where
 /// The iterator returned by [`Query::iter`].
 pub struct QueryIter<'w, Q: ReadOnlyQueryData, F: QueryFilter> {
     archetypes: &'w [Archetype],
+    sparse: &'w SparseStores,
     ctx: TickCtx,
     arch_index: usize,
     row: usize,
@@ -156,6 +170,7 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> 
             // Copy the shared slice reference out of `self` so the returned
             // items can borrow for `'w` rather than the `&mut self` call.
             let archetypes: &'w [Archetype] = self.archetypes;
+            let sparse: &'w SparseStores = self.sparse;
             let arch = archetypes.get(self.arch_index)?;
 
             if !Q::matches(arch) || !F::matches(arch, self.ctx) {
@@ -174,12 +189,21 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> 
                     continue;
                 }
 
+                // Sparse fetches are a per-row property on top of the
+                // archetype match: the row's entity must also hold the
+                // sparse component(s).
+                if !Q::sparse_row_matches(sparse, arch, row) {
+                    continue;
+                }
+
                 // SAFETY:
                 // - `arch` satisfies `Q::matches`, so all required columns exist.
                 // - `row` is within bounds.
+                // - `Q::sparse_row_matches` held for this row, so every sparse
+                //   fetch in `Q` finds its value in the stores.
                 // - `Q` is read-only and the world borrow is shared, so the
                 //   yielded references cannot alias anything mutable.
-                let item = unsafe { Q::fetch(arch, row) };
+                let item = unsafe { Q::fetch_with_sparse(sparse, arch, row) };
                 return Some(item);
             }
 
@@ -191,22 +215,26 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> 
 
 /// The iterator returned by [`Query::iter_mut`].
 ///
-/// Holds exclusive provenance over the world's archetypes for `'w` (captured
-/// as a raw pointer from the `&'w mut World` taken by [`Query::iter_mut`]);
-/// yields items tied to the same lifetime. Rows yielded are stamped as changed
-/// on every component type that `Q` mutates.
+/// Holds exclusive provenance over the world's archetypes and sparse stores
+/// for `'w` (captured as raw pointers from the `&'w mut World` taken by
+/// [`Query::iter_mut`]); yields items tied to the same lifetime. Rows yielded
+/// are stamped as changed on every component type that `Q` mutates, in
+/// archetype columns and sparse stores alike.
 ///
 /// # Safety invariant
-/// The pointer is derived from an exclusive borrow that is consumed by
-/// [`Query::iter_mut`], so nothing else can access the archetypes during `'w`.
-/// The iterator's own `&mut self` methods never touch the pointee.
+/// The pointers are derived from an exclusive borrow that is consumed by
+/// [`Query::iter_mut`], so nothing else can access the archetypes or the
+/// sparse stores during `'w` (the two pointers name disjoint fields of that
+/// one `World`). The iterator's own `&mut self` methods never touch the
+/// pointees.
 pub struct QueryIterMut<'w, Q: QueryData, F: QueryFilter> {
     archetypes: *mut [Archetype],
+    sparse: *mut SparseStores,
     ctx: TickCtx,
     stamp_tick: u32,
     arch_index: usize,
     row: usize,
-    _marker: PhantomData<(&'w mut [Archetype], (Q, F))>,
+    _marker: PhantomData<(&'w mut [Archetype], &'w mut SparseStores, (Q, F))>,
 }
 
 impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
@@ -220,6 +248,15 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
             // `Archetype` structs; previously yielded items point into the separately
             // heap-allocated column storage, which this reborrow does not retag.
             let archetypes: &'w mut [Archetype] = unsafe { &mut *self.archetypes };
+            // SAFETY: see the struct-level safety invariant; `sparse` was derived
+            // from the same `&'w mut World` consumed by `Query::iter_mut` (a
+            // disjoint field from `archetypes`), so it is valid and exclusively
+            // owned by this iterator for `'w`. The reborrow only covers the
+            // store map / boxed sets; previously yielded items point into the
+            // separately heap-allocated dense vectors, which this reborrow does
+            // not retag (iteration never inserts into or removes from a set, so
+            // those vectors never move while items are live).
+            let sparse: &'w mut SparseStores = unsafe { &mut *self.sparse };
             let arch = archetypes.get_mut(self.arch_index)?;
 
             if !Q::matches(arch) || !F::matches(arch, self.ctx) {
@@ -237,22 +274,39 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
                     continue;
                 }
 
+                // Sparse fetches are a per-row property on top of the
+                // archetype match: the row's entity must also hold the
+                // sparse component(s).
+                if !Q::sparse_row_matches(&*sparse, &*arch, row) {
+                    continue;
+                }
+
                 // Stamp change ticks on mutated component types before handing
-                // out references (the stamp does not alias the value bytes).
+                // out references (the stamps do not alias the value bytes):
+                // archetype columns above, sparse stores here.
                 let stamp_tick = self.stamp_tick;
                 Q::for_each_mutated(&mut |tid| {
                     if let Some(col) = arch.table.column_mut(tid) {
                         col.set_tick(row, stamp_tick);
                     }
                 });
+                Q::stamp_sparse_mutation(&mut *sparse, &*arch, row, stamp_tick);
 
                 let arch_ptr: *mut Archetype = arch;
+                let sparse_ptr: *mut SparseStores = sparse;
                 // SAFETY: `arch_ptr` points to an archetype that satisfies
-                // `Q::matches` with a valid in-bounds `row` (`row < row_count`); the
-                // exclusive world borrow plus the aliasing check in `iter_mut`
-                // (`assert_no_aliasing`) guarantee that the yielded `&mut` references
-                // are unique, and each (archetype, row) is yielded at most once.
-                let item = unsafe { Q::fetch_mut(&mut *arch_ptr, row) };
+                // `Q::matches` with a valid in-bounds `row` (`row < row_count`),
+                // and `Q::sparse_row_matches` held for this row, so every sparse
+                // fetch in `Q` finds its value in the stores. The exclusive
+                // world borrow covers both the archetypes and the sparse
+                // stores (disjoint fields of the consumed `&mut World`), and
+                // the aliasing check in `iter_mut` (`assert_no_aliasing`)
+                // guarantees that the yielded `&mut` references are unique --
+                // across dense columns and sparse stores alike, since both
+                // report under the same `TypeId` -- and each (archetype, row)
+                // is yielded at most once.
+                let item =
+                    unsafe { Q::fetch_mut_with_sparse(&mut *sparse_ptr, &mut *arch_ptr, row) };
                 return Some(item);
             }
 
