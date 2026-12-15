@@ -4589,6 +4589,7 @@ name = "redox_editor_assets"
 version = "0.1.0"
 dependencies = [
  "flume",
+ "image",
  "log",
  "redox_asset",
  "redox_matgraph",

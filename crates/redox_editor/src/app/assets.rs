@@ -166,6 +166,12 @@ impl EditorApp {
                         .log(format!("[ERROR] Cannot open Explorer: {err}"));
                 }
             }
+            AssetRequest::EncodeKtx2 { path } => match service.encode_ktx2(&path) {
+                Ok(out) => self.ui_ctx.log(format!("[INFO] Encoded {path} -> {out}")),
+                Err(err) => self
+                    .ui_ctx
+                    .log(format!("[ERROR] KTX2 encode of {path} failed: {err}")),
+            },
             AssetRequest::FocusImportLog { path } => {
                 self.ui_ctx.import_log.lock().focus(path);
             }

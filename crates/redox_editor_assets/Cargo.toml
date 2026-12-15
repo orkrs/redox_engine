@@ -12,7 +12,8 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-redox_asset = { path = "../redox_asset" }
+redox_asset = { path = "../redox_asset", features = ["encode"] }
+image = { workspace = true }
 redox_matgraph = { path = "../redox_matgraph" }
 redox_scene = { path = "../redox_scene" }
 redox_reflect = { path = "../redox_reflect" }

@@ -210,6 +210,29 @@ pub struct AssetService {
     thumbnails: ThumbnailService,
 }
 
+/// Whether `path` is a PNG/JPG image the KTX2 encoder accepts (same rule as
+/// `redox_cook::texture::is_convertible`).
+fn is_convertible_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+}
+
+/// Data textures are stored linear: normal maps, metallic-roughness and similar masks
+/// (same name heuristic as `redox_cook::texture::looks_linear`).
+fn looks_linear(path: &Path) -> bool {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "normal", "_nrm", "_n", "_mr", "rough", "metal", "_orm", "_ao", "mask",
+    ]
+    .iter()
+    .any(|marker| name.contains(marker))
+}
+
 impl AssetService {
     /// Opens the assets root with default import settings.
     pub fn open(assets_root: impl Into<PathBuf>) -> Result<Self, AssetServiceError> {
@@ -395,6 +418,45 @@ impl AssetService {
             }
             None => false,
         }
+    }
+
+    /// Encodes a registered PNG/JPG texture to a sibling `.ktx2` file (F9-01): UASTC with
+    /// mips via `redox_asset::encode_ktx2`, sRGB unless the file name looks like a data
+    /// texture (the same heuristic as `redox_cook::texture::encode_for_pack`; this crate
+    /// cannot depend on `redox_cook`, which depends on it). An existing sibling is replaced
+    /// — the button is the consent. Returns the written path relative to the assets root.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the asset is unknown, is not a convertible image, or encoding or
+    /// writing fails; on error nothing is written. Encoding runs on the calling thread
+    /// (Basis compression is internally parallel); the service watcher picks the new file up
+    /// as an ordinary added asset.
+    pub fn encode_ktx2(&self, path: &str) -> Result<String, String> {
+        let abs = self.registry.root().join(path);
+        if self.registry.guid_of(path).is_none() {
+            return Err(format!("unknown asset: {path}"));
+        }
+        if !is_convertible_image(&abs) {
+            return Err(format!("{path} is not a PNG/JPG image"));
+        }
+        let image = image::open(&abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+        let bytes = redox_asset::encode_ktx2(
+            &[image],
+            redox_asset::EncodeOptions {
+                srgb: !looks_linear(&abs),
+                ..redox_asset::EncodeOptions::default()
+            },
+        )
+        .map_err(|e| format!("{}: {e}", abs.display()))?;
+        let out_abs = abs.with_extension("ktx2");
+        std::fs::write(&out_abs, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", out_abs.display()))?;
+        let rel = out_abs
+            .strip_prefix(self.registry.root())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_owned());
+        Ok(rel)
     }
 
     /// Import log accumulated from queue events.

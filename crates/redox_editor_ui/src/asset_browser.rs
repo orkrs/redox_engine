@@ -55,6 +55,11 @@ pub enum AssetRequest {
         /// Path relative to the root.
         path: String,
     },
+    /// Encode a PNG/JPG texture to a sibling `.ktx2` (F9-01).
+    EncodeKtx2 {
+        /// Path relative to the root.
+        path: String,
+    },
 }
 
 /// Request to create a proxy object in the world for an asset (the browser never mutates the world).
@@ -463,6 +468,13 @@ impl AssetBrowserPanel {
                 self.material_opens.push(MaterialOpenRequest {
                     path: abs.clone(),
                     guid: Some(entry.guid),
+                });
+            }
+        }
+        if entry.kind == AssetKind::Texture && redox_cook::texture::is_convertible(&abs) {
+            if ui.button("Encode KTX2").clicked() {
+                self.requests.push(AssetRequest::EncodeKtx2 {
+                    path: entry.path.clone(),
                 });
             }
         }

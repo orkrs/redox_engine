@@ -5,3 +5,4 @@ pub mod lightmap;
 pub mod nav;
 pub mod probe_bake;
 pub mod project_cook;
+pub mod texture;

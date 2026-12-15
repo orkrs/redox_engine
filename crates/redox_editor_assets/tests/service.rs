@@ -320,3 +320,33 @@ fn fix_reassigns_a_missing_reference_to_an_existing_asset() {
     assert_eq!(changed, 1);
     assert!(service.missing_refs().is_empty());
 }
+
+#[test]
+fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
+    use redox_asset::{AssetLoader, Ktx2Loader};
+
+    let root = TempRoot::new("encode_ktx2");
+    let png = root.path().join("tex/rock.png");
+    fs::create_dir_all(png.parent().expect("parent")).expect("mkdir");
+    image::RgbaImage::from_fn(16, 16, |x, y| {
+        image::Rgba([x as u8 * 16, y as u8 * 16, 7, 255])
+    })
+    .save(&png)
+    .expect("write png");
+    write(root.path(), "notes.txt", b"hello");
+    let service = AssetService::open(root.path()).expect("open");
+
+    let out = service.encode_ktx2("tex/rock.png").expect("encode");
+    assert_eq!(out, "tex/rock.ktx2");
+    let bytes = fs::read(root.path().join("tex/rock.ktx2")).expect("read ktx2");
+    let tex = Ktx2Loader::default().load(&bytes).expect("loadable ktx2");
+    assert_eq!(tex.width, 16);
+    assert!(!tex.levels.is_empty(), "mip chain present");
+
+    assert!(service.encode_ktx2("notes.txt").is_err(), "not an image");
+    assert!(
+        !root.path().join("notes.ktx2").exists(),
+        "nothing written on error"
+    );
+    assert!(service.encode_ktx2("missing.png").is_err(), "unknown asset");
+}
