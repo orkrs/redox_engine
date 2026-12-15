@@ -353,12 +353,11 @@ pub fn nav_move_system(world: &mut World, dt: f32) {
         None => NavSystemScratch::default(),
     };
     plan_moves(world, dt, nav.as_ref(), &mut scratch.plan);
+    let plan = std::mem::take(&mut scratch.plan);
     if let Some(mut n) = nav.take() {
         n.scratch = scratch;
         world.insert_resource(n);
-        scratch = NavSystemScratch::default();
     }
-    let plan = std::mem::take(&mut scratch.plan);
     for step in plan {
         match step {
             Move::Controlled {
