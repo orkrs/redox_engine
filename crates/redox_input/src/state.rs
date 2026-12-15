@@ -85,39 +85,74 @@ impl InputState {
 
     /// Process a winit `WindowEvent` and update internal state accordingly.
     pub fn process_window_event(&mut self, event: &winit::event::WindowEvent) {
-        use winit::event::{ElementState, WindowEvent};
+        use winit::event::WindowEvent;
 
         self.text.process_window_event(event);
 
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
-                if let winit::keyboard::PhysicalKey::Code(key_code) = event.physical_key {
-                    match event.state {
-                        ElementState::Pressed => self.keyboard.press(key_code),
-                        ElementState::Released => self.keyboard.release(key_code),
-                    }
-                }
+                self.on_key(&event.physical_key, event.state);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse
-                    .set_position(position.x as f32, position.y as f32);
+                self.on_cursor_moved(position.x, position.y);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let btn = crate::mouse::MouseButton::from(*button);
-                match state {
-                    ElementState::Pressed => self.mouse.press(btn),
-                    ElementState::Released => self.mouse.release(btn),
-                }
+                self.on_mouse_button(*state, *button);
             }
-            WindowEvent::MouseWheel { delta, .. } => match delta {
-                winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
-                    self.mouse.scroll(*dx, *dy);
-                }
-                winit::event::MouseScrollDelta::PixelDelta(pos) => {
-                    self.mouse.scroll(pos.x as f32, pos.y as f32);
-                }
-            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.on_mouse_wheel(delta);
+            }
             _ => {}
+        }
+    }
+
+    /// One physical key press or release. Split out of [`Self::process_window_event`] because
+    /// a winit `KeyEvent` cannot be constructed outside winit (it has a crate-private field),
+    /// so tests drive this with a `PhysicalKey` directly.
+    fn on_key(
+        &mut self,
+        physical_key: &winit::keyboard::PhysicalKey,
+        state: winit::event::ElementState,
+    ) {
+        use winit::event::ElementState;
+
+        if let winit::keyboard::PhysicalKey::Code(key_code) = physical_key {
+            match state {
+                ElementState::Pressed => self.keyboard.press(*key_code),
+                ElementState::Released => self.keyboard.release(*key_code),
+            }
+        }
+    }
+
+    /// Cursor moved to (`x`, `y`) logical pixels.
+    fn on_cursor_moved(&mut self, x: f64, y: f64) {
+        self.mouse.set_position(x as f32, y as f32);
+    }
+
+    /// One mouse button press or release.
+    fn on_mouse_button(
+        &mut self,
+        state: winit::event::ElementState,
+        button: winit::event::MouseButton,
+    ) {
+        use winit::event::ElementState;
+
+        let btn = crate::mouse::MouseButton::from(button);
+        match state {
+            ElementState::Pressed => self.mouse.press(btn),
+            ElementState::Released => self.mouse.release(btn),
+        }
+    }
+
+    /// One mouse wheel step, line-based or pixel-based.
+    fn on_mouse_wheel(&mut self, delta: &winit::event::MouseScrollDelta) {
+        match delta {
+            winit::event::MouseScrollDelta::LineDelta(dx, dy) => {
+                self.mouse.scroll(*dx, *dy);
+            }
+            winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                self.mouse.scroll(pos.x as f32, pos.y as f32);
+            }
         }
     }
 }
@@ -334,5 +369,129 @@ mod tests {
 
         input.process_window_event(&WindowEvent::Ime(Ime::Disabled));
         assert!(input.text.preedit().is_none());
+    }
+
+    // ---- window-event device branches (F8-08) ----
+
+    #[test]
+    fn keyboard_press_and_release_drive_keyboard_state() {
+        use winit::event::ElementState;
+        use winit::keyboard::PhysicalKey;
+
+        let mut input = InputState::new();
+        let space = PhysicalKey::Code(KeyCode::Space);
+        input.on_key(&space, ElementState::Pressed);
+        assert!(input.keyboard.is_pressed(KeyCode::Space));
+        assert!(input.keyboard.just_pressed(KeyCode::Space));
+        input.on_key(&space, ElementState::Released);
+        assert!(!input.keyboard.is_pressed(KeyCode::Space));
+        // An unidentified physical key touches nothing.
+        input.on_key(
+            &PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+            ElementState::Pressed,
+        );
+        assert!(!input.keyboard.is_pressed(KeyCode::Space));
+    }
+
+    #[test]
+    fn cursor_moved_updates_mouse_position_and_delta() {
+        let mut input = InputState::new();
+        input.process_window_event(&WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(10.0, 20.0),
+        });
+        assert_eq!(input.mouse.position, [10.0, 20.0]);
+        assert_eq!(input.mouse.delta, [10.0, 20.0]);
+        input.begin_frame();
+        input.process_window_event(&WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(7.0, 20.0),
+        });
+        assert_eq!(input.mouse.position, [7.0, 20.0]);
+        assert_eq!(input.mouse.delta, [-3.0, 0.0]);
+    }
+
+    #[test]
+    fn mouse_input_press_and_release_drive_mouse_state() {
+        use winit::event::{ElementState, MouseButton as WinitButton};
+
+        let mut input = InputState::new();
+        let press = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: WinitButton::Left,
+        };
+        input.process_window_event(&press);
+        assert!(input.mouse.is_pressed(MouseButton::Left));
+        assert!(input.mouse.just_pressed(MouseButton::Left));
+
+        input.begin_frame();
+        assert!(!input.mouse.just_pressed(MouseButton::Left));
+
+        let release = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: WinitButton::Left,
+        };
+        input.process_window_event(&release);
+        assert!(!input.mouse.is_pressed(MouseButton::Left));
+        assert!(input.mouse.just_released(MouseButton::Left));
+    }
+
+    #[test]
+    fn mouse_wheel_line_delta_accumulates_scroll() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let mut input = InputState::new();
+        for _ in 0..2 {
+            input.process_window_event(&WindowEvent::MouseWheel {
+                device_id: winit::event::DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: TouchPhase::Moved,
+            });
+        }
+        assert_eq!(input.mouse.scroll_delta, [0.0, 2.0]);
+    }
+
+    #[test]
+    fn mouse_wheel_pixel_delta_accumulates_scroll() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let mut input = InputState::new();
+        input.process_window_event(&WindowEvent::MouseWheel {
+            device_id: winit::event::DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(3.0, -2.0)),
+            phase: TouchPhase::Moved,
+        });
+        assert_eq!(input.mouse.scroll_delta, [3.0, -2.0]);
+    }
+
+    #[test]
+    fn analog_action_at_exactly_half_travel_is_inactive() {
+        let mut input = InputState::new();
+        input
+            .actions
+            .add("Steer", ActionBinding::PadAxis(GamepadAxis::LeftStickX));
+        input.gamepads.set_deadzone(0.0);
+
+        for value in [0.5, -0.5] {
+            input
+                .gamepads
+                .set_axis(GamepadId(0), GamepadAxis::LeftStickX, value);
+            assert!(
+                !input.action_active("Steer"),
+                "exactly {value} of travel must be inactive"
+            );
+            assert!((input.action_value("Steer") - value).abs() < 1e-5);
+        }
+        for value in [0.5001, -0.5001] {
+            input
+                .gamepads
+                .set_axis(GamepadId(0), GamepadAxis::LeftStickX, value);
+            assert!(
+                input.action_active("Steer"),
+                "just past {value} of travel must be active"
+            );
+        }
     }
 }
