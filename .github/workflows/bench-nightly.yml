@@ -55,7 +55,7 @@ jobs:
           cargo bench -p redox_render --bench meshlets     -- $flags
       - name: trend + regression report (non-blocking)
         run: python3 scripts/bench_trend.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: criterion-nightly
