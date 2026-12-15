@@ -11,7 +11,11 @@ workspace = true
 [lib]
 path = "src/ecs.rs"
 
+[features]
+mimalloc-global = ["dep:mimalloc"]
+
 [dependencies]
+mimalloc = { workspace = true, optional = true }
 # Используем общие версии из workspace
 glam = { workspace = true }
 rayon = { workspace = true }

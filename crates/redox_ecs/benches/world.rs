@@ -131,6 +131,10 @@ fn bench_sparse(c: &mut Criterion) {
     });
 }
 
+#[cfg(feature = "mimalloc-global")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 criterion_group!(
     benches,
     bench_spawn,

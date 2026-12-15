@@ -146,5 +146,9 @@ fn bench_radius(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "mimalloc-global")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 criterion_group!(benches, bench_avoidance, bench_radius);
 criterion_main!(benches);

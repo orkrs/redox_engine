@@ -95,5 +95,9 @@ fn bench_systems(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "mimalloc-global")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 criterion_group!(benches, bench_systems);
 criterion_main!(benches);

@@ -94,3 +94,5 @@ tracy-client = { version = "=0.19.1", default-features = false, features = ["ena
 # Crash-tail ring + file locks for redox_log (ADR 0022).
 memmap2 = "0.9"
 fs2 = "0.4"
+# Pinned: F12-04 gate numbers are tied to this allocator build (ADR 0023).
+mimalloc = { version = "=0.1.52", default-features = false, features = ["v2"] }

@@ -12,6 +12,7 @@ workspace = true
 path = "src/lib.rs"
 
 [features]
+mimalloc-global = ["dep:mimalloc"]
 # Runtime shader hot-reload: `shader::load()` reads `.wgsl` files from disk
 # instead of the embedded copies. A watcher that recreates shader modules and
 # pipelines on file change is planned follow-up wiring.
@@ -20,6 +21,7 @@ shader-hot-reload = ["dep:notify"]
 tracy = ["redox_profile/tracy"]
 
 [dependencies]
+mimalloc = { workspace = true, optional = true }
 parking_lot = "0.12"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Internal crates

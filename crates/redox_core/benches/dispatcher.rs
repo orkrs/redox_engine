@@ -118,5 +118,9 @@ fn bench_run_if_false(c: &mut Criterion) {
     });
 }
 
+#[cfg(feature = "mimalloc-global")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 criterion_group!(benches, bench_seq, bench_parallel, bench_run_if_false);
 criterion_main!(benches);

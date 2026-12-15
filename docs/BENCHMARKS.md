@@ -34,6 +34,14 @@ nightly summary as SKIPPED so they never silently vanish): `redox_render` GPU su
 `fog_shafts_gpu`), editor scene-io/asset-scan numbers (`redox_editor` bench tests),
 outliner 50k build (`redox_editor_scene`).
 
+## F12-04: mimalloc gate (2026-12-15)
+
+Interleaved A/B over this suite (system allocator vs mimalloc 0.1.52 `v2`,
+opt-in `mimalloc-global` per bench crate): geomean +5.6% (grey zone), worst
+bench −8.4%, median peak RSS +58% — **rejected as default** by the pre-set
+gate; full numbers and decision in `docs/adr/0023-mimalloc-gate-rejected.md`.
+The feature stays as measurement scaffolding for a future re-test.
+
 | Benchmark | Time |
 |---|---|
 | `spawn_bundle_100k` (two components per entity) | ~17.5 ms |

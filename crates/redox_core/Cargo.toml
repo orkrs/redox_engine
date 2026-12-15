@@ -9,12 +9,14 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+mimalloc-global = ["dep:mimalloc"]
 # Rebuild shader-backed passes when a .wgsl file changes (dev builds).
 shader-hot-reload = ["redox_render/shader-hot-reload"]
 # Tracy CPU+GPU zones via the redox_profile shim (ADR 0021).
 tracy = ["redox_profile/tracy", "redox_render/tracy"]
 
 [dependencies]
+mimalloc = { workspace = true, optional = true }
 redox_math = { path = "../redox_math" }
 redox_ecs = { path = "../redox_ecs" }
 redox_render = { path = "../redox_render" }

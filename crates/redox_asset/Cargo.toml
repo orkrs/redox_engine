@@ -12,6 +12,7 @@ workspace = true
 path = "src/lib.rs"
 
 [features]
+mimalloc-global = ["dep:mimalloc"]
 # In-memory KTX2 builder (`redox_asset::testing`) for tests of other crates.
 testing = []
 # Basis Universal (UASTC / ETC1S) transcoding; builds the C++ transcoder.
@@ -23,6 +24,7 @@ encode = ["basis"]
 pak-fb-index = ["dep:flatbuffers"]
 
 [dependencies]
+mimalloc = { workspace = true, optional = true }
 redox_ecs = { path = "../redox_ecs" }
 image = { workspace = true }
 gltf = { workspace = true }
