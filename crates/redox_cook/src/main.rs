@@ -53,7 +53,7 @@ use std::process::ExitCode;
 
 use redox_asset::{AssetRegistry, PakCompression, PakReader, PakWriter};
 
-const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress|--codec stored|lz4|zstd] [--zstd-level N] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
+const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress|--codec stored|lz4|zstd] [--zstd-level N] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook shader-check <files.spv...>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
   redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]\n  redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]";
 
 /// A parsed command line.
@@ -73,6 +73,7 @@ enum Command {
     List(PathBuf),
     Verify(PathBuf),
     TextureInfo(PathBuf),
+    ShaderCheck(redox_cook::shader_check::ShaderCheckJob),
     BakeIbl {
         input: PathBuf,
         out: PathBuf,
@@ -182,6 +183,16 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ["texture", args @ ..] => texture::parse_texture(args).map(Command::Texture),
         ["verify", pak] => Ok(Command::Verify(pak.into())),
         ["texture-info", file] => Ok(Command::TextureInfo(file.into())),
+        ["shader-check", files @ ..] => {
+            if files.is_empty() {
+                return Err("shader-check needs at least one .spv file".into());
+            }
+            Ok(Command::ShaderCheck(
+                redox_cook::shader_check::ShaderCheckJob {
+                    inputs: files.iter().map(PathBuf::from).collect(),
+                },
+            ))
+        }
         ["bake-ibl", input, out] => Ok(Command::BakeIbl {
             input: input.into(),
             out: out.into(),
@@ -324,6 +335,11 @@ fn run(command: Command) -> Result<u8, String> {
         Command::TextureInfo(file) => {
             let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             println!("{}", texture_info(&bytes)?);
+            Ok(0)
+        }
+        Command::ShaderCheck(job) => {
+            let checked = redox_cook::shader_check::run_shader_check(&job)?;
+            println!("shader-check ok: {checked} file(s) passed spirv-val + spirv-opt + naga");
             Ok(0)
         }
         Command::BakeIbl { input, out } => {

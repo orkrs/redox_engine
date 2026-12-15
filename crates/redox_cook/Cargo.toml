@@ -31,6 +31,8 @@ image = { workspace = true }
 ktx2 = "0.5"
 redox_render = { path = "../redox_render" }
 ron = { workspace = true }
+# `shader-check` (F9-11): naga SPIR-V validation next to spirv-val/spirv-opt.
+naga = { version = "30", features = ["spv-in"] }
 # World cells for `bake-hlod`.
 redox_scene = { path = "../redox_scene" }
 wgpu = { workspace = true, optional = true }

@@ -63,12 +63,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libasound2-dev libdbus-1-dev libudev-dev
+            build-essential pkg-config libasound2-dev libdbus-1-dev libudev-dev spirv-tools
       - uses: Swatinem/rust-cache@v2
       - name: cargo build --workspace
         run: cargo build --workspace
       - name: cargo test --workspace
         run: cargo test --workspace --no-fail-fast
+      - name: shader-check gate (F9-11)
+        run: cargo run -p redox_cook -- shader-check crates/redox_cook/tests/data/tiny.frag.spv
+        env:
+          # apt spirv-tools lags the pinned v2026.4; the gate itself still runs fully.
+          REDOX_EXTERNAL_TOOLS_UNPINNED: "1"
 
   # EDT-C4 step 2 — headless editor path (validate → import → cook).
   # Gated: `redox_cook validate`, `import`, and `cook` land with EDT-B8 / EDT-C1.
