@@ -6,7 +6,7 @@
 use redox_asset::{AssetId, Handle};
 use redox_audio::{
     AudioContext, AudioData, AudioListener, SpatialAudioEmitter, emitter_playback_system,
-    emitter_target_volume,
+    emitter_target_cutoff, emitter_target_volume,
 };
 use redox_ecs::{Entity, World};
 use redox_math::Vec3;
@@ -126,4 +126,67 @@ fn an_occluded_emitter_is_quieter_than_a_clear_one() {
     };
     assert!(volume(blocked) < volume(clear));
     assert!((volume(clear) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn an_occluded_emitter_gets_a_lower_lowpass_cutoff_than_a_clear_one() {
+    let mut world = world();
+    let blocked = playing_emitter(&mut world, None);
+    let half = playing_emitter(&mut world, None);
+    let clear = playing_emitter(&mut world, None);
+    let ctx_mut = world.get_resource_mut::<AudioContext>().unwrap();
+    ctx_mut.set_emitter_occlusion(blocked, 1.0);
+    ctx_mut.set_emitter_occlusion(half, 0.5);
+    let ctx = world.get_resource::<AudioContext>().unwrap();
+    let cutoff_blocked = emitter_target_cutoff(ctx, blocked);
+    let cutoff_half = emitter_target_cutoff(ctx, half);
+    let cutoff_clear = emitter_target_cutoff(ctx, clear);
+    assert!(
+        cutoff_blocked < cutoff_half && cutoff_half < cutoff_clear,
+        "cutoffs blocked {cutoff_blocked} < half {cutoff_half} < clear {cutoff_clear}"
+    );
+    assert!(
+        (cutoff_clear - 20_000.0).abs() < 1e-3,
+        "clear {cutoff_clear}"
+    );
+    assert!(
+        (cutoff_blocked - 400.0).abs() < 1e-3,
+        "blocked {cutoff_blocked}"
+    );
+    assert!((cutoff_half - 10_200.0).abs() < 1e-3, "half {cutoff_half}");
+}
+
+#[test]
+fn with_a_device_an_occluded_emitter_voice_starts_and_stops_cleanly() {
+    let mut world = world();
+    if !available(&world) {
+        return;
+    }
+    let tone = load_tone(&mut world);
+    let e = playing_emitter(&mut world, Some(tone));
+    world
+        .get_resource_mut::<AudioContext>()
+        .unwrap()
+        .set_emitter_occlusion(e, 1.0);
+    emitter_playback_system(&mut world);
+    assert!(
+        has_voice(&world, e),
+        "occluded voice with its low-pass starts"
+    );
+    world
+        .get_resource_mut::<AudioContext>()
+        .unwrap()
+        .set_emitter_occlusion(e, 0.0);
+    emitter_playback_system(&mut world);
+    assert!(
+        has_voice(&world, e),
+        "clearing the occlusion keeps the voice"
+    );
+    world
+        .get_component_mut::<SpatialAudioEmitter>(e)
+        .unwrap()
+        .emitter
+        .stop();
+    emitter_playback_system(&mut world);
+    assert!(!has_voice(&world, e));
 }

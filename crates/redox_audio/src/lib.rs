@@ -43,7 +43,7 @@ pub use components::{
 pub use context::{AudioContext, sync_assets_to_audio, with_audio};
 pub use cues::{CueError, CueLibrary, CuePlay, CueRng, CueSelector, SoundCue, SplitMix64};
 pub use debug::AudioDebugDraw;
-pub use emitter_voices::{emitter_playback_system, emitter_target_volume};
+pub use emitter_voices::{emitter_playback_system, emitter_target_cutoff, emitter_target_volume};
 pub use loader::AudioLoader;
 pub use mixer::{
     DuckingController, MixerBus, MixerBusId, MixerGraph, PlayMode, PlayRequest, db_to_linear,

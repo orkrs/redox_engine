@@ -151,9 +151,9 @@ pub fn zone_weight(distance: f32, blend_distance: f32) -> f32 {
 /// Up to three solid hits are counted per emitter, mapped by [`occlusion_from_hits`].
 ///
 /// Per-emitter occlusion is written into [`crate::context::AudioContext`] via
-/// `AudioContext::set_emitter_occlusion` and applied to that emitter's volume through
-/// `AudioContext::emitter_volume`. This system does NOT touch the main-track lowpass:
-/// a per-source lowpass needs its own kira track per emitter, which is out of scope here.
+/// `AudioContext::set_emitter_occlusion` and applied to that emitter's volume and its own
+/// per-source low-pass cutoff (F8-06) by the playback system. This system does NOT touch
+/// the main-track lowpass.
 pub fn occlusion_raycast_system(world: &mut World) {
     let listener_entity = world
         .all_entities()

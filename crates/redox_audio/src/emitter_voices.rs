@@ -1,14 +1,17 @@
 //! Playback of [`SpatialAudioEmitter`]s through kira.
 //!
-//! A playing emitter with a cached sound gets its own spatial kira track (a "voice"). Every frame
-//! the voice follows the emitter's position and its occlusion-adjusted volume. The voice is freed
-//! when the emitter stops, loses its sound, is despawned, or its non-looping sound finishes.
-//! Without an audio device the system does nothing harmful: no voice is started.
+//! A playing emitter with a cached sound gets its own spatial kira track (a "voice") with its
+//! own low-pass filter. Every frame the voice follows the emitter's position, its
+//! occlusion-adjusted volume and its occlusion low-pass cutoff, so a blocked emitter is
+//! muffled independently of every other source (F8-06). The voice is freed when the emitter
+//! stops, loses its sound, is despawned, or its non-looping sound finishes. Without an audio
+//! device the system does nothing harmful: no voice is started.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use kira::Tween;
+use kira::effect::filter::FilterHandle;
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundHandle, StaticSoundSettings};
 use kira::track::SpatialTrackHandle;
@@ -53,9 +56,17 @@ pub fn emitter_target_volume(ctx: &AudioContext, entity: Entity, emitter: &Audio
     ctx.emitter_volume(entity, emitter.volume.max(0.0))
 }
 
+/// Low-pass cutoff in Hz an emitter should play at: the occlusion curve of `entity` mapped
+/// through [`AudioContext::lowpass_cutoff_from_occlusion`] (20 kHz clear, 400 Hz blocked).
+pub fn emitter_target_cutoff(ctx: &AudioContext, entity: Entity) -> f32 {
+    AudioContext::lowpass_cutoff_from_occlusion(ctx.get_emitter_occlusion(entity))
+}
+
 /// A spatial kira track playing one emitter's sound.
 pub(crate) struct EmitterVoice {
     track: SpatialTrackHandle,
+    /// Per-emitter occlusion low-pass (F8-06), driven every frame from the occlusion factor.
+    lowpass: FilterHandle,
     sound: StaticSoundHandle,
 }
 
@@ -70,6 +81,7 @@ impl AudioContext {
         position: Vec3,
         max_distance: f32,
         volume: f32,
+        cutoff_hz: f32,
         pitch: f32,
         looping: bool,
     ) -> bool {
@@ -79,9 +91,10 @@ impl AudioContext {
         let Some(mut data) = self.cached_sound(sound) else {
             return false;
         };
-        let Some(mut track) = self.spatial_track(position, max_distance) else {
+        let Some((mut track, mut lowpass)) = self.spatial_track(position, max_distance) else {
             return false;
         };
+        lowpass.set_cutoff(f64::from(cutoff_hz.max(20.0)), Tween::default());
         let mut settings = StaticSoundSettings::new()
             .volume(gain_to_db(volume))
             .playback_rate(f64::from(pitch.max(0.01)));
@@ -96,17 +109,28 @@ impl AudioContext {
             entity,
             EmitterVoice {
                 track,
+                lowpass,
                 sound: sound_handle,
             },
         );
         true
     }
 
-    /// Moves the voice of `entity` to `position` and sets its linear `volume`. No-op without a voice.
-    pub(crate) fn update_emitter_voice(&mut self, entity: Entity, position: Vec3, volume: f32) {
+    /// Moves the voice of `entity` to `position` and sets its linear `volume` and low-pass
+    /// `cutoff_hz`. No-op without a voice.
+    pub(crate) fn update_emitter_voice(
+        &mut self,
+        entity: Entity,
+        position: Vec3,
+        volume: f32,
+        cutoff_hz: f32,
+    ) {
         if let Some(voice) = self.emitter_voices.get_mut(&entity) {
             voice.track.set_position(position, Tween::default());
             voice.track.set_volume(gain_to_db(volume), Tween::default());
+            voice
+                .lowpass
+                .set_cutoff(f64::from(cutoff_hz.max(20.0)), Tween::default());
         }
     }
 
@@ -198,12 +222,14 @@ fn apply_snapshot(ctx: &mut AudioContext, snapshot: &EmitterSnapshot) {
         EmitterAction::Start => {
             if let Some(sound) = emitter.sound_handle {
                 let volume = emitter_target_volume(ctx, entity, emitter);
+                let cutoff = emitter_target_cutoff(ctx, entity);
                 ctx.start_emitter_voice(
                     entity,
                     sound,
                     emitter.position,
                     emitter.max_distance,
                     volume,
+                    cutoff,
                     emitter.pitch,
                     emitter.looping,
                 );
@@ -211,7 +237,8 @@ fn apply_snapshot(ctx: &mut AudioContext, snapshot: &EmitterSnapshot) {
         }
         EmitterAction::Update => {
             let volume = emitter_target_volume(ctx, entity, emitter);
-            ctx.update_emitter_voice(entity, emitter.position, volume);
+            let cutoff = emitter_target_cutoff(ctx, entity);
+            ctx.update_emitter_voice(entity, emitter.position, volume, cutoff);
         }
         EmitterAction::Stop => ctx.stop_emitter_voice(entity),
     }

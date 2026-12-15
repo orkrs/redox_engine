@@ -517,22 +517,26 @@ impl AudioContext {
         self.sound_cache.get(&handle.id()).cloned()
     }
 
-    /// A new spatial sub-track at `position`. It lives while its handle does. `None` without a
-    /// device or listener.
+    /// A new spatial sub-track at `position` with its own low-pass filter (the per-emitter
+    /// occlusion muffling of F8-06). It lives while its handle does. `None` without a device
+    /// or listener.
     pub(crate) fn spatial_track(
         &mut self,
         position: redox_math::Vec3,
         max_distance: f32,
-    ) -> Option<SpatialTrackHandle> {
+    ) -> Option<(SpatialTrackHandle, FilterHandle)> {
         let manager = self.manager.as_mut()?;
         let listener = self.listener.as_ref()?;
+        let mut builder = SpatialTrackBuilder::new().distances((0.1, max_distance.max(0.11)));
+        let lowpass = builder.add_effect(
+            FilterBuilder::new()
+                .mode(FilterMode::LowPass)
+                .cutoff(20_000.0),
+        );
         manager
-            .add_spatial_sub_track(
-                listener,
-                position,
-                SpatialTrackBuilder::new().distances((0.1, max_distance.max(0.11))),
-            )
+            .add_spatial_sub_track(listener, position, builder)
             .ok()
+            .map(|track| (track, lowpass))
     }
 }
 
