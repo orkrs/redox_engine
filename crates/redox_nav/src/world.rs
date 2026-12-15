@@ -7,6 +7,7 @@ use std::sync::Arc;
 use landmass::{Archipelago, IslandId};
 use redox_math::Vec3;
 
+use crate::avoid::AvoidanceParams;
 use crate::backend::{self, Arch};
 use crate::blockers::{Blocker, NavBlockerId};
 use crate::data::{AgentParams, NavAreaId, NavData, NavPolygon, NavTile};
@@ -32,6 +33,12 @@ pub struct NavWorld {
     pub(crate) next_blocker: u32,
     pub(crate) links: HashMap<NavLinkId, LinkEntry>,
     pub(crate) next_link: u32,
+    pub(crate) avoid_settings: crate::avoid::AvoidanceSettings,
+    pub(crate) avoid_acc: f32,
+    pub(crate) cached_desired: HashMap<crate::avoid::NavAgentId, Vec3>,
+    pub(crate) goals: HashMap<crate::avoid::NavAgentId, Option<Vec3>>,
+    pub(crate) neighbour_distance: f32,
+    pub(crate) avoid_ticks: u64,
 }
 
 impl NavWorld {
@@ -52,6 +59,12 @@ impl NavWorld {
             next_blocker: 0,
             links: HashMap::new(),
             next_link: 0,
+            avoid_settings: crate::avoid::AvoidanceSettings::default(),
+            avoid_acc: f32::INFINITY,
+            cached_desired: HashMap::new(),
+            goals: HashMap::new(),
+            neighbour_distance: AvoidanceParams::default().neighbour_distance,
+            avoid_ticks: 0,
         };
         for tile in &data.tiles {
             world.tiles.insert(tile.coord, tile.clone());

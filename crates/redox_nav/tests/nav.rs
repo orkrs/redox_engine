@@ -5,8 +5,8 @@
 
 use redox_math::Vec3;
 use redox_nav::{
-    AgentClass, AgentParams, AvoidanceParams, BakeError, NavAreaId, NavData, NavError,
-    NavFormatError, NavGeometry, NavLink, NavPolygon, NavTile, NavWorld, PathQueue, bake,
+    AgentClass, AgentParams, AvoidanceParams, AvoidanceSettings, BakeError, NavAreaId, NavData,
+    NavError, NavFormatError, NavGeometry, NavLink, NavPolygon, NavTile, NavWorld, PathQueue, bake,
     voxel_config,
 };
 
@@ -807,33 +807,8 @@ fn the_reduced_neighbourhood_does_not_cause_collisions_in_a_corridor() {
     );
 }
 
-#[test]
-#[ignore = "timing: run with --release -- --ignored --nocapture"]
-fn avoidance_bench_two_hundred_agents() {
-    let mut w = open_floor();
-    let mut agents = Vec::new();
-    for i in 0..200u16 {
-        let start = p(1.5 + f32::from(i % 20) * 0.8, 1.0 + f32::from(i / 20));
-        let id = w
-            .add_agent(start, 0.3, 2.0, AvoidanceParams::default())
-            .unwrap();
-        w.set_goal(id, Some(p(27.0, 6.0)));
-        agents.push((id, start, Vec3::ZERO));
-    }
-    let started = std::time::Instant::now();
-    let frames = 120;
-    for _ in 0..frames {
-        let desired = w.update_agents(1.0 / 60.0, &agents);
-        for (id, v) in desired {
-            if let Some(a) = agents.iter_mut().find(|a| a.0 == id) {
-                a.2 = v;
-                a.1 += v / 60.0;
-            }
-        }
-    }
-    let per_frame = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
-    eprintln!("200 agents: {per_frame:.3} ms per update");
-}
+// The per-update timing bench lives in benches/avoidance.rs (F8-03); the stage profiler
+// below stays as the path/avoidance cost splitter.
 
 /// Mean time of `update_agents` in milliseconds for `count` agents, with the integration of the
 /// agents outside the timed part.
@@ -880,4 +855,114 @@ fn profile_update_agents() {
             profile_update(count, true, 1.0),
         );
     }
+}
+
+// ---------------------------------------------------------------- throttling (F8-03)
+
+#[test]
+fn throttled_updates_return_the_cached_desired_velocity_between_ticks() {
+    let mut w = open_floor();
+    let a = w
+        .add_agent(p(3.0, 6.0), 0.4, 2.0, AvoidanceParams::default())
+        .unwrap();
+    let b = w
+        .add_agent(p(27.0, 6.0), 0.4, 2.0, AvoidanceParams::default())
+        .unwrap();
+    w.set_goal(a, Some(p(27.0, 6.0)));
+    w.set_goal(b, Some(p(3.0, 6.0)));
+    let agents = vec![(a, p(3.0, 6.0), Vec3::ZERO), (b, p(27.0, 6.0), Vec3::ZERO)];
+    let dt = 1.0 / 60.0;
+    let first = w.update_agents(dt, &agents);
+    assert_eq!(w.avoidance_ticks(), 1, "the first call recomputes");
+    let second = w.update_agents(dt, &agents);
+    assert_eq!(second, first, "a non-due call returns the cached velocity");
+    assert_eq!(
+        w.avoidance_ticks(),
+        1,
+        "a non-due call does not tick the backend"
+    );
+    // A changed goal recomputes on the very next call, without waiting for the interval.
+    w.set_goal(a, Some(p(3.0, 6.0)));
+    let _third = w.update_agents(dt, &agents);
+    assert_eq!(w.avoidance_ticks(), 2, "a goal change forces a recompute");
+}
+
+#[test]
+fn agents_without_a_goal_cost_almost_nothing() {
+    let mut w = open_floor();
+    let a = w
+        .add_agent(p(3.0, 6.0), 0.4, 2.0, AvoidanceParams::default())
+        .unwrap();
+    let b = w
+        .add_agent(p(27.0, 6.0), 0.4, 2.0, AvoidanceParams::default())
+        .unwrap();
+    let agents = vec![(a, p(3.0, 6.0), Vec3::ZERO), (b, p(27.0, 6.0), Vec3::ZERO)];
+    let dt = 1.0 / 60.0;
+    for _ in 0..10 {
+        let out = w.update_agents(dt, &agents);
+        assert!(
+            out.iter().all(|&(_, v)| v == Vec3::ZERO),
+            "sleeping agents want to stand still: {out:?}"
+        );
+    }
+    assert_eq!(
+        w.avoidance_ticks(),
+        0,
+        "sleeping agents never tick the backend"
+    );
+    w.set_goal(a, Some(p(27.0, 6.0)));
+    let _ = w.update_agents(dt, &agents);
+    assert_eq!(w.avoidance_ticks(), 1, "a goal wakes the world");
+}
+
+#[test]
+fn a_lower_update_rate_still_reaches_the_goal() {
+    fn crowd(throttled: bool) -> (usize, usize) {
+        let mut w = open_floor();
+        if !throttled {
+            w.set_avoidance_settings(AvoidanceSettings {
+                avoid_hz: 0.0,
+                path_hz: 4.0,
+            });
+        }
+        let mut agents = Vec::new();
+        for i in 0..100u16 {
+            let start = p(2.0 + f32::from(i % 10) * 1.0, 1.5 + f32::from(i / 10));
+            let id = w
+                .add_agent(start, 0.3, 2.0, AvoidanceParams::default())
+                .unwrap();
+            w.set_goal(id, Some(p(26.0 + f32::from(i % 10) * 0.2, 6.0)));
+            agents.push((id, start, Vec3::ZERO));
+        }
+        let dt = 1.0 / 60.0;
+        let mut frames = 0usize;
+        for frame in 0..(40.0 / dt) as usize {
+            let desired = w.update_agents(dt, &agents);
+            for (id, velocity) in desired {
+                if let Some(agent) = agents.iter_mut().find(|a| a.0 == id) {
+                    agent.2 = velocity;
+                    agent.1 += velocity * dt;
+                }
+            }
+            frames = frame + 1;
+            if agents.iter().filter(|a| a.1.x > 23.0).count() >= 90 {
+                break;
+            }
+        }
+        (agents.iter().filter(|a| a.1.x > 23.0).count(), frames)
+    }
+    let (reference_arrived, reference_frames) = crowd(false);
+    let (throttled_arrived, throttled_frames) = crowd(true);
+    assert!(
+        reference_arrived >= 90,
+        "reference: {reference_arrived}/100"
+    );
+    assert!(
+        throttled_arrived >= 90,
+        "throttled: {throttled_arrived}/100"
+    );
+    assert!(
+        (throttled_frames as f32) <= reference_frames as f32 * 1.3,
+        "throttled needed {throttled_frames} frames against the reference {reference_frames}"
+    );
 }

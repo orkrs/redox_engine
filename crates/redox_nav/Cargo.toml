@@ -21,3 +21,10 @@ rerecast = { version = "0.4", default-features = false, features = ["std", "libm
 landmass = "0.9"
 log = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "avoidance"
+harness = false

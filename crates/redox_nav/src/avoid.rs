@@ -3,6 +3,11 @@
 //! The backend keeps one set of avoidance settings per archipelago. [`NavWorld::add_agent`]
 //! applies the settings it is given, so the last agent added decides them; `max_neighbours`
 //! has no backend counterpart and is ignored.
+//!
+//! The backend step is throttled ([`AvoidanceSettings`]): between due ticks
+//! [`NavWorld::update_agents`] returns the cached desired velocity of the last tick, and when
+//! no listed agent has a goal and none has a neighbour the step is skipped entirely (agents
+//! sleep). Status queries therefore lag the backend by at most one avoidance interval.
 
 use redox_math::Vec3;
 
@@ -40,6 +45,27 @@ impl Default for AvoidanceParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NavAgentId(pub(crate) AgentHandle);
 
+/// Update rates of the avoidance step, in hertz.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvoidanceSettings {
+    /// How often the backend avoidance (and, with the landmass backend, the path following
+    /// inside it) recomputes desired velocities. Between recomputations the cached desired
+    /// velocity is returned unchanged. A non-positive or non-finite rate disables throttling.
+    pub avoid_hz: f32,
+    /// Intended path-refresh rate. The landmass backend folds path following into its own
+    /// step, so this rate is recorded for the direct-ORCA backend and has no effect yet.
+    pub path_hz: f32,
+}
+
+impl Default for AvoidanceSettings {
+    fn default() -> Self {
+        Self {
+            avoid_hz: 20.0,
+            path_hz: 4.0,
+        }
+    }
+}
+
 /// What an agent is doing, as the navigation backend reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentStatus {
@@ -75,6 +101,7 @@ impl NavWorld {
         options.neighbourhood = params.neighbour_distance;
         options.avoidance_time_horizon = params.time_horizon;
         options.obstacle_avoidance_time_horizon = params.obstacle_time_horizon;
+        self.neighbour_distance = params.neighbour_distance;
         let handle = self
             .archipelago
             .add_agent(backend::agent(position, radius, max_speed));
@@ -87,13 +114,47 @@ impl NavWorld {
             return false;
         }
         self.archipelago.remove_agent(id.0);
+        self.goals.remove(&id);
+        self.cached_desired.remove(&id);
         true
     }
 
     /// Sets where the agent wants to go; `None` makes it stand still (it still avoids others).
+    ///
+    /// Repeating the current goal does not disturb the throttle; changing it makes the next
+    /// [`NavWorld::update_agents`] recompute immediately.
     pub fn set_goal(&mut self, id: NavAgentId, goal: Option<Vec3>) {
         if let Some(agent) = self.archipelago.get_agent_mut(id.0) {
             agent.current_target = goal.map(backend::to_lm);
+            if self.goals.insert(id, goal) != Some(goal) {
+                self.avoid_acc = self.avoid_interval();
+            }
+        }
+    }
+
+    /// The avoidance update rates in effect.
+    pub fn avoidance_settings(&self) -> AvoidanceSettings {
+        self.avoid_settings
+    }
+
+    /// Sets the avoidance update rates; the next update recomputes immediately.
+    pub fn set_avoidance_settings(&mut self, settings: AvoidanceSettings) {
+        self.avoid_settings = settings;
+        self.avoid_acc = self.avoid_interval();
+    }
+
+    /// How many backend avoidance steps have run (diagnostic for throttling and sleeping).
+    pub fn avoidance_ticks(&self) -> u64 {
+        self.avoid_ticks
+    }
+
+    /// Seconds between backend steps, or 0 when throttling is disabled.
+    fn avoid_interval(&self) -> f32 {
+        let hz = self.avoid_settings.avoid_hz;
+        if hz.is_finite() && hz > 0.0 {
+            1.0 / hz
+        } else {
+            0.0
         }
     }
 
@@ -110,6 +171,12 @@ impl NavWorld {
     /// Gives the backend the current position and velocity of each agent, advances the
     /// avoidance by `dt` seconds and returns the desired velocity of each listed agent.
     ///
+    /// The backend step is throttled by [`AvoidanceSettings`]: on calls that are not due the
+    /// desired velocity of the last due tick is returned unchanged, and when no listed agent
+    /// has a goal and none has a neighbour within `neighbour_distance` the backend step is
+    /// skipped (the agents sleep at a zero desired velocity). Pass `dt` values from the
+    /// caller's frame clock; the backend advances by the accumulated interval.
+    ///
     /// Agents not listed keep their last state. Unknown ids are left out of the result.
     pub fn update_agents(
         &mut self,
@@ -122,14 +189,78 @@ impl NavWorld {
                 agent.velocity = backend::to_lm(velocity);
             }
         }
-        self.archipelago.update(dt);
-        poses
+        self.avoid_acc += if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let interval = self.avoid_interval();
+        let cache_complete = poses
             .iter()
-            .filter_map(|&(id, _, _)| {
-                self.archipelago
-                    .get_agent(id.0)
-                    .map(|agent| (id, backend::from_lm(*agent.get_desired_velocity())))
-            })
-            .collect()
+            .all(|&(id, _, _)| self.cached_desired.contains_key(&id));
+        if self.avoid_acc < interval && cache_complete {
+            return poses
+                .iter()
+                .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v)))
+                .collect();
+        }
+        let step_dt = self.avoid_acc.min(0.25);
+        self.avoid_acc = 0.0;
+        if self.agents_asleep(poses) {
+            for &(id, _, _) in poses {
+                if self.archipelago.get_agent(id.0).is_some() {
+                    self.cached_desired.insert(id, Vec3::ZERO);
+                }
+            }
+            return poses
+                .iter()
+                .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v)))
+                .collect();
+        }
+        self.archipelago.update(step_dt);
+        self.avoid_ticks += 1;
+        let mut out = Vec::with_capacity(poses.len());
+        for &(id, _, _) in poses {
+            if let Some(agent) = self.archipelago.get_agent(id.0) {
+                let velocity = backend::from_lm(*agent.get_desired_velocity());
+                self.cached_desired.insert(id, velocity);
+                out.push((id, velocity));
+            }
+        }
+        out
+    }
+
+    /// True when every listed agent is goal-less and no two agents of the world (listed or
+    /// not) stand within `neighbour_distance` of a listed one: nobody can move or be pushed.
+    fn agents_asleep(&self, poses: &[(NavAgentId, Vec3, Vec3)]) -> bool {
+        if poses.is_empty() {
+            return true;
+        }
+        let goal_less = poses
+            .iter()
+            .all(|&(id, _, _)| self.goals.get(&id).copied().flatten().is_none());
+        if !goal_less {
+            return false;
+        }
+        let mut grid = crate::grid::UniformGrid::new(2.0)
+            .unwrap_or_else(|| crate::grid::UniformGrid::new(1.0).expect("positive cell size"));
+        let mut slot_of: std::collections::HashMap<AgentHandle, usize> =
+            std::collections::HashMap::new();
+        for (slot, handle) in self.archipelago.get_agent_ids().enumerate() {
+            let Some(agent) = self.archipelago.get_agent(handle) else {
+                continue;
+            };
+            let position = backend::from_lm(agent.position);
+            grid.insert(slot, position.x, position.z);
+            slot_of.insert(handle, slot);
+        }
+        let mut near: Vec<usize> = Vec::new();
+        for &(id, position, _) in poses {
+            let Some(&slot) = slot_of.get(&id.0) else {
+                continue;
+            };
+            near.clear();
+            grid.query(position.x, position.z, self.neighbour_distance, &mut near);
+            if near.iter().any(|&other| other != slot) {
+                return false;
+            }
+        }
+        true
     }
 }

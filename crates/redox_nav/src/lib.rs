@@ -29,7 +29,7 @@ mod systems;
 mod voxel;
 mod world;
 
-pub use avoid::{AgentStatus, AvoidanceParams, NavAgentId};
+pub use avoid::{AgentStatus, AvoidanceParams, AvoidanceSettings, NavAgentId};
 pub use bake::{NavGeometry, bake};
 pub use blockers::NavBlockerId;
 pub use components::{

@@ -25,6 +25,28 @@ The cursor sampler is bitwise-identical to `sample` (determinism test in
 headroom is the HashMap-by-name track lookup, which needs the track-storage
 migration planned with F7-07's format.
 
+## F8-03: nav avoidance (`cargo bench -p redox_nav --bench avoidance`, 2026-12-15)
+
+Linux, Intel Core i5-12400F, release profile. Open 30x12 m floor; agents start on a grid
+and walk to one goal. Each iteration is one 60 Hz `update_agents` call plus the harness-side
+integration of the desired velocities, so the backend-only cost is lower than the numbers
+below. `throttled_call` uses the default 20 Hz avoidance throttle (cached desired velocity
+between backend ticks); `due_tick` disables throttling, so every call is a backend tick (the
+peak a throttled frame can hit); `no_goal` is the sleeping case (no goals, no neighbours).
+
+| Agents | Throttled call (amortised per frame) | Due tick (throttle off) | No goal (sleeping) |
+|---|---|---|---|
+| 50 | ~169 us | ~474 us | ~142 us |
+| 100 | ~360 us | ~1.11 ms | ~299 us |
+| 200 | ~782 us | ~2.32 ms | ~602 us |
+| 400 | ~1.19 ms | ~3.19 ms | ~919 us |
+
+The NAV-05 target (200 agents < 1 ms) is met amortised with the default throttle: 0.78 ms
+per frame call at 200 agents, harness integration included. The backend tick peak is
+2.32 ms every third frame. NAV-05 step 3 (direct `dodgy_2d` + uniform grid) is gated on
+step 2 missing the target and was not triggered; revisit it if the due-tick peak matters.
+Path-only baseline from the stage profile: ~0.45 ms at 200 agents.
+
 ## F7-07: offline clip optimization (`bake-clips`, 2026-12-14)
 
 `redox_cook bake-clips assets/foxrun/Fox.glb <out>` (tolerance 1.0 mm,
