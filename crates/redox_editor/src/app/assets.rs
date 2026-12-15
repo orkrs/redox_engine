@@ -1,10 +1,11 @@
 //! Asset service wiring of the editor: opens the assets root, ticks the service once per frame,
 //! applies the browser's requests and the diagnostics panel's actions, and keeps the browser fresh.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::EditorApp;
-use redox_editor_assets::{AssetChange, AssetService, DeleteOutcome};
+use redox_editor_assets::{AssetChange, AssetService, DeleteOutcome, LiveStreamStatus};
 use redox_editor_ui::EditorUiCtx;
 use redox_editor_ui::asset_browser::AssetRequest;
 use redox_editor_ui::asset_report::{AssetReportPanel, ReportAction, has_problems};
@@ -95,6 +96,62 @@ impl EditorApp {
                 self.last_asset_refresh = Instant::now();
             }
         }
+        self.sync_texture_streamer(open_path.as_deref());
+    }
+
+    /// Streams the selected GPU texture for the browser's live status line (F9-02) and
+    /// publishes residency into the browser model. Display only: the viewport keeps its
+    /// whole-loaded texture path, and previously selected textures stay tracked (their
+    /// states are header-sized; no eviction is wired yet).
+    fn sync_texture_streamer(&mut self, selected: Option<&str>) {
+        if let Some(path) = selected {
+            let is_gpu = Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ktx2" | "basis"));
+            let current = self
+                .streamed_tex
+                .as_ref()
+                .is_some_and(|(current, _)| current == path);
+            if is_gpu
+                && !current
+                && let Ok(handle) = self.tex_streamer.add(
+                    &mut self.stream_assets,
+                    path,
+                    redox_asset::Priority::HIGH,
+                )
+            {
+                self.streamed_tex = Some((path.to_owned(), handle));
+            }
+        }
+        let Some((path, handle)) = self.streamed_tex.clone() else {
+            return;
+        };
+        if let Some(host) = &mut self.render_host
+            && let Some(renderer) = &mut host.renderer
+        {
+            self.tex_streamer.update(renderer, &mut self.stream_assets);
+        }
+        let state = self.tex_streamer.texture_status(handle);
+        let info = self.stream_assets.stream_info(handle);
+        let resident_bytes = match (&info, state.and_then(|s| s.resident_mip)) {
+            (Some(info), Some(base)) => info.bytes_from(base),
+            _ => 0,
+        };
+        let live = LiveStreamStatus {
+            ready: state.is_some_and(|s| s.ready),
+            resident_mip: state.and_then(|s| s.resident_mip),
+            total_mips: info.as_ref().map_or(0, |info| info.mips),
+            pending_mips: self.stream_assets.pending_mips_of(handle),
+            resident_bytes,
+            failed: state.is_some_and(|s| s.failed)
+                || self.stream_assets.stream_status(handle) == redox_asset::AssetStatus::Failed,
+        };
+        self.ui_ctx
+            .assets
+            .lock()
+            .model
+            .set_stream_status(&path, Some(live));
     }
 
     fn handle_asset_request(&mut self, request: AssetRequest) {

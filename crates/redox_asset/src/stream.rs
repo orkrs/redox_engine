@@ -379,6 +379,15 @@ impl AssetManager {
         self.mips.requested.len()
     }
 
+    /// Mip reads waiting for one texture (F9-02 live status for the asset browser).
+    pub fn pending_mips_of(&self, handle: Handle<StreamedTexture>) -> usize {
+        self.mips
+            .requested
+            .iter()
+            .filter(|(id, _)| *id == handle.id)
+            .count()
+    }
+
     /// Finished mip reads for textures that are still alive. Returns the oldest ones whose total
     /// size fits `max_bytes` (at least one if any is ready, so a big level cannot starve), and
     /// keeps the rest for the next frame.

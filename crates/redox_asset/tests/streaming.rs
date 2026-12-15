@@ -234,6 +234,34 @@ fn manager_opens_headers_reads_mips_by_priority_and_budgets_the_result() {
 }
 
 #[test]
+fn pending_mips_of_counts_only_the_asked_texture() {
+    let dir = TempDir::new("pending_of");
+    std::fs::write(
+        dir.0.join("a.ktx2"),
+        Ktx2Builder::new(TextureFormat::Rgba8Unorm, 32, 32).build(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("b.ktx2"),
+        Ktx2Builder::new(TextureFormat::Rgba8Unorm, 32, 32).build(),
+    )
+    .unwrap();
+    let mut mgr = AssetManager::with_workers(&dir.0, 1);
+    let mut world = World::new();
+    let a = mgr.stream_texture("a.ktx2", Priority::HIGH).unwrap();
+    let b = mgr.stream_texture("b.ktx2", Priority::HIGH).unwrap();
+    pump_until(&mut mgr, &mut world, |m| {
+        m.stream_status(a) == AssetStatus::Ready && m.stream_status(b) == AssetStatus::Ready
+    });
+    assert!(mgr.request_mip(a, 0, Priority::NORMAL));
+    assert!(mgr.request_mip(a, 1, Priority::NORMAL));
+    assert!(mgr.request_mip(b, 0, Priority::NORMAL));
+    assert_eq!(mgr.pending_mips_of(a), 2);
+    assert_eq!(mgr.pending_mips_of(b), 1);
+    assert_eq!(mgr.pending_mips(), 3);
+}
+
+#[test]
 fn unloading_a_texture_drops_its_queued_and_finished_reads() {
     let dir = TempDir::new("unload");
     std::fs::write(

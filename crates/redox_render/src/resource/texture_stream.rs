@@ -52,6 +52,25 @@ impl Default for StreamConfig {
     }
 }
 
+/// Live per-texture streaming state for diagnostics (F9-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureStreamState {
+    /// Header read and GPU texture created.
+    pub ready: bool,
+    /// Sharpest mip currently on the GPU (`None` until ready).
+    pub resident_mip: Option<u32>,
+    /// The mip chain from here down is always resident.
+    pub floor: u32,
+    /// Sharpest mip asked for this frame.
+    pub desired: u32,
+    /// Mip reads started and not yet received.
+    pub inflight: usize,
+    /// Received mips waiting for the rest of their promotion.
+    pub pending: usize,
+    /// The texture failed to open.
+    pub failed: bool,
+}
+
 /// Counters for a debug overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamStats {
@@ -246,6 +265,19 @@ impl TextureStreamer {
         self.state(handle)
             .filter(|s| s.slot.is_some())
             .map(|s| s.base)
+    }
+
+    /// Live state of one streamed texture (`None` when it is not tracked).
+    pub fn texture_status(&self, handle: Handle<StreamedTexture>) -> Option<TextureStreamState> {
+        self.state(handle).map(|s| TextureStreamState {
+            ready: s.slot.is_some(),
+            resident_mip: s.slot.is_some().then_some(s.base),
+            floor: s.floor,
+            desired: s.desired,
+            inflight: s.inflight.len(),
+            pending: s.pending.len(),
+            failed: s.failed,
+        })
     }
 
     fn state(&self, handle: Handle<StreamedTexture>) -> Option<&State> {

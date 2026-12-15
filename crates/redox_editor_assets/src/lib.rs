@@ -22,7 +22,8 @@ pub mod service;
 pub mod thumbnail_service;
 
 pub use browser_model::{
-    AssetAction, AssetKind, BrowserEntry, BrowserFilter, BrowserModel, StatusFilter, actions_for,
+    AssetAction, AssetKind, BrowserEntry, BrowserFilter, BrowserModel, LiveStreamStatus,
+    StatusFilter, actions_for,
 };
 pub use mat_graph_view::{ConnectError, MatGraphUndo, MatGraphView, NodeLayout};
 pub use material_compile::{CompileMessage, CompileReport};

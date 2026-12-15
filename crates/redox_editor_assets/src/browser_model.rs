@@ -1,6 +1,7 @@
 //! Egui-free state of the asset browser: entries taken from the registry, filters, search,
 //! selection, the actions allowed for an entry, and the references shown for an asset.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use redox_asset::guid::AssetStatus;
@@ -112,6 +113,44 @@ pub struct BrowserEntry {
     pub thumb_path: Option<PathBuf>,
 }
 
+/// Live streaming state of one GPU texture (F9-02), published by the editor app from its
+/// `TextureStreamer` so the browser can show residency instead of a static header probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveStreamStatus {
+    /// Header read and GPU texture created.
+    pub ready: bool,
+    /// Sharpest mip currently on the GPU.
+    pub resident_mip: Option<u32>,
+    /// Total mip count of the texture.
+    pub total_mips: u32,
+    /// Mip reads in flight or waiting for this texture.
+    pub pending_mips: usize,
+    /// Bytes of resident mips.
+    pub resident_bytes: usize,
+    /// Opening the texture failed.
+    pub failed: bool,
+}
+
+impl LiveStreamStatus {
+    /// One-line summary for the browser details pane.
+    pub fn summary(&self) -> String {
+        if self.failed {
+            return "stream: failed".to_owned();
+        }
+        if !self.ready {
+            return "stream: opening".to_owned();
+        }
+        let mip = self
+            .resident_mip
+            .map_or_else(|| "?".to_owned(), |m| m.to_string());
+        format!(
+            "stream: ready · resident mip {mip} · pending {} · {:.1} MiB",
+            self.pending_mips,
+            self.resident_bytes as f64 / (1024.0 * 1024.0)
+        )
+    }
+}
+
 /// An action offered for an asset in the browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetAction {
@@ -198,6 +237,8 @@ pub struct BrowserModel {
     /// Filters applied to the entries.
     pub filter: BrowserFilter,
     selected: Option<AssetGuid>,
+    /// Live streaming status by entry path (F9-02); survives refreshes.
+    stream_status: HashMap<String, LiveStreamStatus>,
 }
 
 impl BrowserModel {
@@ -231,6 +272,23 @@ impl BrowserModel {
     /// Assets root the entries are relative to.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Publishes (or clears, with `None`) the live streaming status of one entry path.
+    pub fn set_stream_status(&mut self, path: &str, status: Option<LiveStreamStatus>) {
+        match status {
+            Some(status) => {
+                self.stream_status.insert(path.to_owned(), status);
+            }
+            None => {
+                self.stream_status.remove(path);
+            }
+        }
+    }
+
+    /// Live streaming status of an entry path, when the editor is streaming it.
+    pub fn stream_status(&self, path: &str) -> Option<&LiveStreamStatus> {
+        self.stream_status.get(path)
     }
 
     /// All entries, in path order.
@@ -289,4 +347,59 @@ impl BrowserModel {
 
 fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_stream_status_summarizes_each_state() {
+        let base = LiveStreamStatus {
+            ready: true,
+            resident_mip: Some(2),
+            total_mips: 7,
+            pending_mips: 3,
+            resident_bytes: 3 * 1024 * 1024,
+            failed: false,
+        };
+        assert_eq!(
+            base.summary(),
+            "stream: ready · resident mip 2 · pending 3 · 3.0 MiB"
+        );
+        assert_eq!(
+            LiveStreamStatus {
+                ready: false,
+                ..base
+            }
+            .summary(),
+            "stream: opening"
+        );
+        assert_eq!(
+            LiveStreamStatus {
+                failed: true,
+                ..base
+            }
+            .summary(),
+            "stream: failed"
+        );
+    }
+
+    #[test]
+    fn stream_status_round_trips_through_the_model() {
+        let mut model = BrowserModel::new();
+        let status = LiveStreamStatus {
+            ready: true,
+            resident_mip: Some(0),
+            total_mips: 1,
+            pending_mips: 0,
+            resident_bytes: 16,
+            failed: false,
+        };
+        model.set_stream_status("tex/a.ktx2", Some(status));
+        assert_eq!(model.stream_status("tex/a.ktx2"), Some(&status));
+        model.set_stream_status("tex/a.ktx2", None);
+        assert_eq!(model.stream_status("tex/a.ktx2"), None);
+    }
 }

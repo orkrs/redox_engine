@@ -479,19 +479,25 @@ impl AssetBrowserPanel {
             }
         }
         if entry.kind == AssetKind::Texture && is_gpu_texture(&abs) {
-            let probe = self
-                .texture_cache
-                .entry(abs.clone())
-                .or_insert_with(|| probe_texture(&abs));
-            match probe {
-                Ok(meta) => {
-                    ui.label(&meta.summary);
-                }
-                Err(err) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(220, 120, 100),
-                        format!("texture header unreadable: {err}"),
-                    );
+            // Live residency from the editor's texture streamer (F9-02) wins over the
+            // static header probe, which remains the fallback before streaming starts.
+            if let Some(live) = self.model.stream_status(&entry.path) {
+                ui.label(live.summary());
+            } else {
+                let probe = self
+                    .texture_cache
+                    .entry(abs.clone())
+                    .or_insert_with(|| probe_texture(&abs));
+                match probe {
+                    Ok(meta) => {
+                        ui.label(&meta.summary);
+                    }
+                    Err(err) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 120, 100),
+                            format!("texture header unreadable: {err}"),
+                        );
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ use crate::commands::focus_selection;
 use crate::render_host::{RenderHost, SharedGpu};
 use parking_lot::Mutex;
 use rapier3d::prelude::{ColliderBuilder, RigidBodyBuilder};
+use redox_asset::{AssetManager, Handle, StreamedTexture};
 use redox_editor_assets::{AssetService, MaterialGraphRegistry};
 use redox_editor_core::EditorContext;
 use redox_editor_core::autosave::AutosaveService;
@@ -25,7 +26,8 @@ use redox_editor_viewport::{
 use redox_math::{Transform, Vec3};
 use redox_physics::PhysicsContext;
 use redox_reflect::{TypeRegistry, register_engine_defaults};
-use std::path::Path;
+use redox_render::resource::texture_stream::{StreamConfig, TextureStreamer};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -78,6 +80,13 @@ pub(crate) struct EditorApp {
     plugin_manager: PluginManagerWindow,
     material_graph_registry: MaterialGraphRegistry,
     material_preview_tex_id: Option<egui::TextureId>,
+    /// Texture streamer feeding the browser's live status (F9-02): the selected GPU
+    /// texture is streamed for display only; the viewport keeps its whole-loaded path.
+    tex_streamer: TextureStreamer,
+    /// Asset manager backing `tex_streamer`, rooted at the assets root.
+    stream_assets: AssetManager,
+    /// (entry path, handle) of the texture currently being streamed for the browser.
+    streamed_tex: Option<(String, Handle<StreamedTexture>)>,
 }
 
 impl EditorApp {
@@ -217,6 +226,10 @@ impl EditorApp {
         let fps_frames = 0u32;
         let stream_accum = 0.0f32;
         let (asset_service, asset_report) = assets::open_assets(&ui_ctx);
+        let stream_root = asset_service
+            .as_ref()
+            .map(|service| service.registry().root().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("assets"));
 
         Self {
             window,
@@ -257,6 +270,9 @@ impl EditorApp {
             plugin_manager: PluginManagerWindow::default(),
             material_graph_registry: MaterialGraphRegistry::new(),
             material_preview_tex_id: None,
+            tex_streamer: TextureStreamer::new(StreamConfig::default()),
+            stream_assets: AssetManager::new(stream_root),
+            streamed_tex: None,
         }
     }
 
