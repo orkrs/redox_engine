@@ -7,7 +7,7 @@ use redox_anim::Skeleton;
 use redox_ecs::{Entity, World};
 use redox_math::{Mat4, Vec3};
 use redox_physics::{
-    PhysicsContext, RagdollError, RagdollHandle, RagdollJointKind, RagdollTemplate,
+    PhysicsContext, RagdollError, RagdollHandle, RagdollJointKind, RagdollShape, RagdollTemplate,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -423,4 +423,163 @@ fn two_ragdolls_do_not_interact_through_their_own_layer_but_collide_with_the_wor
         let hips_y = body_matrix(&ctx, ragdoll.bodies()[0]).w_axis.y;
         assert!(hips_y > -0.02, "hips fell through the floor: {hips_y}");
     }
+}
+
+// ---- arbitrary frames (F8-02) ----
+
+/// The standard skeleton with every bone frame rotated 90 degrees about Z in world space:
+/// same bone positions and names, different local axes (a non-Mixamo-style rest frame).
+fn rotated_skeleton() -> Skeleton {
+    let mut positions = [[0.0_f32; 3]; 15];
+    for (i, local) in LOCAL.iter().enumerate() {
+        positions[i] = match PARENTS[i] {
+            Some(parent) => [
+                positions[parent][0] + local[0],
+                positions[parent][1] + local[1],
+                positions[parent][2] + local[2],
+            ],
+            None => *local,
+        };
+    }
+    let rotation = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let globals: Vec<Mat4> = positions
+        .iter()
+        .map(|p| Mat4::from_translation(Vec3::from_array(*p)) * rotation)
+        .collect();
+    Skeleton::from_local_bind(
+        (0..15)
+            .map(|i| {
+                let local = match PARENTS[i] {
+                    Some(parent) => globals[parent].inverse() * globals[i],
+                    None => globals[i],
+                };
+                (NAMES[i].to_string(), PARENTS[i], local)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn the_humanoid_template_on_rotated_frames_centres_bodies_on_the_bones() {
+    let skeleton = rotated_skeleton();
+    let template = RagdollTemplate::humanoid(&skeleton).unwrap();
+    template.validate(&skeleton).unwrap();
+    // Thigh points along world -Y; in its Rz90 frame that direction is local -X.
+    let thigh = &template.bones[9];
+    assert!(
+        (thigh.offset[0] + 0.225).abs() < 1e-3 && thigh.offset[1].abs() < 1e-3,
+        "thigh offset {:?}",
+        thigh.offset
+    );
+    match thigh.shape {
+        RagdollShape::Capsule { axis, .. } => {
+            assert!(
+                (axis[0] + 1.0).abs() < 1e-3 && axis[1].abs() < 1e-3,
+                "thigh capsule axis {axis:?}"
+            );
+        }
+        ref other => panic!("thigh should be a capsule, got {other:?}"),
+    }
+    match template.bones[10].joint.as_ref().unwrap().kind {
+        RagdollJointKind::Hinge { axis, .. } => {
+            assert!(
+                axis[0].abs() < 1e-3 && (axis[1] + 1.0).abs() < 1e-3,
+                "knee hinge axis {axis:?}"
+            );
+        }
+        ref other => panic!("knee should be a hinge, got {other:?}"),
+    }
+    // Regression guard: on the identity-frame skeleton the derived axes keep the old shape.
+    let plain = RagdollTemplate::humanoid(&humanoid_skeleton()).unwrap();
+    assert!(
+        plain.bones[9].offset[0].abs() < 1e-3
+            && (plain.bones[9].offset[1] + 0.225).abs() < 1e-3,
+        "plain thigh offset {:?}",
+        plain.bones[9].offset
+    );
+    match plain.bones[10].joint.as_ref().unwrap().kind {
+        RagdollJointKind::Hinge { axis, .. } => {
+            assert!(
+                (axis[0] - 1.0).abs() < 1e-3 && axis[1].abs() < 1e-3,
+                "plain knee axis {axis:?}"
+            );
+        }
+        ref other => panic!("knee should be a hinge, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_template_written_for_other_frames_is_rejected() {
+    let template = RagdollTemplate::humanoid(&humanoid_skeleton()).unwrap();
+    let err = template.validate(&rotated_skeleton()).unwrap_err();
+    assert!(
+        matches!(err, RagdollError::FrameMismatch(_)),
+        "expected FrameMismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn structural_checks_reject_duplicates_bad_shapes_zero_axes_and_wrong_parents() {
+    let template = RagdollTemplate::humanoid(&humanoid_skeleton()).unwrap();
+
+    let mut duplicate = template.clone();
+    let spine = duplicate.bones[1].clone();
+    duplicate.bones.push(spine);
+    let err = duplicate.check_structure().unwrap_err();
+    assert!(
+        matches!(err, RagdollError::DuplicateBone(_)),
+        "duplicate: {err:?}"
+    );
+
+    let mut bad_shape = template.clone();
+    bad_shape.bones[1].shape = RagdollShape::Capsule {
+        radius: f32::NAN,
+        half_height: 0.1,
+        axis: [0.0, 1.0, 0.0],
+    };
+    let err = bad_shape.check_structure().unwrap_err();
+    assert!(
+        matches!(err, RagdollError::InvalidShape(_)),
+        "bad shape: {err:?}"
+    );
+
+    let mut bad_hinge = template.clone();
+    if let Some(joint) = &mut bad_hinge.bones[10].joint {
+        if let RagdollJointKind::Hinge { axis, .. } = &mut joint.kind {
+            *axis = [0.0, 0.0, 0.0];
+        }
+    }
+    let err = bad_hinge.check_structure().unwrap_err();
+    assert!(
+        matches!(err, RagdollError::InvalidJoint(_)),
+        "bad hinge: {err:?}"
+    );
+
+    let mut wrong_parent = template.clone();
+    wrong_parent.bones[12].parent = Some(3);
+    let err = wrong_parent.validate(&humanoid_skeleton()).unwrap_err();
+    assert!(
+        matches!(err, RagdollError::ParentMismatch(_)),
+        "wrong parent: {err:?}"
+    );
+}
+
+#[test]
+fn a_ragdoll_on_a_non_mixamo_skeleton_falls_without_exploding() {
+    let skeleton = rotated_skeleton();
+    let mut world = World::new();
+    let mut ctx = PhysicsContext::new(Vec3::new(0.0, -9.81, 0.0));
+    add_floor(&mut ctx, &mut world);
+    let ragdoll = spawn(&mut ctx, &mut world, &skeleton, 1.0, Vec3::ZERO, 2);
+    let mut fastest = 0.0_f32;
+    for _ in 0..120 {
+        ctx.step(DT);
+        fastest = fastest.max(max_speed(&ctx, &ragdoll));
+    }
+    assert!(
+        fastest < 20.0,
+        "a body reached {fastest} m/s: the stack exploded"
+    );
+    let hips_y = body_matrix(&ctx, ragdoll.bodies()[0]).w_axis.y;
+    assert!(hips_y > -0.02, "hips fell through the floor: {hips_y}");
 }

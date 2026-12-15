@@ -133,6 +133,7 @@ fn box_size(shape: &RagdollShape) -> Vec3 {
         RagdollShape::Capsule {
             radius,
             half_height,
+            ..
         } => Vec3::new(2.0 * radius, 2.0 * (half_height + radius), 2.0 * radius),
         RagdollShape::Box {
             half_extents: [x, y, z],
