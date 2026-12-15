@@ -142,7 +142,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
-      - name: golden frames (skinned_demo)
+      - name: golden frames (demo_skinned)
         run: pwsh -File scripts/ci_golden.ps1
       # F5-04/F5-05: editor material-preview + viewport debug-mode pixel tests.
       # They skip cleanly without an adapter; with REDOX_REQUIRE_GPU=1 a
@@ -193,9 +193,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # F6-01: script SDK unit tests + build the coins example for wasm32, then
+  # F6-01: script SDK unit tests + build the hello_wasm guest for wasm32, then
   # run it on the wasmi host (same job: the .wasm path does not survive
-  # between jobs). REDOX_REQUIRE_COINS_WASM makes a missing artifact fail.
+  # between jobs). REDOX_REQUIRE_HELLO_WASM makes a missing artifact fail.
   script-sdk-wasm:
     name: script sdk (wasm32)
     runs-on: ubuntu-latest
@@ -206,11 +206,10 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p redox_script_sdk
-      - run: cargo build -p redox_script_sdk --example coins --target wasm32-unknown-unknown --release
-      - run: cargo build -p redox_script_sdk --example actions --target wasm32-unknown-unknown --release
+      - run: cargo build -p redox_script_sdk --example hello_wasm --target wasm32-unknown-unknown --release
       - run: cargo test -p redox_script --test sdk_example
         env:
-          REDOX_REQUIRE_COINS_WASM: "1"
+          REDOX_REQUIRE_HELLO_WASM: "1"
 
   # F6-04: deny is green again (url/serde_json bumped past their advisories,
   # stale ignores removed; ADR 0013 — wasmi stays the default backend).
