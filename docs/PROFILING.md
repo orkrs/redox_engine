@@ -8,8 +8,8 @@ engine; without their features the binaries behave exactly as before.
 Build with the `tracy` feature:
 
 ```sh
-cargo run -p redox_core --features tracy --example courier
-cargo run -p redox_core --features tracy --example skinned_demo
+cargo run -p redox_core --features tracy --example demo_game
+cargo run -p redox_core --features tracy --example demo_skinned
 ```
 
 Then start the external Tracy server (`tracy-profiler`, from a Tracy 0.11+
@@ -43,13 +43,13 @@ trace looks right — that needs a server and a GPU, which CI does not have.
 
 RenderDoc captures **presented** frames only, on the **Vulkan** path (also
 DX12/GL in general, but that is the path these examples document). Two ways
-to capture from the windowed examples (`courier`, `skinned_demo`):
+to capture from the windowed examples (`demo_game`, `demo_skinned`):
 
 1. **Zero-code route (primary):** launch under RenderDoc and press
    RenderDoc's own capture key (F12 by default):
 
    ```sh
-   WGPU_BACKEND=vulkan renderdoccmd capture -w cargo run --example courier
+   WGPU_BACKEND=vulkan renderdoccmd capture -w cargo run --example demo_game
    # then F12 in the running app; the .rdc lands in the capture template's cwd
    ```
 

@@ -4,8 +4,9 @@ Transport (UDP or deterministic loopback), reliable/unreliable/snapshot
 channels, HELLO v2 validation and fragmentation are in `redox_net`
 (see `docs/adr/0008-networking.md` and `docs/adr/0018-hello-cookie-fragmentation.md`).
 This note covers replication on top: who sends what, and what it looks like
-on the wire. `crates/redox_core/examples/net_arena.rs --selftest` is the
-runnable reference.
+on the wire. `crates/redox_core/examples/demo_net.rs --selftest` is the runnable
+reference (prediction + snapshot replication over loopback; voice via
+`--selftest-voice`).
 
 ## Flow
 

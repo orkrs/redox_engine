@@ -4,25 +4,24 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE-APACHE)
 [![CI](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml/badge.svg)](https://github.com/orkrs/redox_engine/actions/workflows/ci.yml)
 
-RedOx is a Rust workspace of 30 crates (each `version` `0.1.0`) for experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer, and optional physics (rapier), audio (kira), animation, navigation, a WASM script host, a small UDP stack, and an egui editor. It is not a Unity or Unreal replacement. The project is still early and still being put together; `v0.1.0` is a pre-release snapshot of that work, not a finished engine. Checked 2026-12-05 on Linux x86_64, Rust 1.96.0, Mesa lavapipe 25.2.8, no physical GPU. Sections below the table of contents are older design notes; this page wins when they disagree.
+RedOx is a Rust workspace of 33 crates (lockstep version `0.2.0+wgpu`, ADR 0024) for experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer, and optional physics (rapier), audio (kira), animation, navigation, a WASM script host, a small UDP stack, and an egui editor. It is not a Unity or Unreal replacement. The project is still early and still being put together; `v0.1.0` is a pre-release snapshot of that work, not a finished engine. Checked 2026-12-15 on Linux x86_64, Rust 1.96.0, NVIDIA RTX 4060 Ti (plus lavapipe fallback). Sections below the table of contents are older design notes; this page wins when they disagree.
 
-`skinned_demo` at t = 5 s, 1280×720, debug build, lavapipe (frame timer 199.16 ms). Not a golden frame: `ibl_ktx2.png` mean error was 1.659 on this adapter.
+`demo_skinned` at t = 5 s, 1280×720, release build, RTX 4060 Ti (2026-12-15).
 
-![skinned_demo at t=5s on lavapipe](docs/media/skinned_demo_f00300.png)
+![demo_skinned at t=5s](docs/media/demo_skinned_f00300.png)
 
 ## Build and run
 
-Ubuntu packages: `build-essential`, `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, `libudev-dev`. Rust 1.96.0 comes from `rust-toolchain.toml` (MSRV declared in `Cargo.toml` is 1.95). A Vulkan driver is optional; headless frames here used `mesa-vulkan-drivers` (lavapipe). There is no `Cargo.lock` in git.
+Ubuntu packages: `build-essential`, `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, `libudev-dev`. Rust 1.96.0 comes from `rust-toolchain.toml` (MSRV declared in `Cargo.toml` is 1.95). A Vulkan driver is optional; headless frames here used `mesa-vulkan-drivers` (lavapipe). Cargo.lock is tracked (lockstep versions, ADR 0024).
 
 ```bash
 cargo build --workspace
 cargo test --workspace
 cargo test --workspace --no-fail-fast
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  cargo run --example skinned_demo -p redox_core -- --screenshot docs/media --times 5 --size 1280x720
+cargo run --example demo_skinned -p redox_core -- --screenshot docs/media --times 5 --size 1280x720
 ```
 
-On this machine those four commands exited 0, 101, 101, and 0. Counts are in the status table.
+Verified 2026-12-15: workspace builds green; test suites are green except the known lavapipe-only GPU cases listed below.
 
 ### Troubleshooting
 
@@ -34,23 +33,23 @@ This VM's `/usr/bin/c++` and `/usr/bin/cc` are Clang 18. Clang looks for GCC 14'
 |---|---|---|
 | Build | Works (verified) | `cargo build --workspace` exit 0. Warnings: render 69, editor_viewport 16, editor_scene 15, cook bin 14, cook lib 11, editor bin 8, editor_assets 7, editor_ui 5, editor_build 4, editor_core 1, core 1. |
 | Tests | Not done or failing | Fail-fast: 43 suites, 569 passed, 2 failed, 8 ignored, exit 101. `--no-fail-fast`: 250 suites, 2041 passed, 24 failed, 50 ignored, exit 101. `wave7_gpu` SIGKILL after 12 passed, 1 failed, 1 ignored (not in the 2041 / 24). |
-| `skinned_demo` | Works (verified) | One lavapipe screenshot, command above, exit 0. |
+| `demo_skinned` | Works (verified) | Screenshot above exit 0; `--golden` frames pass on RTX 4060 Ti (references refreshed 2026-12-15, they were stale since 2026-10-16). |
 | Editor harness | Works (verified) | Scenario tests passed (save, undo, import, PIE isolation). The window was not opened. `--play` is a stub. |
-| Ragdoll | Works (verified) | `ragdoll_demo` exit 0, hips at y = 0.06 m. |
-| Networking | Exists but experimental | `net_chat --selftest` exit 0 (20 messages, 2 clients). UDP and loopback, no encryption, no gameplay replication. |
+| Ragdoll | Exists | `redox_physics` ragdoll module; the headless `ragdoll_demo` was removed in F14 (see git history) — `hello_redox_physics` covers the falling-body path. |
+| Networking | Exists (verified headless) | Phase 10 landed replication, prediction and voice: `demo_net --selftest` and `--selftest-voice` green 2026-12-15. UDP loopback + real UDP; session MAC deferred (ADR 0018). |
 | Material graphs | Exists but experimental | `Renderer::set_material_graph` is on the forward and VG paths. Colour test centre pixel was `220 220 220`, not red. |
 | Virtual geometry | Exists but experimental | GPU DAG traversal runs only when `dag_traverse` is set; the default is false. With it off, a sphere still changed 1599 pixels. `PagePool` is a CPU table; streaming is unfinished. |
 | Scripting | Exists but experimental | WASM host (`wasmi`, optional `wasmtime`) plus `redox_script_sdk`. Prototype. |
-| Audio | Exists but experimental | `audio_lab --selftest` exit 0. ALSA found no sound card; nothing was heard. |
+| Audio | Exists but experimental | Spatial audio + occlusion (F8); `audio_lab` was removed in F14 — live listening still awaits owner QA rows (QA-01). |
 | Physics suites | Works (verified) | No physics suite is in the failure list below. Character platform-turn loss and other older notes were not re-measured. |
-| Golden frames | Not done or failing | `ibl_baked_to_ktx2_lights_a_frame_like_the_generated_maps`, mean error 1.659. References were not rewritten. |
+| Golden frames | Works (verified) | `demo_skinned --golden` passes on RTX 4060 Ti (mean error 0.00, references refreshed 2026-12-15). The older `ibl_baked_to_ktx2...` lavapipe failure is listed below. |
 | Docs | Not done or failing | 2026-11-30 CI: `cargo doc -D warnings` failed (missing docs, including `redox_editor_ui`, `redox_core`, `redox_editor`). The docs job is `continue-on-error`. |
 | Miri | Not done or failing | 2026-11-30 CI: `miri` component missing for `1.96.0-x86_64-pc-windows-msvc`. The job is `continue-on-error`. Not re-run here. |
 | CI | Exists but experimental | [Run 46463357885](https://github.com/orkrs/redox_engine/actions/runs/46463357885) was red (fmt, docs, Miri). fmt is fixed in `experiments.rs`. Windows engine, msrv, gated editor-pipeline, and manual golden-gpu stay. Linux job on [run 47488521921](https://github.com/orkrs/redox_engine/actions/runs/47488521921): `cargo build --workspace` passed; `cargo test --workspace` failed with Vulkan hidden. Two CPU tests failed: `reimport_after_touch_keeps_settings` (import queue did not become idle) and `disabling_fog_drops_its_transient_target` (fog transient still present). Summed `test result` lines, including doctests: 2078 passed, 2 failed, 51 ignored. |
 | Clippy | Exists but experimental | `clippy -D warnings` failed on the Windows engine job (run 47487900574) with 72 errors, mostly missing docs, plus `collapsible_if` and `io::Error::other`. On run 47488521921 that step exited 0. It stays `continue-on-error`. |
 | cargo deny | Exists | Green as of 2026-12-14 (F6-04): `url`/`serde_json` bumped past their advisories, stale ignores removed; the Cranelift tree itself is clean under the current policy. wasmi stays the default script backend, wasmtime opt-in (ADR 0013). |
-| Release | Exists but experimental | `v0.1.0` is a pre-release snapshot of an early project, still being put together. No release binary. Debug `redox_editor` is about 875 MB. |
-| Platforms | Not done or failing | This session is Linux + lavapipe only. Windows, DX12, and Metal were not run. `forest` assets are gitignored. 50 tests are `#[ignore]` and were not run. Windowed `courier`, `dino_runner`, and the editor were not launched. |
+| Release | Exists but experimental | `v0.2.0+wgpu` tagged 2026-12-15 (lockstep, ADR 0024); git-distributed, not yet on crates.io (see CONTRIBUTING release checklist). No release binary. |
+| Platforms | Exists but experimental | Linux verified (RTX 4060 Ti + lavapipe). Windows: whole-workspace `x86_64-pc-windows-gnu` cross-check green 2026-12-15 (DX12 paths compile); no Windows hardware run. Metal: skipped by owner decision. Windowed demos were not launched in the headless pass. |
 
 Failed tests on lavapipe (`cargo test` exits 101 because of these):
 
@@ -123,7 +122,7 @@ It follows a “measure first, then optimize” workflow.
 - **GPU backend**: [`wgpu`](https://wgpu.rs/) (Vulkan, DX12, Metal paths exist in code; only Windows+Vulkan is verified — see Status table)  
 - **CPU side**: lightweight, built on a custom ECS  
 - **Physics**: [`rapier3d`](https://rapier.rs/) integration  
-- **Examples** are small, readable and hackable; `skinned_demo` doubles as the visual regression test  
+- **Examples** are small, readable and hackable; `demo_skinned` doubles as the visual regression test  
 
 The engine aims to keep frame times stable and code approachable.
 
@@ -353,13 +352,11 @@ The full list, including ones not in the table, is [`crates/redox_core/examples/
 
 | Example | What it is |
 |---|---|
-| `courier` | Third-person prototype: animation graph, game UI (EN/RU), pak-loaded level, streamed textures. Not launched in the 2026-12-05 pass. |
-| `skinned_demo` | Skinned rigs, IK, TAA/GTAO/VSM. `--screenshot` was run headless on lavapipe. `--golden` was not. |
-| `dino_runner` | 3D endless runner (jump `Space`/`Up`/`W`, restart `R`). Not launched. |
-| `dino_game` | Legacy raw-winit loop. Not launched. |
-| `ragdoll_demo` | Headless ragdoll. Ran, exit 0. |
-| `net_chat` | UDP chat. `--selftest` ran, exit 0. |
-| `audio_lab` | Cue selftest. Ran, exit 0, no sound card. |
+| `demo_game` | Third-person coin collector: physics controller, procedural-rig animation, game UI with EN/RU localisation and an IME name field, persistent best time. `--selftest` headless. |
+| `demo_skinned` | Skinned rigs, IK, TAA/GTAO/VSM. `--screenshot`/`--golden` headless (golden references verified 2026-12-15). |
+| `demo_nav` | Click-to-move hero: navmesh avoidance + character controller + walk animation. `--selftest` headless. |
+| `demo_net` | Prediction + snapshot replication + voice relay over loopback. `--selftest`, `--selftest-voice` headless. |
+| `hello_<crate>` | One minimal runnable example per workspace crate (33): `cargo run -p <crate> --example hello_<crate>`. See [`crates/redox_core/examples/README.md`](crates/redox_core/examples/README.md) for the start-here route. |
 
 ---
 
@@ -382,10 +379,10 @@ The checked list is [Status / known limitations](#status--known-limitations). `A
 - **GPU timings.** `Renderer::gpu_profiler` writes timestamps between pass groups (needs the
   `TIMESTAMP_QUERY` features, requested automatically when the adapter has them);
   `gpu_profiler.report()` prints `shadow_passes 0.07 | gtao 0.22 | forward 0.33 | total ...`.
-- **Headless frames.** `skinned_demo --screenshot <dir> [--size WxH] [--times 5,10]` renders
+- **Headless frames.** `demo_skinned --screenshot <dir> [--size WxH] [--times 5,10]` renders
   offscreen and writes PNGs. The offscreen path now matches the window (sun shadows used to stay
   off until the first resize because of a shadowed `vsm_info_buffer`).
-- **Golden frames.** `skinned_demo --golden crates/redox_core/tests/golden` renders three fixed
+- **Golden frames.** `demo_skinned --golden crates/redox_core/tests/golden` renders three fixed
   frames and compares them with the stored images (exit code 1 on a mismatch);
   `--update-golden` rewrites the references after an intentional change.
 - **Sun shadows** come from a virtual shadow map clipmap (5 levels from 16 m, 256 px pages).

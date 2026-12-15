@@ -74,15 +74,15 @@ cues: <error|warning>: [<cue>] <описание>
 <N> file(s), <E> error(s), <W> warning(s)
 ```
 
-## 4. Звуковая лаборатория (пример без окна)
+## 4. Проверка без окна
 
-```text
-cargo run -p redox_core --example audio_lab --release -- --cues cues.ron [--assets <папка>]
-cargo run -p redox_core --example audio_lab --release -- --selftest
-```
+Отдельной лаборатории-примерa больше нет (удалена в F14 вместе с остальными
+старыми примерами). Текущие точки входа:
 
-- `--cues` печатает список cue и результаты проверки; `--assets` дополнительно ищет файлы в папке.
-- `--selftest` проверяет выбор cue (громкость, высоту, cooldown) без устройства вывода.
+- `cargo run -p redox_audio --example hello_redox_audio` — smoke-создание
+  `AudioContext` без устройства вывода;
+- `cargo test -p redox_audio` — выбор cue (громкость, высота, cooldown),
+  приоритеты и анализ файлов (`tests/sound_cues.rs`, `tests/cue_priority.rs`).
 
 Окна с вкладками (Cue, Музыка, 3D, Анализ) пока нет.
 

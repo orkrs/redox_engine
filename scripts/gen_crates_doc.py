@@ -6,11 +6,19 @@
 
 Roles come from the first `//!` line of each crate root, so the table cannot drift
 from the code. Line counts are deliberately not included (they change on every edit).
+
+`--check` also guards the surrounding docs against silent drift (F14-03):
+crate-count claims in README.md/PROJECT_MAP.md/PROGRESS.md must match the
+workspace, the `<!-- tests-count: N -->` marker in PROGRESS.md must match a
+`#[test]` grep count, and reconciliation dates older than 60 days produce
+CI warnings (not failures).
 """
 import json
 import pathlib
+import re
 import subprocess
 import sys
+from datetime import date
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "CRATES.md"
@@ -60,16 +68,85 @@ def render() -> str:
     return "\n".join(lines)
 
 
+
+COUNT_CLAIM = re.compile(r"workspace of (\d+) crates|(\d+) крейтов workspace")
+RECONCILED = re.compile(r"(?:Сверено|Checked|Обновлено)[^\d\n]{0,40}(\d{4}-\d{2}-\d{2})")
+TESTS_MARKER = re.compile(r"<!--\s*tests-count:\s*(\d+)\s*-->")
+
+
+def count_tests() -> int:
+    """`#[test]`/`#[tokio::test]` occurrences under crates/** (no build needed)."""
+    total = 0
+    for rs_file in ROOT.glob("crates/**/*.rs"):
+        text = rs_file.read_text(encoding="utf-8", errors="ignore")
+        total += len(re.findall(r"#\[(?:tokio::)?test\]", text))
+    return total
+
+
+def drift_problems(member_count: int) -> tuple[list[str], list[str]]:
+    """(failures, warnings) for doc claims that must track the workspace."""
+    problems: list[str] = []
+    warnings: list[str] = []
+    today = date.today()
+    for rel in ("README.md", "PROJECT_MAP.md", "PROGRESS.md"):
+        path = ROOT / rel
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in COUNT_CLAIM.finditer(text):
+            claimed = int(match.group(1) or match.group(2))
+            if claimed != member_count:
+                line = text[: match.start()].count("\n") + 1
+                problems.append(
+                    f"{rel}:{line}: says {claimed} crates, workspace has {member_count}"
+                )
+        for match in RECONCILED.finditer(text):
+            try:
+                when = date.fromisoformat(match.group(1))
+            except ValueError:
+                continue
+            age = (today - when).days
+            if age > 60:
+                line = text[: match.start()].count("\n") + 1
+                warnings.append(
+                    f"{rel}:{line}: reconciliation date {when} is {age} days old (>60)"
+                )
+    progress = ROOT / "PROGRESS.md"
+    if progress.exists():
+        text = progress.read_text(encoding="utf-8", errors="ignore")
+        marker = TESTS_MARKER.search(text)
+        actual = count_tests()
+        if marker is None:
+            warnings.append("PROGRESS.md has no <!-- tests-count: N --> marker")
+        elif int(marker.group(1)) != actual:
+            line = text[: marker.start()].count("\n") + 1
+            problems.append(
+                f"PROGRESS.md:{line}: tests-count says {marker.group(1)}, "
+                f"grep count is {actual}"
+            )
+    return problems, warnings
+
 def main() -> int:
     text = render()
+    member_count = text.count("\n| `")  # rows in the generated table
+    problems, warnings = drift_problems(member_count)
+    for warning in warnings:
+        print(f"::warning::{warning}")
+        print(f"warning: {warning}")
     if "--check" in sys.argv:
+        failed = False
         current = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
         if current != text:
             print("docs/CRATES.md is out of date; run: python scripts/gen_crates_doc.py")
-            return 1
-        return 0
+            failed = True
+        for problem in problems:
+            print(problem)
+            failed = True
+        return 1 if failed else 0
     OUT.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {OUT}")
+    for problem in problems:
+        print(f"warning: {problem}")
     return 0
 
 

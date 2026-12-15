@@ -11,15 +11,10 @@ workspace = true
 [lib]
 path = "src/lib.rs"
 
-# The example is the reference gameplay script. `cargo build -p redox_script_sdk --example coins
-# --target wasm32-unknown-unknown --release` writes `coins.wasm` for `redox_script` to load.
+# The hello-wasm guest (F14-01): reference gameplay script for redox_script.
+# `cargo build -p redox_script_sdk --example hello_wasm --target wasm32-unknown-unknown --release`
+# writes `hello_wasm.wasm` for `redox_script` to load (host test: redox_script/tests/sdk_example.rs).
 [[example]]
-name = "coins"
-path = "examples/coins.rs"
-crate-type = ["cdylib"]
-
-# Named-action input example (F6-02), built the same way for wasm32.
-[[example]]
-name = "actions"
-path = "examples/actions.rs"
+name = "hello_wasm"
+path = "examples/hello_wasm.rs"
 crate-type = ["cdylib"]

@@ -1,6 +1,6 @@
 # RedOx Engine — карта проекта
 
-> Сверено с кодом 2026-12-14 (F0-01; предыдущая сверка 2026-10-17, коммит после `4bdc245`). Таблица крейтов генерируется скриптом
+> Сверено с кодом 2026-12-15 (F0-01; предыдущая сверка 2026-10-17, коммит после `4bdc245`). Таблица крейтов генерируется скриптом
 > `scripts/gen_crates_doc.py` в [`docs/CRATES.md`](docs/CRATES.md); здесь — то, что скрипт
 > не знает: где что лежит и с чего начинать. Старая «полная карта» (wgpu 0.20, CSM, 12 крейтов)
 > заменена, её можно найти в истории git до этого коммита.
@@ -9,7 +9,7 @@
 
 | Путь | Что это |
 |---|---|
-| `crates/` | 30 крейтов workspace (список и зависимости — `docs/CRATES.md`) |
+| `crates/` | 33 крейта workspace (список и зависимости — `docs/CRATES.md`) |
 | `docs/` | оценка движка, план этапов 0–1, ADR (`docs/adr/`), бенчмарки, справка по шейдерам |
 | `scripts/` | `check_file_sizes.py` (лимиты размера файлов), `gen_crates_doc.py` |
 | `assets/`, `worlds/arena/` | тестовые ассеты и мир в формате OFPA |
@@ -47,8 +47,8 @@ postcard 1 · lz4_flex 0.14 · ktx2 0.5 · gilrs 0.11. Версии egui 0.37 и
 ## Команды
 
 ```bash
-cargo run --release --example skinned_demo -p redox_core      # демо со скелетной анимацией
-cargo run --release --example skinned_demo -p redox_core -- --golden crates/redox_core/tests/golden
+cargo run --release --example demo_skinned -p redox_core      # демо со скелетной анимацией
+cargo run --release --example demo_skinned -p redox_core -- --golden crates/redox_core/tests/golden
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo bench -p redox_ecs -p redox_anim && cargo bench -p redox_render --bench meshlets
@@ -58,5 +58,5 @@ python scripts/gen_crates_doc.py --check
 ## Правила кода
 
 Предупреждения clippy запрещены (`-D warnings`), `unwrap()` в библиотечном коде — предупреждение,
-`missing_docs` включён в 13 крейтах, файлы длиннее 800 строк подсвечиваются
+`missing_docs` включён в 27 крейтах, файлы длиннее 800 строк подсвечиваются
 `scripts/check_file_sizes.py` (исключение: `renderer/init.rs`). Подробности — `CONTRIBUTING.md`.

@@ -4985,6 +4985,7 @@ version = "0.2.0+wgpu"
 dependencies = [
  "proc-macro2",
  "quote",
+ "redox_reflect",
  "syn 2.0.119",
 ]
 

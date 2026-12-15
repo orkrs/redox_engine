@@ -1,27 +1,27 @@
-//! Runs the Rust example of `redox_script_sdk` (`examples/coins.rs`) built for `wasm32`.
+//! Runs the Rust example of `redox_script_sdk` (`examples/hello_wasm.rs`) built for `wasm32`.
 //!
-//! The module is `target/wasm32-unknown-unknown/release/examples/coins.wasm`, written by
-//! `cargo build -p redox_script_sdk --example coins --target wasm32-unknown-unknown --release`.
+//! The module is `target/wasm32-unknown-unknown/release/examples/hello_wasm.wasm`, written by
+//! `cargo build -p redox_script_sdk --example hello_wasm --target wasm32-unknown-unknown --release`.
 //! Without the file the test returns early (local workspace runs without the wasm target);
-//! with `REDOX_REQUIRE_COINS_WASM=1` (the CI `script-sdk-wasm` job) a missing file panics
+//! with `REDOX_REQUIRE_HELLO_WASM=1` (the CI `script-sdk-wasm` job) a missing file panics
 //! instead of silently passing (F6-01).
 
 #![allow(clippy::unwrap_used)]
 
 use redox_script::{ScriptConfig, ScriptRuntime};
 
-const COINS_WASM: &str = concat!(
+const HELLO_WASM: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../target/wasm32-unknown-unknown/release/examples/coins.wasm"
+    "/../../target/wasm32-unknown-unknown/release/examples/hello_wasm.wasm"
 );
 
 #[test]
-fn sdk_coins_example_takes_a_coin_once_and_spawns_a_sparkle() {
-    let Ok(bytes) = std::fs::read(COINS_WASM) else {
-        if std::env::var_os("REDOX_REQUIRE_COINS_WASM").is_some() {
+fn sdk_hello_wasm_guest_takes_a_coin_once_and_spawns_a_sparkle() {
+    let Ok(bytes) = std::fs::read(HELLO_WASM) else {
+        if std::env::var_os("REDOX_REQUIRE_HELLO_WASM").is_some() {
             panic!(
-                "REDOX_REQUIRE_COINS_WASM is set but {COINS_WASM} is missing; \
-                 build it first: cargo build -p redox_script_sdk --example coins \
+                "REDOX_REQUIRE_HELLO_WASM is set but {HELLO_WASM} is missing; \
+                 build it first: cargo build -p redox_script_sdk --example hello_wasm \
                  --target wasm32-unknown-unknown --release"
             );
         }
