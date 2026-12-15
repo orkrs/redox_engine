@@ -35,6 +35,7 @@ redox_render = { path = "../redox_render" }
 redox_asset = { path = "../redox_asset" }
 redox_physics = { path = "../redox_physics" }
 redox_gameplay = { path = "../redox_gameplay" }
+redox_log = { path = "../redox_log" }
 rapier3d = { workspace = true }
 pollster = "1"
 winit = { workspace = true }

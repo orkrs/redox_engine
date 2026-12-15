@@ -60,7 +60,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    env_logger::init();
+    // Crash-tail logging (F12-03): the guard lives to the end of main; on any
+    // init failure fall back to env_logger so startup never fails over logging.
+    let _log_guard = match redox_log::init(redox_log::Config::new(
+        "redox-editor",
+        redox_log::default_dir(),
+    )) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("redox_log unavailable ({e}); falling back to env_logger");
+            env_logger::init();
+            None
+        }
+    };
     log::info!("RedOx Studio Editor starting...");
 
     let event_loop =

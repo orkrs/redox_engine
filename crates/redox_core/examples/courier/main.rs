@@ -379,10 +379,23 @@ fn act(
 
 fn main() {
     redox_profile::init(); // no-op without the `tracy` feature
-    let _ = env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,naga=warn,winit=info"),
-    )
-    .try_init();
+    // Crash-tail logging (F12-03): same filter env_logger had; an explicit
+    // RUST_LOG still wins (redox_log precedence). Fallback keeps startup alive.
+    let _log_guard = match redox_log::init(
+        redox_log::Config::new("courier", redox_log::default_dir())
+            .with_filter("info,wgpu_core=warn,naga=warn,winit=info"),
+    ) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("redox_log unavailable ({e}); falling back to env_logger");
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default()
+                    .default_filter_or("info,wgpu_core=warn,naga=warn,winit=info"),
+            )
+            .try_init();
+            None
+        }
+    };
     let pak_path = std::env::temp_dir().join("courier_assets.pak");
     world_assets::build_pak(&pak_path).expect("write the asset pack");
     let source: Arc<dyn AssetSource> = Arc::new(PakSource::open(&pak_path).expect("open the pack"));

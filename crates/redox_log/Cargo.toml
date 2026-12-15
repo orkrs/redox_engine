@@ -1,0 +1,14 @@
+[package]
+name = "redox_log"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+log = { workspace = true }
+memmap2 = { workspace = true }
+fs2 = { workspace = true }

@@ -33,6 +33,7 @@ tarpaulin-report.html
 
 # Logging
 *.log
+*.log.ring
 
 # Temporary files
 tmp/
