@@ -17,17 +17,25 @@
 //! extension. The engine's asset naming was not checked against the loader.
 //! `--selftest` runs the built-in check of cue selection without an output device.
 //!
-//! The window plays no sound files: it shows what the cue selection decides. Registering the sound
-//! data and playing it through the output device is left to the game. The analysis thresholds are
-//! the ones of `redox_cook audio-check` and must be kept in step with it.
+//! The window plays sound through the output device (F8-05): cue variants are registered from
+//! `--assets` files when present and from built-in synthesized tones otherwise, the demo stems
+//! (synthesized, license-clean; see `redox_audio/tests/data/stems/README.md`) are registered as
+//! music tracks for the crossfade and the adaptive layers, and the 3D tab loops a spatial
+//! emitter voice whose volume and low-pass follow distance and the wall toggle. Without a
+//! device everything stays logic-only and silent. The analysis thresholds are the ones of
+//! `redox_cook audio-check` and must be kept in step with it.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use redox_asset::{AssetId, Handle};
 use redox_audio::{
-    AdaptiveMusic, AudioContext, AudioStats, CueLibrary, CueSelector, Finding, MusicLayer,
-    Severity, analyze_samples, decode_bytes, loop_seam_error, validate_cue_ron,
+    AdaptiveMusic, AudioContext, AudioData, AudioListener, AudioStats, CueLibrary, CueSelector,
+    Finding, MusicLayer, Severity, SpatialAudioEmitter, analyze_samples, decode_bytes,
+    emitter_playback_system, loop_seam_error, validate_cue_ron,
 };
+use redox_ecs::{Entity, World};
+use redox_math::Vec3;
 
 /// Library used by `--selftest`. Covers a cue with variants and a cue with a cooldown.
 const SELFTEST_LIBRARY: &str = r#"[
@@ -263,6 +271,92 @@ fn calm_music() -> AdaptiveMusic {
     }
 }
 
+/// Synthesized demo stems (license-clean, see `redox_audio/tests/data/stems/README.md`).
+const STEM_BASE: &[u8] = include_bytes!("../../redox_audio/tests/data/stems/base.wav");
+const STEM_PAD: &[u8] = include_bytes!("../../redox_audio/tests/data/stems/pad.wav");
+const STEM_ARP: &[u8] = include_bytes!("../../redox_audio/tests/data/stems/arp.wav");
+const STEM_PERC: &[u8] = include_bytes!("../../redox_audio/tests/data/stems/perc.wav");
+
+/// A short synthesized tone as WAV bytes, with the pitch picked from the variant name so
+/// different variants sound different. Used when no `--assets` file provides the sound.
+fn synth_tone_wav(name: &str) -> Vec<u8> {
+    let seed: u32 = name.bytes().map(u32::from).sum();
+    let freq = 240.0 + (seed % 10) as f32 * 80.0;
+    let sample_rate = 22_050u32;
+    let frames = (sample_rate as f32 * 0.3) as usize;
+    let mut data = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let env = (-3.0 * t).exp();
+        let v = (std::f32::consts::TAU * freq * t).sin() * env * 0.7;
+        data.extend_from_slice(&((v * i16::MAX as f32) as i16).to_le_bytes());
+    }
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(
+        &u32::try_from(36 + data.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
+    wav.extend_from_slice(&data);
+    wav
+}
+
+/// Registers one cue variant sound: the `--assets` file when found, else a synthesized tone.
+fn register_variant_sound(audio: &mut AudioContext, variant: &str, assets: Option<&Path>) {
+    if let Some(dir) = assets
+        && let Some(path) = find_sound_path(dir, variant)
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        let handle = Handle::<AudioData>::new(AssetId::next());
+        if audio.add_sound_from_asset(handle, &bytes) {
+            audio.register_sfx(variant, handle);
+            return;
+        }
+        eprintln!(
+            "cannot decode {}: falling back to a synthesized tone",
+            path.display()
+        );
+    }
+    let handle = Handle::<AudioData>::new(AssetId::next());
+    if audio.add_sound_from_asset(handle, &synth_tone_wav(variant)) {
+        audio.register_sfx(variant, handle);
+    }
+}
+
+/// Registers the demo stems as music tracks (the layer names of `demo_music`/`calm_music`
+/// plus the crossfade track `xfade`) and returns the perc stem as a static sound handle for
+/// the spatial loop.
+fn register_demo_stems(audio: &mut AudioContext) -> Option<Handle<AudioData>> {
+    for (name, bytes) in [
+        ("base", STEM_BASE),
+        ("pad", STEM_PAD),
+        ("mid", STEM_PAD),
+        ("high", STEM_ARP),
+        ("arp", STEM_ARP),
+        ("perc", STEM_PERC),
+        ("xfade", STEM_ARP),
+    ] {
+        if let Err(error) = audio.register_music(name, bytes.to_vec()) {
+            eprintln!("demo stem `{name}`: {error}");
+        }
+    }
+    let handle = Handle::<AudioData>::new(AssetId::next());
+    audio
+        .add_sound_from_asset(handle, STEM_PERC)
+        .then_some(handle)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Cue,
@@ -274,7 +368,10 @@ enum Tab {
 /// What the window keeps between frames.
 struct LabState {
     model: LabModel,
-    audio: AudioContext,
+    /// The lab world: holds the `AudioContext` resource, the listener and the spatial
+    /// emitter of the 3D tab, so the real emitter playback system drives the loop.
+    world: World,
+    emitter_entity: Entity,
     selector: CueSelector,
     tab: Tab,
     log: Vec<String>,
@@ -282,6 +379,8 @@ struct LabState {
     track: usize,
     control: f32,
     source: [f32; 2],
+    /// Wall between source and listener in the 3D tab: muffles the loop (volume + low-pass).
+    wall: bool,
     cues_path: Option<PathBuf>,
     assets: Option<PathBuf>,
     load_error: Option<String>,
@@ -291,9 +390,34 @@ struct LabState {
 
 impl LabState {
     fn new(model: LabModel, cues_path: Option<PathBuf>, assets: Option<PathBuf>) -> Self {
+        let mut world = World::new();
+        world.insert_resource(AudioContext::new());
+        let listener = world.spawn();
+        world.add_component(listener, AudioListener::default());
+        let emitter_entity = world.spawn();
+        let mut variants: Vec<String> = Vec::new();
+        for cue in model.library().cues() {
+            variants.extend(cue.variants.iter().cloned());
+        }
+        let perc_handle = {
+            let audio = world
+                .get_resource_mut::<AudioContext>()
+                .expect("audio resource just inserted");
+            let perc = register_demo_stems(audio);
+            for variant in &variants {
+                register_variant_sound(audio, variant, assets.as_deref());
+            }
+            perc
+        };
+        let mut emitter = SpatialAudioEmitter::new(Vec3::new(3.0, 0.0, 4.0));
+        emitter.emitter.sound_handle = perc_handle;
+        emitter.emitter.looping = true;
+        emitter.emitter.play();
+        world.add_component(emitter_entity, emitter);
         Self {
             model,
-            audio: AudioContext::new(),
+            world,
+            emitter_entity,
             selector: CueSelector::new(),
             tab: Tab::Cue,
             log: Vec::new(),
@@ -301,11 +425,43 @@ impl LabState {
             track: 0,
             control: 0.0,
             source: [3.0, 4.0],
+            wall: false,
             cues_path,
             assets,
             load_error: None,
             next_reload: 0.0,
             analysis_loaded: false,
+        }
+    }
+
+    fn audio_mut(&mut self) -> &mut AudioContext {
+        self.world
+            .get_resource_mut::<AudioContext>()
+            .expect("audio resource present")
+    }
+
+    fn audio_ref(&self) -> &AudioContext {
+        self.world
+            .get_resource::<AudioContext>()
+            .expect("audio resource present")
+    }
+
+    /// One frame of audible state: move the spatial emitter to the dragged source, apply the
+    /// wall occlusion factor, run the emitter playback system and advance the music fades.
+    fn step_audio(&mut self, dt: f32) {
+        if let Some(spatial) = self
+            .world
+            .get_component_mut::<SpatialAudioEmitter>(self.emitter_entity)
+        {
+            spatial.emitter.position = Vec3::new(self.source[0], 0.0, self.source[1]);
+        }
+        let occlusion = if self.wall { 0.9 } else { 0.0 };
+        if let Some(audio) = self.world.get_resource_mut::<AudioContext>() {
+            audio.set_emitter_occlusion(self.emitter_entity, occlusion);
+        }
+        emitter_playback_system(&mut self.world);
+        if let Some(audio) = self.world.get_resource_mut::<AudioContext>() {
+            let _ = audio.update_music(dt);
         }
     }
 
@@ -318,14 +474,32 @@ impl LabState {
 
     /// Plays `name` at `now` seconds and records what happened.
     fn play(&mut self, name: &str, now: f32) {
-        let line = match self
-            .audio
-            .play_cue(self.model.library(), &mut self.selector, name, now)
-        {
-            Some(play) => format!(
-                "{now:6.2}s  {name}: variant {} volume {:.2} pitch {:.2}",
-                play.variant, play.volume, play.pitch
-            ),
+        let result = {
+            let audio = self
+                .world
+                .get_resource_mut::<AudioContext>()
+                .expect("audio resource present");
+            audio.play_cue(self.model.library(), &mut self.selector, name, now)
+        };
+        let line = match result {
+            Some(play) => {
+                let variant = self
+                    .model
+                    .library()
+                    .get(name)
+                    .and_then(|cue| cue.variants.get(play.variant))
+                    .map(String::as_str)
+                    .unwrap_or("?");
+                let silent = if self.audio_ref().has_named_sound(variant) {
+                    ""
+                } else {
+                    " (no sound registered — silent)"
+                };
+                format!(
+                    "{now:6.2}s  {name}: variant {} volume {:.2} pitch {:.2}{silent}",
+                    play.variant, play.volume, play.pitch
+                )
+            }
             None => format!("{now:6.2}s  {name}: not played (cooldown, no voice or unknown cue)"),
         };
         self.push_log(line);
@@ -366,8 +540,9 @@ impl LabState {
         }
     }
 
-    fn draw(&mut self, ctx: &egui::Context, now: f32) {
+    fn draw(&mut self, ctx: &egui::Context, now: f32, dt: f32) {
         self.poll_library(now);
+        self.step_audio(dt);
         egui::Window::new("Audio lab")
             .anchor(egui::Align2::LEFT_TOP, [10.0, 10.0])
             .default_width(640.0)
@@ -430,7 +605,40 @@ impl LabState {
                     ui.selectable_value(&mut self.track, index, *name);
                 }
             });
-        ui.add(egui::Slider::new(&mut self.control, 0.0..=1.0).text("control (tension)"));
+        let slider =
+            ui.add(egui::Slider::new(&mut self.control, 0.0..=1.0).text("control (tension)"));
+        if slider.changed() {
+            let control = self.control;
+            self.audio_mut().set_music_control(control);
+        }
+        // Both mechanisms at once (F8-07): the crossfade track and the adaptive layers
+        // stream from their own voices; neither stops the other.
+        ui.horizontal(|ui| {
+            if ui.button("Play crossfade «arp»").clicked() {
+                let audio = self.audio_mut();
+                audio.play_music("xfade");
+            }
+            if ui.button("Play adaptive").clicked() {
+                let music = if self.track == 0 {
+                    demo_music()
+                } else {
+                    calm_music()
+                };
+                let control = self.control;
+                let audio = self.audio_mut();
+                audio.play_adaptive_music(music);
+                audio.set_music_control(control);
+            }
+            if ui.button("Stop all music").clicked() {
+                self.audio_mut().stop_all_music();
+            }
+        });
+        let audio = self.audio_ref();
+        ui.label(format!(
+            "playing voices: {}, crossfade track: {}",
+            audio.playing_music_voices(),
+            audio.current_music().unwrap_or("-")
+        ));
         let (_, music) = &self.tracks[self.track];
         let gains = music.gains(self.control);
         for (layer, gain) in music.layers.iter().zip(gains) {
@@ -473,10 +681,14 @@ impl LabState {
             listener_distance([0.0, 0.0], self.source),
             listener_bearing(self.source)
         ));
-        ui.label(
-            "The level falls with distance on the spatial track; walls between the source and the \
-             listener muffle it (see AudioContext::update_spatial_parameters).",
-        );
+        ui.checkbox(&mut self.wall, "wall between source and listener");
+        ui.label(format!(
+            "occlusion {:.2}: the looped perc voice follows the source; with the wall on it \
+             gets quieter and muffled (volume + per-source low-pass). In a game the factor \
+             comes from the physics raycast (`occlusion_raycast_system`); the lab sets it \
+             directly. Level also falls with distance on the spatial track.",
+            self.audio_ref().get_emitter_occlusion(self.emitter_entity)
+        ));
     }
 
     fn analysis_tab(&mut self, ui: &mut egui::Ui) {
@@ -680,7 +892,7 @@ fn run_window(model: LabModel, cues_path: Option<PathBuf>, assets: Option<PathBu
                         }
                         ui_ctx.record_frame(dt);
                         ui_ctx.begin_frame(&window);
-                        state.draw(&ui_ctx.egui_ctx, started.elapsed().as_secs_f32());
+                        state.draw(&ui_ctx.egui_ctx, started.elapsed().as_secs_f32(), dt);
                         let mut encoder =
                             ctx.device()
                                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -748,12 +960,21 @@ fn selftest() -> Result<(), String> {
     Ok(())
 }
 
-/// True when `dir` holds the sound `variant` as written, or with a `.wav` or `.ogg` extension.
+/// The file of `variant` in `dir`: as written, or with a `.wav` or `.ogg` extension.
 /// ASSUMPTION: this file-name convention is a guess, see the module documentation.
+fn find_sound_path(dir: &Path, variant: &str) -> Option<PathBuf> {
+    [
+        dir.join(variant),
+        dir.join(format!("{variant}.wav")),
+        dir.join(format!("{variant}.ogg")),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// True when `dir` holds the sound `variant` (see [`find_sound_path`]).
 fn find_sound(dir: &Path, variant: &str) -> bool {
-    dir.join(variant).is_file()
-        || dir.join(format!("{variant}.wav")).is_file()
-        || dir.join(format!("{variant}.ogg")).is_file()
+    find_sound_path(dir, variant).is_some()
 }
 
 /// True when the sound `name` is available: always without an assets folder, else found in it.
@@ -980,5 +1201,47 @@ mod tests {
         assert_eq!(model.analysis().len(), 1);
         model.set_analysis(Vec::new());
         assert!(model.analysis().is_empty());
+    }
+
+    #[test]
+    fn the_lab_registers_demo_stems_and_variant_sounds() {
+        let exists = |_: &str| true;
+        let model = LabModel::new(SELFTEST_LIBRARY, &exists);
+        let state = LabState::new(model, None, None);
+        let audio = state.audio_ref();
+        for name in ["base", "pad", "mid", "high", "arp", "perc", "xfade"] {
+            assert!(audio.has_music(name), "stem `{name}` registered");
+        }
+        for variant in ["s1", "s2", "h1"] {
+            assert!(
+                audio.has_named_sound(variant),
+                "variant `{variant}` has a (synthesized) sound"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lab_spatial_emitter_follows_the_source_and_the_wall() {
+        let exists = |_: &str| true;
+        let model = LabModel::new(SELFTEST_LIBRARY, &exists);
+        let mut state = LabState::new(model, None, None);
+        state.source = [5.0, -2.0];
+        state.wall = true;
+        state.step_audio(1.0 / 60.0);
+        let spatial = state
+            .world
+            .get_component::<SpatialAudioEmitter>(state.emitter_entity)
+            .expect("spatial emitter present");
+        assert!(spatial.emitter.playing, "the loop is playing");
+        assert!(
+            (spatial.emitter.position.x - 5.0).abs() < 1e-6
+                && (spatial.emitter.position.z + 2.0).abs() < 1e-6,
+            "emitter at {:?}",
+            spatial.emitter.position
+        );
+        let occlusion = state
+            .audio_ref()
+            .get_emitter_occlusion(state.emitter_entity);
+        assert!((occlusion - 0.9).abs() < 1e-6, "wall occlusion {occlusion}");
     }
 }

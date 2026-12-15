@@ -244,6 +244,14 @@ impl AudioContext {
         id
     }
 
+    /// True when a sound is registered under `name` and its data is cached, so playing it
+    /// would actually sound (with a device present).
+    pub fn has_named_sound(&self, name: &str) -> bool {
+        self.named_sounds
+            .get(name)
+            .is_some_and(|id| self.sound_cache.contains_key(id))
+    }
+
     /// Plays a registered one-shot on the Sfx bus.
     ///
     /// ```ignore
