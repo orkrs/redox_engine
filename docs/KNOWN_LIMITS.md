@@ -1,14 +1,40 @@
-# Known limits (editor / profiler)
+# Known limitations
 
-## GPU pass timings in the Profiler tab
+Открытые ограничения движка с измеренными числами, обходными путями и тем, что нужно для устранения.
+Закрытые пункты не хранятся здесь — история исправлений в [`CHANGELOG.md`](../CHANGELOG.md) и git.
 
-When the wgpu backend does not expose timestamp queries, GPU pass rows show **n/a** for duration. The editor does not estimate missing milliseconds.
+## Редактор и профайлер
 
-Enable `TIMESTAMP_QUERY` on the device (see `redox_render::profiler::PROFILER_FEATURES`) for real GPU spans.
+- **GPU pass timings:** когда бэкенд wgpu не отдаёт timestamp queries, строки GPU-проходов в Profiler показывают **n/a**; редактор не выдумывает миллисекунды. Включить `TIMESTAMP_QUERY` на устройстве (см. `redox_render::profiler::PROFILER_FEATURES`) — будут настоящие GPU-спаны.
+- **CPU system spans:** тайминг диспетчера выключен по умолчанию в голом `Dispatcher`; `AppBuilder` включает его (`set_system_timing_enabled(true)`). Tracy-зоны (фича `tracy`, ADR 0021) от этого гейта не зависят. См. [`PROFILING.md`](PROFILING.md).
 
-## CPU system spans
+## Открытые ограничения подсистем
 
-Dispatcher timing is **off by default** in a bare `Dispatcher`; `AppBuilder`
-turns it on (`set_system_timing_enabled(true)`) so applications built through
-it populate per-system history for the profiler. Tracy zones (feature
-`tracy`, ADR 0021) are independent of this gate. See `docs/PROFILING.md`.
+| ID | Симптом | Число | Обходной путь | Что нужно для устранения |
+|---|---|---|---|---|
+| NAV-05 | Пик backend-тика избегания на 200 агентов выше 1 мс | 0,78 мс амортизировано на вызов кадра при троттлинге 20 Гц (F8-03, criterion); пик тика без троттлинга — 2,32 мс каждые третьи кадры; только путь без избегания — 0,46 мс | троттлинг 20 Гц и усыпление включены по умолчанию (`AvoidanceSettings`) | прямой `dodgy_2d` + UniformGrid — только если пик тика станет проблемой (гейт шага 3 NAV-05) |
+| GI-03, GI-05 | ⛔ не делаются: RT-GI отложен ADR 0009 (experimental ray query в wgpu 30; спайк на RTX 4060 Ti: фича есть, API нестабилен, только Vulkan) | — | SDF-путь GI-01/GI-02 | стабильный ray query в wgpu → опциональный бэкенд |
+| MAT-07 | Графовые материалы в VG resolve: вершинное смещение (WPO) не применяется | UV из RT2 мешлета и слоты без лимита закрыты F3-03; WPO — нет | не использовать WPO-узлы на VG-мешах | WPO в VG = per-slot vis-пайплайны или графовый offset в vg_vis по material_index |
+| MAT-08 | Двусторонний режим только в прямом проходе PBR | префасс нормалей, velocity, тени и VSM по-прежнему режут задние грани; графовые материалы флаг не получают | дублировать грани при импорте | варианты проходов для `double_sided` |
+| RND-12 | Дисковый pipeline cache только на Vulkan; на DX12/Metal все ~45 пайплайнов компилируются на каждый старт (фича wgpu `PIPELINE_CACHE` там заглушка: `get_data()` всегда None) | время холодного старта на не-Vulkan бэкендах | дисковые кэши драйверов десктопных ОС частично компенсируют | портал создания пайплайнов со счётчиком — при появлении DX12/Metal железа для замеров |
+| PST-09 | Froxel-лучи чувствительны к покрытию VSM воздухом: при промахе страницы туман трактует точку как в тени (не как полное солнце) | на сцене колонн цель отношения ≥ 1,5 (`fog_shafts_gpu`) | пол для запроса страниц VSM в воздухе | доработка клипмапа, если страницы воздуха не резидентны |
+| ANIM-08 | Handedness тангентов из glTF не пробрасывается: импорт теряет `w`, знак пересчитывается правилом `sign(dot(cross(n,t),Y))`; для фреймов, где бинормаль перпендикулярна Y, авторский знак может разойтись. Плюс линейные нормал-карты копируются в sRGB-массив слоёв материала и sRGB-декодируются при сэмплинге — z-компонента сжимается | расхождение только на экстремальных наклонах нормали | нормал-карты с z≈255 почти не искажаются | проброс `w` в вершинный формат (CPU+GPU+сжатый) |
+| ECS-01 | Sparse-компоненты: только последовательные запросы; `par_iter` с `Sparse<>` паникует; фильтры `Changed<T>`/`With<T>` sparse-хранилище не видят; бандлы sparse-типы не несут (паника) | — | `iter_sparse`/`component_tick` для sparse; спавн плотного бандла + `add_component` для sparse | sparse-aware par_iter и фильтр-контекст в `QueryData` |
+| ECS-02 | Observers lite: `Set` эмитится только на перезапись `add_component` и `mark_changed`; записи через `get_component_mut`/`iter_mut` событий не дают; query-matched observers с `yield_existing` нет | — | явный `mark_changed` после мутации | полный Flecs-observer (отдельная задача после v1) |
+| ECS-03 | Prefab v1: снапшот без живого IsA; sparse-компоненты не захватываются; нужен opt-in `register_cloneable` на каждый тип | — | регистрировать типы; sparse добавлять на инстансе вручную | живой IsA-траверсаж и sparse в префабах (дорого, после профиля) |
+| ECS-04 | Relations: каскады срабатывают только на `despawn()`; удаление последнего компонента чистит рёбра без каскада (ADR 0010) | — | деспавнить через `despawn()` | каскад и на пути последнего компонента, если понадобится |
+| PLUGIN-01 | Нативные (cdylib) плагины редактора не загружаются: только built-in in-process; UI говорит прямо | — | писать плагины как builtins в `redox_editor_plugins::builtin` | спроектированный C ABI v1 (opaque ctx + host callbacks, libloading) |
+| EDT-A-05 | Настоящее открытие окна в headless-CI не гоняется (нет дисплея); GUI-верификация — ручной smoke координатора | — | ручной дым-тест на десктопе | golden-скриншоты окна egui (present без readback) |
+| EDT-A-06 | Пороги скорости ввода-вывода редактора не заданы: числа только записаны в BENCHMARKS (раздел EDT-A7) | — | целевая проверка вручную (10k сущностей без заметного зависания UI) | пороги после накопления замеров на нескольких машинах |
+| EDT-A-07 | Рантайм-слоты `MeshHandle`/`MaterialHandle` не несут GUID; viewport без импорта рисует пустой handle | — | после импорта вызывать `bind_render_handles` для viewport; пересохранение сохраняет ссылки (`AssetRefs`) | привязка слотов к GPU автоматически после импорта в app |
+| EDT-B3 | Wireframe — Lit + рёбра меша только в Single layout; в Quad рёбра не рисуются. Unlit/Normals/Roughness/Depth подключены (пиксель-тесты), VG в редакторе включён по умолчанию, фактический гейт — поддержка адаптером | GPU-тесты viewport изолированы (`#[ignore]`) | выбрать режим в View; при проблемах с VG отключить в `editor_settings.ron` | рёбра в Quad-проходе; стабилизация VG + VirtualMesh entities в editor world |
+
+## Платформы
+
+- macOS/Metal не верифицирован: проверка и CI-job пропущены решением владельца (2026-12-15); windows-gnu cross-check всего воркспейса зелёный, железных DX12/Metal прогонов не было.
+
+## Ожидает ручной проверки на железе (владелец)
+
+- Живое прослушивание аудио: spatial-эмиттеры, окклюзия, адаптивная музыка/crossfade, voice-цепочка по loopback доказана синтетикой (corr 0.982), живой микрофонный захват не подключён.
+- IME с CJK-составом на Windows/Linux (preedit-путь покрыт юнит-тестами, живого ввода не было).
+- 2–3 физических геймпада (branch-тесты ввода есть, железа не было).

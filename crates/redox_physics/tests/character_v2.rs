@@ -1,8 +1,6 @@
 //! Specification (tests first) for the character controller 2.0 (plan items PHY-01, PHY-02).
 //!
-//! Both tests use only the API that exists today, so they compile now and are `#[ignore]`d because
-//! they fail until the tasks are done. Remove the `#[ignore]` of a test in the task that implements
-//! it. The full task text is in `docs/engineering/specs/PHY-01.md` and `PHY-02.md`.
+//! Both tasks (PHY-01, PHY-02) are implemented; these tests run in the normal suite.
 
 #![allow(clippy::unwrap_used)]
 

@@ -35,7 +35,7 @@ UI probe button were removed rather than left as a silent dead end; the
 Plugins window states builtins-only plainly. In-process (built-in) plugins
 are the supported extension mechanism. A future native loader needs a
 designed C ABI v1 (opaque context + host callbacks, library kept loaded for
-the host's lifetime) — see KNOWN_LIMITS PLUGIN-01.
+the host's lifetime) — see [`KNOWN_LIMITS.md`](KNOWN_LIMITS.md) PLUGIN-01.
 
 ## UI
 

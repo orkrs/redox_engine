@@ -5,9 +5,8 @@
 //! `AutosaveService`, `AssetService`, `PieSession`) and holds no product logic of its own.
 //! Time is replaced by [`TestClock`].
 //!
-//! Every call into the slices EDT-A2..A6 lives in this file only. Those slices are not in the
-//! worktree yet; the signatures used here are listed in
-//! `docs/engineering/notes/EDT-A7-report.md`, section "Предположения об API".
+//! Every call into the slices EDT-A2..A6 lives in this file only; the slices are
+//! implemented in the editor crates.
 
 #![allow(dead_code)]
 

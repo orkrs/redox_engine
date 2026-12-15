@@ -3,7 +3,7 @@
 Status: proposed (2026-10-30, written by Claude as the NET-01 executor; needs owner confirmation of the
 assumptions below before NET-02 starts).
 
-Spec: `docs/engineering/specs/NET-01.md`. Spike notes: `docs/engineering/notes/net-spike.md`.
+Originally specified by the NET-01 spike (2026-10-30). The transport behavior implemented since is recorded in ADR 0018.
 Crate facts were read from docs.rs pages on 2026-10-30. No crate was downloaded, built or run in this
 task: the spike measurements (RTT, loss, MTU) are not done and are marked `ASSUMPTION`.
 

@@ -13,6 +13,7 @@ Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (EDT-C4).
 | **engine** | Every push / PR | `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, `scripts/check_file_sizes.py`, `scripts/gen_crates_doc.py --check` (toolchain from `rust-toolchain.toml`, `Swatinem/rust-cache`) |
 | **editor-pipeline** | Disabled until EDT-B8/C1 merge (`if: false`) | `redox_cook validate` / `import` / `cook` on `sample_project` and broken validate on `sample_project_broken`; uploads `validate.json` / `cook_report.json` |
 | **golden-gpu** | Manual only (`workflow_dispatch` + `run_golden`) | `scripts/ci_golden.ps1` (`demo_skinned --golden`); not required for PRs |
+| **linux**, **script-sdk-wasm** | Same triggers as **engine** | Linux build/test job; WASM guest build (`hello_wasm`) for the script SDK |
 | **msrv**, **miri**, **docs**, **deny** | Same triggers as **engine** | MSRV check, Miri subset, `cargo doc`, `cargo-deny` |
 
 Red X on **engine** (or **msrv** / **docs** / **deny**): fix formatting, clippy, tests, `docs/CRATES.md`, file-size limits, or dependency policy before merging.

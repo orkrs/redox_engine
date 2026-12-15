@@ -8,8 +8,8 @@ Roles come from the first `//!` line of each crate root, so the table cannot dri
 from the code. Line counts are deliberately not included (they change on every edit).
 
 `--check` also guards the surrounding docs against silent drift (F14-03):
-crate-count claims in README.md/PROJECT_MAP.md/PROGRESS.md must match the
-workspace, the `<!-- tests-count: N -->` marker in PROGRESS.md must match a
+crate-count claims in README.md/PROJECT_MAP.md must match the
+workspace, the `<!-- tests-count: N -->` marker in README.md must match a
 `#[test]` grep count, and reconciliation dates older than 60 days produce
 CI warnings (not failures).
 """
@@ -88,7 +88,7 @@ def drift_problems(member_count: int) -> tuple[list[str], list[str]]:
     problems: list[str] = []
     warnings: list[str] = []
     today = date.today()
-    for rel in ("README.md", "PROJECT_MAP.md", "PROGRESS.md"):
+    for rel in ("README.md", "PROJECT_MAP.md"):
         path = ROOT / rel
         if not path.exists():
             continue
@@ -111,17 +111,17 @@ def drift_problems(member_count: int) -> tuple[list[str], list[str]]:
                 warnings.append(
                     f"{rel}:{line}: reconciliation date {when} is {age} days old (>60)"
                 )
-    progress = ROOT / "PROGRESS.md"
-    if progress.exists():
-        text = progress.read_text(encoding="utf-8", errors="ignore")
+    readme = ROOT / "README.md"
+    if readme.exists():
+        text = readme.read_text(encoding="utf-8", errors="ignore")
         marker = TESTS_MARKER.search(text)
         actual = count_tests()
         if marker is None:
-            warnings.append("PROGRESS.md has no <!-- tests-count: N --> marker")
+            warnings.append("README.md has no <!-- tests-count: N --> marker")
         elif int(marker.group(1)) != actual:
             line = text[: marker.start()].count("\n") + 1
             problems.append(
-                f"PROGRESS.md:{line}: tests-count says {marker.group(1)}, "
+                f"README.md:{line}: tests-count says {marker.group(1)}, "
                 f"grep count is {actual}"
             )
     return problems, warnings

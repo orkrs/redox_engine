@@ -268,8 +268,8 @@ fn froxel_shafts_light_to_shadow_ratio() {
         "no ratios were measured"
     );
     // The shadow of the columns in the volume is still not seen: the ratio stays near 1 because
-    // `sun_visibility` returns "lit" for points whose VSM page is not resident (open item,
-    // see docs/engineering/notes/SKY-01-report.md). The target is reported, not asserted.
+    // `sun_visibility` returns "lit" for points whose VSM page is not resident (open item
+    // PST-09, see docs/KNOWN_LIMITS.md). The target is reported, not asserted.
     assert!(
         ratios[2] >= MIN_RATIO_AT_FULL_SUN,
         "light/shadow ratio {:.3} should reach {MIN_RATIO_AT_FULL_SUN}",

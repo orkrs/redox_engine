@@ -1,8 +1,7 @@
 # ADR 0021: Tracy profiling via opt-in `tracy-client` in a leaf shim crate
 
 Status: accepted (F12-01; autonomous decision within the owner's Phase 12
-scope, owner pre-approval of `tracy-client` as a leaf utility recorded in
-`IDEAL_ENGINE_SPEC.md`, 2026-12-15)
+scope, owner pre-approval of `tracy-client` as a leaf utility, 2026-12-15)
 
 ## Context
 

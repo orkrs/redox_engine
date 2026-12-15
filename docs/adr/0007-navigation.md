@@ -2,7 +2,7 @@
 
 Status: proposed (2026-10-17, research by Claude, needs owner confirmation of the open questions)
 
-Plan item H0 (`docs/PLAN_EXECUTION.md` stage H, `docs/PLAN_PHYSICS_NAV.md` part 2). Research only, no code.
+Navigation research item H0 (2026-10-17). Research only, no code.
 All crate facts below were read from the crates.io API, docs.rs and GitHub pages on 2026-10-17.
 "unverified" marks what could not be confirmed from those pages. Source code of the crates was not
 downloaded or run.
@@ -136,7 +136,7 @@ Each part has its own exit, decided by a concrete test in the matching plan item
   on docs.rs; landmass island edge linking only seen in source via a hardcoded 0.01 distance).
 - Performance of landmass avoidance at 200 agents is unmeasured; the plan's 1 ms goal is unproven.
 - `unsafe` and `forbid(unsafe_code)` status of rerecast, landmass, dodgy: unverified.
-- Voxel bake of big terrain (PLAN_WORLD) at runtime may exceed the frame budget; needs the worker pool
+- Voxel bake of big terrain at runtime may exceed the frame budget; needs the worker pool
   and coarse cell size per tile.
 - Determinism across machines depends on rerecast's `libm` feature actually covering all float math
   (claimed in README, unverified).

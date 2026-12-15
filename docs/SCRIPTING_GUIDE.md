@@ -19,7 +19,7 @@ redox_script_sdk::script!(update);
 ```
 
 Сборка: `cargo build -p <твой_крейт> --target wasm32-unknown-unknown --release`. Крейт скрипта —
-`crate-type = ["cdylib"]`. В `no_std`-режиме нужен `#[panic_handler]` (см. `examples/coins.rs`).
+`crate-type = ["cdylib"]`. В `no_std`-режиме нужен `#[panic_handler]` (минимальный гость — `crates/redox_script_sdk/examples/hello_wasm.rs`).
 
 ## Функции
 
@@ -55,8 +55,8 @@ redox_script_sdk::script!(update);
 - Действия (`action*` / `ScriptRuntime::set_action_state`) — полное состояние кнопки/оси:
   уровень + рёбра `pressed`/`released`. Рёбра — импульсы: видны ровно первому гостевому
   вызову после установки, дальше рантайм их гасит (уровень не трогает). Ставить состояние
-  надо непосредственно перед вызовом, который должен увидеть ребро. Пример на экшенах —
-  `crates/redox_script_sdk/examples/actions.rs` (аналоговый `move` + `jump` по ребру).
+  надо непосредственно перед вызовом, который должен увидеть ребро. Минимальный пример хост↔гость —
+  `crates/redox_script_sdk/examples/hello_wasm.rs` (input/output и событие на том же контракте).
 
 ## Лимиты хоста
 
@@ -88,8 +88,8 @@ redox_script_sdk::script!(update);
 
 ## Пример
 
-`crates/redox_script_sdk/examples/coins.rs` — подбор монет: читает `px`, `pz`, `radius`, по
-одному разу испускает `coin` и команду `sys.spawn.sparkle`. Тест хоста:
+`crates/redox_script_sdk/examples/hello_wasm.rs` — минимальный гость: читает именованные
+входы, пишет `output`, испускает событие; собирается в `wasm32-unknown-unknown`. Тест хоста:
 `crates/redox_script/tests/sdk_example.rs`.
 
 ## Чего нет

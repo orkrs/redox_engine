@@ -1,8 +1,7 @@
 # ADR 0023: mimalloc gate — measured and rejected as default allocator
 
 Status: accepted (F12-04; autonomous decision within the owner's Phase 12
-scope, owner pre-approval of `mimalloc` as a leaf utility recorded in
-`IDEAL_ENGINE_SPEC.md`, 2026-12-15)
+scope, owner pre-approval of `mimalloc` as a leaf utility, 2026-12-15)
 
 ## Context
 

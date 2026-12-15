@@ -1,7 +1,9 @@
 # Benchmarks
 
-Run: `cargo bench -p redox_ecs --bench world`. Numbers are from the developer machine
-(Windows 11, release profile, 2026-10-17) and are a baseline for regressions, not a promise.
+Run: `cargo bench -p redox_ecs --bench world`. Numbers below are dated point
+measurements on the machines named in each section (the 2026-10 Windows tables are
+historical records; the maintained suite was seeded 2026-12-15 on the Linux dev
+machine, i5-12400F / RTX 4060 Ti). Treat them as regression baselines, not promises.
 
 ## Curated criterion suite + nightly trend (F12-05)
 

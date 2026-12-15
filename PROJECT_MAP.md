@@ -10,11 +10,11 @@
 | Путь | Что это |
 |---|---|
 | `crates/` | 33 крейта workspace (список и зависимости — `docs/CRATES.md`) |
-| `docs/` | оценка движка, план этапов 0–1, ADR (`docs/adr/`), бенчмарки, справка по шейдерам |
+| `docs/` | основная документация (индекс — `docs/README.md`): архитектура, бенчмарки, ограничения, гайды, ADR (`docs/adr/`) |
 | `scripts/` | `check_file_sizes.py` (лимиты размера файлов), `gen_crates_doc.py` |
 | `assets/`, `worlds/arena/` | тестовые ассеты и мир в формате OFPA |
 | `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml` | инструментарий (Rust 1.96, MSRV 1.95) |
-| `.github/workflows/ci.yml` | CI: job **engine** (fmt/clippy/test/docs scripts), **editor-pipeline** (gated), **golden-gpu** (только `workflow_dispatch`); см. `CONTRIBUTING.md` |
+| `.github/workflows/ci.yml` | CI (9 job): **engine**, **linux**, **editor-pipeline** (gated), **golden-gpu** (только `workflow_dispatch`), **msrv**, **miri**, **docs**, **script-sdk-wasm**, **deny**; см. `CONTRIBUTING.md` |
 
 ## Стек (Cargo.toml → `[workspace.dependencies]`)
 

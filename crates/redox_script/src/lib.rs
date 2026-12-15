@@ -1,4 +1,4 @@
-//! WebAssembly scripting for the RedOx Engine (see `docs/PLAN_SCRIPTING.md`, ADR 0005/0006).
+//! WebAssembly scripting for the RedOx Engine (see ADR 0005/0006 and `docs/SCRIPTING_GUIDE.md`).
 //!
 //! A [`ScriptRuntime`] hosts sandboxed script instances. Every call gets a fuel budget, memory
 //! is capped, and host functions (`env.log`, `env.time_seconds`, `env.get_f32`, `env.set_f32`, `env.emit_event`, `env.emit_command`, `env.raycast`, `env.raycast_many`) are only linked when permitted.
