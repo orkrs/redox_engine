@@ -116,3 +116,61 @@ fn stopping_adaptive_music_removes_the_voices_after_the_fade() {
     ctx.update_music(5.0);
     assert_eq!(ctx.playing_music_voices(), 0);
 }
+
+const STEM_BASE: &[u8] = include_bytes!("data/stems/base.wav");
+const STEM_PAD: &[u8] = include_bytes!("data/stems/pad.wav");
+const STEM_ARP: &[u8] = include_bytes!("data/stems/arp.wav");
+const STEM_PERC: &[u8] = include_bytes!("data/stems/perc.wav");
+
+#[test]
+fn the_demo_stems_register_as_music() {
+    let mut ctx = AudioContext::new();
+    for (name, bytes) in [
+        ("base", STEM_BASE),
+        ("pad", STEM_PAD),
+        ("arp", STEM_ARP),
+        ("perc", STEM_PERC),
+    ] {
+        ctx.register_music(name, bytes.to_vec()).unwrap();
+        assert!(ctx.has_music(name), "stem `{name}` registered");
+    }
+}
+
+#[test]
+fn crossfade_and_adaptive_layers_can_sound_together() {
+    let mut ctx = AudioContext::new();
+    if !ctx.is_available() {
+        return;
+    }
+    ctx.register_music("xfade", STEM_ARP.to_vec()).unwrap();
+    ctx.register_music("base", STEM_BASE.to_vec()).unwrap();
+    ctx.register_music("combat", STEM_PAD.to_vec()).unwrap();
+
+    // Crossfade first, then adaptive on top.
+    ctx.play_music("xfade");
+    ctx.play_adaptive_music(two_layers());
+    ctx.set_music_control(0.7);
+    ctx.update_music(0.1);
+    assert_eq!(ctx.current_music(), Some("xfade"));
+    assert_eq!(
+        ctx.playing_music_voices(),
+        3,
+        "one crossfade voice plus two adaptive layers"
+    );
+    ctx.stop_all_music();
+    ctx.update_music(5.0);
+    assert_eq!(ctx.playing_music_voices(), 0);
+
+    // Adaptive first, then crossfade: the layers must survive the director start
+    // and a full crossfade-length update (previously play_music faded them out).
+    ctx.play_adaptive_music(two_layers());
+    ctx.set_music_control(0.7);
+    ctx.play_music("xfade");
+    ctx.update_music(2.5);
+    assert_eq!(ctx.current_music(), Some("xfade"));
+    assert_eq!(
+        ctx.playing_music_voices(),
+        3,
+        "adaptive layers keep sounding under the crossfaded track"
+    );
+}

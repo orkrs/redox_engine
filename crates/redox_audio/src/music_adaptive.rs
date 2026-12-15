@@ -1,11 +1,13 @@
 //! Playback of [`AdaptiveMusic`] on [`AudioContext`].
 //!
 //! All layers start together as silent looping streams, one kira voice per layer, stored in the
-//! same map as the crossfaded tracks. [`AudioContext::update_music`] moves each layer's gain toward
+//! same map as the crossfaded tracks under namespaced keys (see the module note below). [`AudioContext::update_music`] moves each layer's gain toward
 //! the value the control asks for, at [`LAYER_FADE_SECONDS`] from silence to full.
 //!
-//! Adaptive music and the crossfade director do not mix: [`AudioContext::play_music`] fades the
-//! adaptive music out, and [`AudioContext::play_adaptive_music`] replaces the layers at once.
+//! Adaptive music and the crossfade director sound together (F8-07): each adaptive layer
+//! gets its own voice under a namespaced key (`adaptive:<track>`), so director frames never
+//! touch adaptive gains and adaptive frames never touch crossfaded tracks, even when both
+//! mechanisms stream the same registered source name.
 
 use crate::context::AudioContext;
 use crate::music::MusicFrame;
@@ -23,6 +25,12 @@ pub(crate) struct AdaptiveState {
     fading: bool,
 }
 
+/// Voice-map key of an adaptive layer: namespaced so crossfade frames (which address tracks
+/// by their registered name) can never hit an adaptive voice.
+fn adaptive_key(track: &str) -> String {
+    format!("adaptive:{track}")
+}
+
 impl AudioContext {
     /// Starts every layer of `music` as a silent looping stream, all in the same call so that they
     /// begin together. Layers whose track is not registered are skipped with a warning. Layers of
@@ -37,11 +45,11 @@ impl AudioContext {
                 );
                 continue;
             }
-            if self.music_voices.contains(&layer.track) {
+            if self.music_voices.contains(&adaptive_key(&layer.track)) {
                 continue;
             }
             if let Some(voice) = self.open_music_voice(&layer.track) {
-                self.music_voices.insert(layer.track.clone(), voice);
+                self.music_voices.insert(adaptive_key(&layer.track), voice);
             }
         }
         let layer_count = music.layers.len();
@@ -84,7 +92,7 @@ impl AudioContext {
             .music
             .layers
             .into_iter()
-            .map(|layer| layer.track)
+            .map(|layer| adaptive_key(&layer.track))
             .collect();
         self.music_voices.apply(&MusicFrame {
             gains: Vec::new(),
@@ -107,9 +115,9 @@ impl AudioContext {
             let current = approach(state.current_gains[index], target, rate, dt);
             state.current_gains[index] = current;
             if state.fading && current <= 0.0 {
-                finished.push(layer.track.clone());
+                finished.push(adaptive_key(&layer.track));
             } else {
-                gains.push((layer.track.clone(), current));
+                gains.push((adaptive_key(&layer.track), current));
             }
         }
         let done = state.fading && state.current_gains.iter().all(|gain| *gain <= 0.0);

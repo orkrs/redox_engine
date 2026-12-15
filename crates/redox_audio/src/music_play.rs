@@ -121,16 +121,23 @@ impl AudioContext {
     /// does nothing. With a device and a registered file the track starts streaming (silent until
     /// [`Self::update_music`] raises it).
     ///
-    /// Adaptive music (see [`Self::play_adaptive_music`]) is faded out first.
+    /// Adaptive music (see [`Self::play_adaptive_music`]) keeps playing: its layers live under
+    /// namespaced voice keys the director never addresses (F8-07).
     pub fn play_music(&mut self, track: &str) {
-        self.stop_adaptive_music();
         self.music.play(track);
         self.start_music_voice(track);
     }
 
-    /// Fades all music out.
+    /// Fades the crossfaded director out. Adaptive layers are not affected; use
+    /// [`Self::stop_adaptive_music`] for them, or [`Self::stop_all_music`] for both.
     pub fn stop_music(&mut self) {
         self.music.stop();
+    }
+
+    /// Fades both the crossfaded director and the adaptive layers out.
+    pub fn stop_all_music(&mut self) {
+        self.stop_music();
+        self.stop_adaptive_music();
     }
 
     /// The selected music track, if any.
