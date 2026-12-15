@@ -1,7 +1,8 @@
-//! Gameplay Ability System (GAS-lite) + StateTree AI/game-flow.
+//! Gameplay attributes/abilities/effects (GAS-lite, frozen by ADR 0019) + StateTree AI/game-flow.
 //!
-//! Uplift v2 Phase 8: attributes, abilities, timed effects, and hierarchical
-//! StateTree for sentinels / game phases.
+//! Honest status: the StateTree half is live — the editor's StateTree debugger consumes it.
+//! The GAS-lite half is a tested minimum with no game consumer yet: frozen, bugfix-only,
+//! until a game actually drives abilities/effects. See `README.md` in this crate.
 
 #![warn(missing_docs)]
 
