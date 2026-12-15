@@ -17,6 +17,10 @@
 
 // Demo code: panicking on setup failure is acceptable here.
 #![allow(clippy::unwrap_used)]
+
+#[path = "common/renderdoc.rs"]
+mod renderdoc;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -369,6 +373,7 @@ fn on_off(flag: bool) -> &'static str {
 
 fn main() {
     env_logger::init();
+    redox_profile::init(); // no-op without the `tracy` feature
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--golden") {
         let dir = args
@@ -421,6 +426,8 @@ fn windowed() {
     window.set_title(&title(sun_shadows, point_shadows, follow_deformation));
     let (start, mut last) = (Instant::now(), Instant::now());
     let mut frame_count: u64 = 0;
+    let renderdoc = renderdoc::try_load();
+    let mut capture_next = false;
 
     event_loop
         .run_closure(move |event, elwt| match event {
@@ -445,6 +452,10 @@ fn windowed() {
                                     follow_deformation = !follow_deformation;
                                     true
                                 }
+                                KeyCode::F9 => {
+                                    capture_next = true;
+                                    false
+                                }
                                 _ => false,
                             };
                             if changed {
@@ -459,6 +470,14 @@ fn windowed() {
                     winit::event::WindowEvent::RedrawRequested => {
                         if input.keyboard.is_pressed(KeyCode::Escape) {
                             elwt.exit();
+                        }
+                        if std::mem::take(&mut capture_next) {
+                            match &renderdoc {
+                                Some(doc) => renderdoc::trigger_capture(doc),
+                                None => log::warn!(
+                                    "renderdoc: F9 pressed but the library is not loaded (see startup hint)"
+                                ),
+                            }
                         }
                         frame_count += 1;
                         if frame_count.is_multiple_of(120) {
@@ -506,6 +525,7 @@ fn windowed() {
                         let view = output.texture.create_view(&Default::default());
                         ctx.render_frame_view(&fv, &view).unwrap();
                         ctx.queue().present(output);
+                        redox_profile::frame_mark();
                     }
                     _ => {}
                 }

@@ -142,7 +142,11 @@ impl Renderer {
         let mut frame = self.begin_frame_state(objects, surface_view);
         for &name in crate::frame_graph::frame_pass_order() {
             frame.begin_pass(name);
+            // Debug group so RenderDoc captures name each pass's draws (F12-02);
+            // a label only — it never triggers a capture.
+            frame.encoder.push_debug_group(name);
             self.run_frame_pass(name, &mut frame);
+            frame.encoder.pop_debug_group();
             self.gpu_profiler.mark(&mut frame.encoder, name);
         }
         #[cfg(debug_assertions)]
@@ -270,11 +274,13 @@ impl Renderer {
             });
         self.gpu_profiler.mark(&mut ts_encoder, "frame_start");
 
-        let encoder = self
+        let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame_encoder"),
             });
+        // Frame boundary markers for RenderDoc captures (F12-02).
+        encoder.insert_debug_marker("redox frame begin");
 
         // 0. Update Buffers
         self.update_model_buffer(objects);
@@ -532,6 +538,7 @@ impl Renderer {
             ..
         } = f;
         self.gpu_profiler.resolve(&mut encoder);
+        encoder.insert_debug_marker("redox frame end");
         let submit_start = std::time::Instant::now();
         self.queue.submit(
             std::iter::once(ts_encoder.finish())

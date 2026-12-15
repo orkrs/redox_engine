@@ -28,6 +28,8 @@ mod game;
 mod mem_overlay;
 mod pad;
 mod progress;
+#[path = "../common/renderdoc.rs"]
+mod renderdoc;
 mod rig;
 mod scripted_coins;
 mod settings;
@@ -376,6 +378,7 @@ fn act(
 }
 
 fn main() {
+    redox_profile::init(); // no-op without the `tracy` feature
     let _ = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,naga=warn,winit=info"),
     )
@@ -496,6 +499,9 @@ fn main() {
     let mut name_edit = TextEditState::new(progress.player_name.as_deref().unwrap_or_default());
     let mut name_was_editing = false;
     let mut ime_allowed = false;
+    // RenderDoc in-app capture (F12-02): present only when launched under RenderDoc.
+    let renderdoc = renderdoc::try_load();
+    let mut capture_next = false;
     let mut input = InputState::new();
     let (mut cursor, mut click, mut wave_pressed) = ((0.0f32, 0.0f32), false, false);
     let mut activate = false;
@@ -530,6 +536,7 @@ fn main() {
                     {
                         if let PhysicalKey::Code(code) = key.physical_key {
                             match code {
+                                KeyCode::F9 => capture_next = true,
                                 // While the name field is editing it owns the keys: Enter/Esc
                                 // blur, editing keys move the caret, everything else is ignored
                                 // (typed text arrives separately through InputState.text).
@@ -625,6 +632,14 @@ fn main() {
                         let dt = last.elapsed().as_secs_f32().min(0.05);
                         last = Instant::now();
                         let time = start.elapsed().as_secs_f32();
+                        if std::mem::take(&mut capture_next) {
+                            match &renderdoc {
+                                Some(doc) => renderdoc::trigger_capture(doc),
+                                None => log::warn!(
+                                    "renderdoc: F9 pressed but the library is not loaded (see startup hint)"
+                                ),
+                            }
+                        }
                         let top = screens.top().map(|s| s.name.clone()).unwrap_or_default();
 
                         // Name field: mirror the committed text and the IME composition into
@@ -969,6 +984,7 @@ fn main() {
                         );
                         ctx.queue().submit(std::iter::once(encoder.finish()));
                         ctx.queue().present(output);
+                        redox_profile::frame_mark();
                         if quit {
                             elwt.exit();
                         }
