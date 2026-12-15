@@ -1,6 +1,6 @@
 //! [`NavWorld`]: the navigation mesh of a level as one landmass archipelago.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -39,6 +39,10 @@ pub struct NavWorld {
     pub(crate) goals: HashMap<crate::avoid::NavAgentId, Option<Vec3>>,
     pub(crate) neighbour_distance: f32,
     pub(crate) avoid_ticks: u64,
+    pub(crate) tile_rebuilds: u64,
+    pub(crate) pending_tiles: VecDeque<(i32, i32)>,
+    pub(crate) pending_set: HashSet<(i32, i32)>,
+    pub(crate) tile_budget: Option<usize>,
 }
 
 impl NavWorld {
@@ -65,6 +69,10 @@ impl NavWorld {
             goals: HashMap::new(),
             neighbour_distance: AvoidanceParams::default().neighbour_distance,
             avoid_ticks: 0,
+            tile_rebuilds: 0,
+            pending_tiles: VecDeque::new(),
+            pending_set: HashSet::new(),
+            tile_budget: None,
         };
         for tile in &data.tiles {
             world.tiles.insert(tile.coord, tile.clone());
@@ -176,7 +184,88 @@ impl NavWorld {
             }
             (None, _) => self.remove_island_of(coord),
         }
+        self.tile_rebuilds += 1;
         Ok(())
+    }
+
+    /// How many tile (re)installs have run (diagnostic for incremental rebuilds).
+    pub fn tile_rebuilds(&self) -> u64 {
+        self.tile_rebuilds
+    }
+
+    /// Axis-aligned bounds of a tile from its vertices: XZ min/max and Y min/max.
+    /// `None` for a tile without vertices. Derived from the vertices, never from the
+    /// coordinate times `tile_size`: hand-built tiles need not follow that layout.
+    pub(crate) fn tile_aabb(tile: &NavTile) -> Option<([f32; 2], [f32; 2], f32, f32)> {
+        let first = *tile.vertices.first()?;
+        let (mut min, mut max) = (first, first);
+        for vertex in &tile.vertices {
+            for i in 0..3 {
+                min[i] = min[i].min(vertex[i]);
+                max[i] = max[i].max(vertex[i]);
+            }
+        }
+        Some(([min[0], min[2]], [max[0], max[2]], min[1], max[1]))
+    }
+
+    /// Applies tile updates now, or queues them when a tile budget is set (see
+    /// [`NavWorld::set_tile_budget`]). Coordinates are deduplicated; order is preserved.
+    pub(crate) fn apply_tile_updates(&mut self, coords: Vec<(i32, i32)>) {
+        if self.tile_budget.is_some() {
+            for coord in coords {
+                if self.pending_set.insert(coord) {
+                    self.pending_tiles.push_back(coord);
+                }
+            }
+        } else {
+            self.reinstall_now(&coords);
+        }
+    }
+
+    /// Reinstalls the given tiles in order, logging failures like [`Self::rebuild_all`],
+    /// then refreshes the archipelago once.
+    fn reinstall_now(&mut self, coords: &[(i32, i32)]) {
+        if coords.is_empty() {
+            return;
+        }
+        for &coord in coords {
+            if let Err(error) = self.install_tile(coord) {
+                log::warn!("navmesh tile {coord:?} has no island: {error}");
+            }
+        }
+        self.refresh();
+    }
+
+    /// Sets how many pending tile updates a [`NavWorld::tick_tile_cache`] call may apply.
+    /// `None` (the default) applies tile updates synchronously.
+    pub fn set_tile_budget(&mut self, budget: Option<usize>) {
+        self.tile_budget = budget;
+    }
+
+    /// Tile updates waiting for a budget tick, see [`NavWorld::set_tile_budget`].
+    pub fn pending_tile_updates(&self) -> usize {
+        self.pending_tiles.len()
+    }
+
+    /// Applies up to `max_tiles` pending tile updates and returns how many remain.
+    /// Queries keep seeing the previous coherent mesh until a tile and its refresh land.
+    pub fn tick_tile_cache(&mut self, max_tiles: usize) -> usize {
+        let count = max_tiles.min(self.pending_tiles.len());
+        let batch: Vec<(i32, i32)> = self.pending_tiles.drain(..count).collect();
+        for coord in &batch {
+            self.pending_set.remove(coord);
+        }
+        self.reinstall_now(&batch);
+        self.pending_tiles.len()
+    }
+
+    /// Applies every pending tile update now.
+    pub fn flush_tile_cache(&mut self) {
+        let all: Vec<(i32, i32)> = self.pending_tiles.drain(..).collect();
+        for coord in &all {
+            self.pending_set.remove(coord);
+        }
+        self.reinstall_now(&all);
     }
 
     /// Removes the island of a tile, if it has one.

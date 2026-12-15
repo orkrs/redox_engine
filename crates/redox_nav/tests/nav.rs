@@ -619,6 +619,133 @@ fn bad_blockers_are_rejected() {
     assert_eq!(w.add_blocker(&tri, 2.0, 1.0), Err(NavError::BadBlocker));
 }
 
+#[test]
+fn a_blocker_spanning_a_tile_border_cuts_and_restores_the_route() {
+    let mut w = world_of(vec![
+        grid_tile((0, 0), 0.0, 0.0, 10, 2, 1.0, walk),
+        grid_tile((1, 0), 10.0, 0.0, 10, 2, 1.0, walk),
+    ]);
+    let from = p(0.5, 1.0);
+    let to = p(19.5, 1.0);
+    assert!(w.find_path(from, to, AgentClass(0)).is_some());
+    // Covers the last column of the first tile and the first column of the second.
+    let footprint = [p(9.2, -0.5), p(10.8, -0.5), p(10.8, 2.5), p(9.2, 2.5)];
+    let id = w.add_blocker(&footprint, -1.0, 2.0).unwrap();
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_none(),
+        "the border blocker should cut the route"
+    );
+    assert!(w.remove_blocker(id));
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_some(),
+        "removing the blocker should restore the route"
+    );
+}
+
+#[test]
+fn a_door_blocker_changes_passability_without_rebaking_the_world() {
+    let mut w = world_of(vec![grid_tile((0, 0), 0.0, 0.0, 12, 2, 1.0, walk)]);
+    let from = p(0.5, 1.0);
+    let to = p(11.5, 1.0);
+    assert!(w.find_path(from, to, AgentClass(0)).is_some());
+    let door = w
+        .add_box_blocker(p(6.0, 1.0), Vec3::new(2.0, 1.0, 4.0), 0.0, -1.0, 2.0)
+        .unwrap();
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_none(),
+        "door closed"
+    );
+    assert!(w.remove_blocker(door));
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_some(),
+        "door open again"
+    );
+}
+
+#[test]
+fn only_the_affected_tiles_are_rebuilt_for_a_blocker() {
+    let mut w = world_of(vec![
+        grid_tile((0, 0), 0.0, 0.0, 10, 10, 1.0, walk),
+        grid_tile((1, 0), 10.0, 0.0, 10, 10, 1.0, walk),
+        grid_tile((0, 1), 0.0, 10.0, 10, 10, 1.0, walk),
+        grid_tile((1, 1), 10.0, 10.0, 10, 10, 1.0, walk),
+    ]);
+    let before = w.tile_rebuilds();
+    let footprint = [p(4.0, 4.0), p(6.0, 4.0), p(6.0, 6.0), p(4.0, 6.0)];
+    let id = w.add_blocker(&footprint, -1.0, 2.0).unwrap();
+    assert_eq!(
+        w.tile_rebuilds() - before,
+        1,
+        "a blocker inside one tile rebuilds only that tile"
+    );
+    assert!(w.remove_blocker(id));
+    assert_eq!(
+        w.tile_rebuilds() - before,
+        2,
+        "removing it rebuilds only that tile again"
+    );
+}
+
+#[test]
+fn a_box_blocker_and_a_cylinder_blocker_cut_the_route() {
+    let mut w = world_of(vec![grid_tile((0, 0), 0.0, 0.0, 10, 2, 1.0, walk)]);
+    let from = p(0.5, 1.0);
+    let to = p(9.5, 1.0);
+    assert_eq!(
+        w.add_box_blocker(p(5.0, 1.0), Vec3::new(0.0, 1.0, 2.0), 0.0, -1.0, 2.0),
+        Err(NavError::BadBlocker)
+    );
+    assert_eq!(
+        w.add_cylinder_blocker(p(5.0, 1.0), 0.0, -1.0, 2.0),
+        Err(NavError::BadBlocker)
+    );
+
+    let door = w
+        .add_box_blocker(p(5.0, 1.0), Vec3::new(2.0, 1.0, 4.0), 0.0, -1.0, 2.0)
+        .unwrap();
+    assert!(w.find_path(from, to, AgentClass(0)).is_none(), "box cuts");
+    assert!(w.remove_blocker(door));
+    assert!(w.find_path(from, to, AgentClass(0)).is_some());
+
+    let plug = w.add_cylinder_blocker(p(5.0, 1.0), 1.2, -1.0, 2.0).unwrap();
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_none(),
+        "cylinder cuts"
+    );
+    assert!(w.remove_blocker(plug));
+    assert!(w.find_path(from, to, AgentClass(0)).is_some());
+}
+
+#[test]
+fn pending_tile_updates_complete_after_enough_ticks() {
+    let mut w = world_of(vec![
+        grid_tile((0, 0), 0.0, 0.0, 10, 2, 1.0, walk),
+        grid_tile((1, 0), 10.0, 0.0, 10, 2, 1.0, walk),
+    ]);
+    let from = p(0.5, 1.0);
+    let to = p(19.5, 1.0);
+    w.set_tile_budget(Some(1));
+    let footprint = [p(9.2, -0.5), p(10.8, -0.5), p(10.8, 2.5), p(9.2, 2.5)];
+    let id = w.add_blocker(&footprint, -1.0, 2.0).unwrap();
+    assert_eq!(w.pending_tile_updates(), 2, "both border tiles are queued");
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_some(),
+        "queries still see the previous coherent mesh"
+    );
+    assert_eq!(w.tick_tile_cache(1), 1);
+    assert_eq!(w.tick_tile_cache(1), 0);
+    assert_eq!(w.pending_tile_updates(), 0);
+    assert!(
+        w.find_path(from, to, AgentClass(0)).is_none(),
+        "after enough ticks the blocker is installed"
+    );
+    assert!(w.remove_blocker(id));
+    assert_eq!(w.pending_tile_updates(), 2, "removal queues again");
+    w.flush_tile_cache();
+    assert_eq!(w.pending_tile_updates(), 0);
+    assert!(w.find_path(from, to, AgentClass(0)).is_some());
+}
+
 // ---------------------------------------------------------------- avoidance
 
 fn open_floor() -> NavWorld {
