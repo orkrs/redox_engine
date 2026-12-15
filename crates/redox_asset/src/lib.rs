@@ -23,6 +23,7 @@ pub mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod texture_format;
+pub mod trace;
 
 pub use error::AssetError;
 pub use event::{AssetLoadFailedEvent, AssetLoadedEvent, AssetReloadedEvent};
@@ -46,3 +47,4 @@ pub use pak::{AssetSource, DirSource, PakCompression, PakError, PakReader, PakSo
 pub use queue::{Priority, TaskQueue};
 pub use storage::AssetStorage;
 pub use stream::{MipReady, StreamInfo, StreamedTexture};
+pub use trace::{LoadDiagnostics, LoadSnapshot, LoadTrace};

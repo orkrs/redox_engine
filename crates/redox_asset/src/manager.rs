@@ -216,6 +216,8 @@ pub struct AssetManager {
         flume::Sender<crate::stream::MipReady>,
         flume::Receiver<crate::stream::MipReady>,
     )>,
+    /// Optional load tracing: counters and caller stacks (F9-04).
+    load_diag: crate::trace::LoadDiagnostics,
 }
 
 impl AssetManager {
@@ -267,6 +269,7 @@ impl AssetManager {
             stream_options: crate::loader::LoadOptions::default(),
             mips: crate::stream::MipState::default(),
             mip_channel: None,
+            load_diag: crate::trace::LoadDiagnostics::new(),
         };
         // Built-in formats; callers may replace any of them with `register_loader`.
         manager.register_loader::<image::DynamicImage, _>(ImageLoader);
@@ -438,6 +441,7 @@ impl AssetManager {
         self.storage_mut::<T>().mark_loading(Handle::new(id));
         self.path_to_handle.insert(path.clone(), (type_id, id));
         self.track(id, type_id);
+        self.load_diag.capture(id, relative.clone());
 
         let source = self.source.clone().map(|s| {
             let rel = relative.to_string_lossy().replace('\\', "/");
@@ -494,10 +498,12 @@ impl AssetManager {
             applied += 1;
             if !self.kinds.contains_key(&item.id) {
                 // Unloaded while the load was in flight: drop the result.
+                self.load_diag.on_failed(item.id);
                 continue;
             }
             match item.result {
                 Ok(boxed) => {
+                    self.load_diag.on_loaded(item.id);
                     if let (Some(storage_box), Some(inserter)) = (
                         self.storages.get_mut(&item.type_id),
                         self.inserters.get(&item.type_id),
@@ -527,6 +533,7 @@ impl AssetManager {
                     }
                 }
                 Err(msg) => {
+                    self.load_diag.on_failed(item.id);
                     if let (Some(storage_box), Some(marker)) = (
                         self.storages.get_mut(&item.type_id),
                         self.failed_markers.get(&item.type_id),
@@ -676,6 +683,7 @@ impl AssetManager {
     }
 
     fn unload_id(&mut self, id: AssetId) {
+        self.load_diag.on_unload(id);
         self.refs.remove(&id);
         self.priorities.remove(&id);
         // A load nobody wants any more must not occupy a worker.
@@ -738,6 +746,32 @@ impl AssetManager {
     /// Number of live (tracked) assets.
     pub fn live_assets(&self) -> usize {
         self.kinds.len()
+    }
+
+    /// Turns load tracing (total/current counters and caller stacks, F9-04) on or off.
+    /// Turning it off clears retained stacks; counters keep running either way.
+    pub fn enable_load_tracing(&mut self, on: bool) {
+        self.load_diag.set_enabled(on);
+    }
+
+    /// Whether load tracing stacks are being captured.
+    pub fn load_tracing_enabled(&self) -> bool {
+        self.load_diag.is_enabled()
+    }
+
+    /// Completed loads counted by the tracer (reloads count again).
+    pub fn total_loaded(&self) -> u64 {
+        self.load_diag.total_loaded()
+    }
+
+    /// Assets currently counted as loaded.
+    pub fn current_loaded(&self) -> u64 {
+        self.load_diag.current_loaded()
+    }
+
+    /// Diagnostics snapshot (counters + traced caller stacks) for UI panels.
+    pub fn load_snapshot(&self) -> crate::trace::LoadSnapshot {
+        self.load_diag.snapshot()
     }
 }
 
