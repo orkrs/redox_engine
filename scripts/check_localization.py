@@ -2,7 +2,7 @@
 """Localization dictionary gate (F11-04).
 
 Discovers the in-repo dictionaries (every ``localization()`` owner under
-``crates/redox_core/examples/*/ui.rs``), parses their ``EN``/``RU``-style
+``crates/redox_core/examples/`` — flat demo files and per-demo `ui.rs`), parses their ``EN``/``RU``-style
 ``key = value`` tables exactly like ``redox_ui::game::Localization`` does, and
 fails when:
 
@@ -162,7 +162,10 @@ def main(argv):
     if len(argv) > 1:
         paths = [Path(arg) for arg in argv[1:]]
     else:
-        paths = sorted(Path(p) for p in glob.glob("crates/redox_core/examples/*/ui.rs"))
+        paths = sorted(
+            {Path(p) for p in glob.glob("crates/redox_core/examples/*/ui.rs")}
+            | {Path(p) for p in glob.glob("crates/redox_core/examples/*.rs")}
+        )
     owners, errors = discover_owners(paths)
     if not owners:
         errors.append("no localization dictionary owners discovered")
