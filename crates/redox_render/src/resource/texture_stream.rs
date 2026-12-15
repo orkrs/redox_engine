@@ -150,8 +150,9 @@ fn can_be_base(info: &StreamInfo, mip: u32) -> bool {
     if !info.format.is_block_compressed() {
         return true;
     }
+    let (bw, bh, _) = info.format.descriptor().block_extent();
     let (w, h) = info.mip_size(mip);
-    w.is_multiple_of(4) && h.is_multiple_of(4)
+    w.is_multiple_of(bw) && h.is_multiple_of(bh)
 }
 
 /// The smallest mip index `>= mip` (up to `limit`) that can be a base.
@@ -544,11 +545,8 @@ fn rebuild(renderer: &mut Renderer, state: &mut State, info: &StreamInfo, new_ba
     let Some(slot) = renderer.registry.texture_slot_mut(state.handle.id()) else {
         return;
     };
-    let block = if info.format.is_block_compressed() {
-        4
-    } else {
-        1
-    };
+    let (_, block, _) = info.format.descriptor().block_extent();
+    let block = block.max(1);
     let mut encoder = renderer
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {

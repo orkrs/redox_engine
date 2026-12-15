@@ -329,7 +329,13 @@ pub(crate) fn basislz_to_basis(
                     .map(<[u8]>::to_vec)
                     .ok_or_else(|| bad("slice lies outside its mip level"))
             };
-            let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+            let (w, h, _) = crate::texture_format::mip_texel_size(
+                width,
+                height,
+                1,
+                u32::try_from(level).unwrap_or(u32::MAX),
+            );
+            let (bw, bh, _) = crate::texture_format::UASTC_BLOCK_DESCRIPTOR.block_extent();
             let mut push = |data: Vec<u8>, flags: u8| {
                 slices.push(Slice {
                     image,
@@ -337,8 +343,8 @@ pub(crate) fn basislz_to_basis(
                     flags,
                     width: w,
                     height: h,
-                    blocks_x: w.div_ceil(4),
-                    blocks_y: h.div_ceil(4),
+                    blocks_x: w.div_ceil(bw),
+                    blocks_y: h.div_ceil(bh),
                     data,
                 });
             };
@@ -390,9 +396,17 @@ pub(crate) fn uastc_to_basis(
     for image in 0..images {
         for (level, data) in levels.iter().enumerate() {
             let level = level as u32;
-            let (w, h) = ((width >> level).max(1), (height >> level).max(1));
-            let (blocks_x, blocks_y) = (w.div_ceil(4), h.div_ceil(4));
-            let size = (blocks_x * blocks_y) as usize * 16;
+            let (w, h, _) = crate::texture_format::mip_texel_size(
+                width,
+                height,
+                1,
+                u32::try_from(level).unwrap_or(u32::MAX),
+            );
+            let size = crate::texture_format::uastc_level_size(w, h);
+            let (blocks_x, blocks_y) = {
+                let (bw, bh, _) = crate::texture_format::UASTC_BLOCK_DESCRIPTOR.block_extent();
+                (w.div_ceil(bw), h.div_ceil(bh))
+            };
             let part = data
                 .get(image as usize * size..(image as usize + 1) * size)
                 .ok_or_else(|| {

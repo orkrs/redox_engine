@@ -74,27 +74,17 @@ impl TextureFormat {
 
     /// `true` for the block-compressed formats.
     pub fn is_block_compressed(self) -> bool {
-        !matches!(self, Self::Rgba8Unorm | Self::Rgba8Srgb | Self::Rgba16Float)
+        self.descriptor().is_block_compressed()
     }
 
     /// Bytes per 4x4 block (compressed) or per pixel (uncompressed formats).
     pub fn bytes_per_block(self) -> usize {
-        match self {
-            Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
-            Self::Rgba16Float => 8,
-            Self::Bc1Unorm | Self::Bc1Srgb => 8,
-            _ => 16,
-        }
+        self.descriptor().block_size_bytes() as usize
     }
 
     /// Size in bytes of one mip level with the given pixel dimensions.
     pub fn level_size(self, width: u32, height: u32) -> usize {
-        if self.is_block_compressed() {
-            let blocks = |n: u32| n.div_ceil(4).max(1) as usize;
-            blocks(width) * blocks(height) * self.bytes_per_block()
-        } else {
-            width.max(1) as usize * height.max(1) as usize * self.bytes_per_block()
-        }
+        crate::texture_format::tight_level_size(&self.descriptor(), width, height)
     }
 }
 
@@ -170,7 +160,9 @@ impl Ktx2Texture {
 
     /// Size in pixels of mip `mip`.
     pub fn mip_size(&self, mip: usize) -> (u32, u32) {
-        ((self.width >> mip).max(1), (self.height >> mip).max(1))
+        let mip = u32::try_from(mip).unwrap_or(u32::MAX);
+        let (w, h, _) = crate::texture_format::mip_texel_size(self.width, self.height, 1, mip);
+        (w, h)
     }
 
     /// Bytes of one sub-image at mip `mip`.
@@ -490,8 +482,13 @@ impl Ktx2Loader {
                 // Each sub-image is a grid of 16-byte UASTC blocks.
                 let sizes: Vec<usize> = (0..reader.levels().len())
                     .map(|i| {
-                        let (w, h) = ((width >> i).max(1), (height >> i).max(1));
-                        (w.div_ceil(4) * h.div_ceil(4)) as usize * 16 * (layers * faces) as usize
+                        let (w, h, _) = crate::texture_format::mip_texel_size(
+                            width,
+                            height,
+                            1,
+                            u32::try_from(i).unwrap_or(u32::MAX),
+                        );
+                        crate::texture_format::uastc_level_size(w, h) * (layers * faces) as usize
                     })
                     .collect();
                 let levels = read_levels(reader, zstd, &sizes)?;

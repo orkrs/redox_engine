@@ -60,12 +60,15 @@ impl Texture {
     /// Whether this device can hold `ktx` as it is (block-compressed formats need
     /// [`wgpu::Features::TEXTURE_COMPRESSION_BC`] and a size that is a multiple of 4).
     pub fn supports_ktx2(device: &wgpu::Device, ktx: &redox_asset::Ktx2Texture) -> bool {
-        !ktx.format.is_block_compressed()
-            || (device
-                .features()
-                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                && ktx.width.is_multiple_of(4)
-                && ktx.height.is_multiple_of(4))
+        if !ktx.format.is_block_compressed() {
+            return true;
+        }
+        let (bw, bh, _) = ktx.format.descriptor().block_extent();
+        device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            && ktx.width.is_multiple_of(bw)
+            && ktx.height.is_multiple_of(bh)
     }
 
     /// Allocates the GPU texture for `ktx` (all mips, all layers and faces) without filling it.
@@ -100,12 +103,8 @@ impl Texture {
         mip: usize,
     ) {
         let (w, h) = ktx.mip_size(mip);
-        let block = if ktx.format.is_block_compressed() {
-            4
-        } else {
-            1
-        };
-        let rows = h.div_ceil(block);
+        let (_, block, _) = ktx.format.descriptor().block_extent();
+        let rows = h.div_ceil(block.max(1));
         let sub_size = ktx.subimage_size(mip);
         for sub in 0..ktx.subimage_count() {
             let start = sub as usize * sub_size;

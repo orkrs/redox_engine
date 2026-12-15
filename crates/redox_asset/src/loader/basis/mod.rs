@@ -74,7 +74,8 @@ struct Output {
 
 fn choose_output(options: LoadOptions, width: u32, height: u32, alpha: bool, srgb: bool) -> Output {
     use TextureFormat as F;
-    let compressed_ok = width.is_multiple_of(4) && height.is_multiple_of(4);
+    let (bw, bh, _) = F::Bc7Unorm.descriptor().block_extent();
+    let compressed_ok = width.is_multiple_of(bw) && height.is_multiple_of(bh);
     let target = match options.basis_target {
         BasisTarget::Bc1 if alpha => BasisTarget::Bc3,
         other => other,

@@ -44,7 +44,8 @@ pub struct StreamInfo {
 impl StreamInfo {
     /// Size of mip `mip` in pixels.
     pub fn mip_size(&self, mip: u32) -> (u32, u32) {
-        ((self.width >> mip).max(1), (self.height >> mip).max(1))
+        let (w, h, _) = crate::texture_format::mip_texel_size(self.width, self.height, 1, mip);
+        (w, h)
     }
 
     /// Bytes of mip `mip` for all layers and faces.
