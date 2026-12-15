@@ -515,6 +515,7 @@ impl Pose {
         );
     }
 
+    /// Allocating wrapper around [`skin_matrices_into`](Self::skin_matrices_into).
     pub fn skin_matrices(&self, skeleton: &Skeleton) -> Vec<Mat4> {
         let mut out = Vec::new();
         self.skin_matrices_into(skeleton, &mut out);

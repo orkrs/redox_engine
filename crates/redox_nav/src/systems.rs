@@ -1,8 +1,6 @@
 //! Per-frame systems: answering path requests, walking agents along their paths, and local
 //! avoidance with movement.
 
-use std::collections::HashMap;
-
 use redox_ecs::{Entity, Events, Inactive, World};
 use redox_math::{Transform, Vec3};
 use redox_physics::CharacterController;
