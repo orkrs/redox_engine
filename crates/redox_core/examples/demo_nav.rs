@@ -268,6 +268,7 @@ fn windowed() {
         config.wgpu_present_mode(),
     ));
     ctx.set_render_scale(config.render_scale);
+    ctx.set_aa_sharp(config.aa_sharp);
     ctx.set_ssao_enabled(true);
     ctx.bloom_enabled = true;
     ctx.set_exposure(0.95);

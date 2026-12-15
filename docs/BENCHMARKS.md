@@ -180,7 +180,19 @@ Cost of the two tile compute passes and the spreading blur, `tests/motion_blur_s
 | on | not measured | |
 ## TSR upscale (PST-07)
 
-Bench: `cargo test -p redox_render --test tsr -- --ignored --nocapture` (1080 and 2160 square targets, scales 1.0 / 0.77 / 0.67 / 0.5, wall-clock ms per frame including readback, PSNR to the native frame). Numbers are not recorded yet; the coordinator fills this table after the first run.
+Bench: `cargo test -p redox_render --test tsr --release -- --ignored --nocapture`
+(1080 and 2160 square targets, scales 1.0 / 0.77 / 0.67 / 0.5, wall-clock ms per
+frame including readback, PSNR to the native frame). Measured 2026-12-15, RTX 4060 Ti:
+
+| Target | Scale 1.0 | 0.77 | 0.67 | 0.5 |
+|---|---|---|---|---|
+| 1080² ms/frame | 6.96 | 4.98 | 5.00 | 3.44 |
+| 2160² ms/frame | 17.11 | 12.47 | 12.12 | 11.74 |
+
+PSNR vs native: ~44.7 dB at 0.77 (1080²), degrading to 38.6 dB at 0.5. At 2160² the
+upscale win saturates early (~12 ms floor): output-resolution passes (TAA history,
+bloom, tonemap) dominate there. Note every example ships `render_scale = 1.0`, so
+this path is opt-in; the AA-mode defaults measured above are the always-on cost.
 
 ## VG-04: HLOD, 4000 объектов в 40 ячейках (2026-10-30)
 
@@ -362,6 +374,28 @@ redox_editor --bench <project_dir> --frames N --out report.json
 ```
 
 Без wgpu timestamp queries длительности проходов в Profiler — **n/a** (см. `docs/KNOWN_LIMITS.md`).
+
+## AA modes at 1920x1080 (2026-12-15, `tests/aa_modes.rs`)
+
+Demo-like scene (floor + hero + coins + crates, ~15 objects), release, RTX 4060 Ti,
+median GPU/CPU frame time over 30 frames after 5 warmup (`gpu_profiler.total_ms()`).
+Before the fix, creation defaults enabled **both** Sharp AA and TAA (MSAA x4 targets
+plus the TAA history chain) for every host that never called the AA setters — the
+windowed examples included. Defaults are now Sharp-only; `enable_taa(true)` opts in.
+
+| Mode | aa_sharp | taa | msaa | GPU ms | CPU ms |
+|---|---|---|---|---|---|
+| creation defaults (pre-fix) | true | true | 4 | 2.968 | 0.934 |
+| sharp (MSAA+SMAA+RCAS) | true | false | 4 | 2.556 | 1.071 |
+| taa (native scale) | false | true | 4 | 3.110 | 0.960 |
+| none | false | false | 1 | 2.187 | 0.960 |
+| sharp+taa (bug state, reproduced) | true | true | 4 | 2.888 | 0.969 |
+
+Removing the accidental second AA path saves ~0.4 ms GPU/frame at 1080p (~14%);
+none is cheapest but also drops MSAA to x1. All screen-space costs scale with pixel
+count (1080p -> 1440p is x1.78 the pixels), which is why the same scene feels
+heavier in fullscreen. TSR upscale proper (`render_scale < 1`) was not the cause:
+the config default is native scale 1.0 in every example.
 
 ## F13-01: platform verification notes (2026-12-15)
 

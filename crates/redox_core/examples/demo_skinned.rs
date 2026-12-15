@@ -416,6 +416,7 @@ fn windowed() {
         config.wgpu_present_mode(),
     ));
     ctx.set_render_scale(config.render_scale);
+    ctx.set_aa_sharp(config.aa_sharp);
     configure_renderer(&mut ctx);
     let mut scene = DemoScene::new(&mut ctx);
     let mut input = InputState::new();

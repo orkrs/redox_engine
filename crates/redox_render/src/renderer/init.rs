@@ -35,8 +35,7 @@ impl Renderer {
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
 
         // --- Internal resolution for TAAU ---
-        // Default quality: render above output resolution, then TAA resolve.
-        // This behaves like SSAA/temporal supersampling and reduces stair-steps without adding blur.
+        // Default: native resolution, Sharp AA (MSAA+SMAA+RCAS); TAA/TSR opt-in.
         let render_scale = 1.0_f32;
         let internal_width = ((config.width as f32) * render_scale).round().max(1.0) as u32;
         let internal_height = ((config.height as f32) * render_scale).round().max(1.0) as u32;
@@ -1004,7 +1003,8 @@ impl Renderer {
             debug_lines_pass,
             current_debug_lines: Vec::new(),
             camera_bind_group,
-            taa_enabled: true,
+            // Sharp default; TAA is opt-in via enable_taa(true) (mutually exclusive).
+            taa_enabled: false,
             taa_frame_count: 0,
             taa_prev_vp_unjittered: Mat4::IDENTITY,
             taa_pass,
