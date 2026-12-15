@@ -114,6 +114,14 @@ impl<T: Transport> NetServer<T> {
             .and_then(|bytes| crate::message::message_id(bytes).ok())
     }
 
+    /// Message id of `client`'s next unreliable payload without consuming it.
+    pub fn peek_unreliable_message_id(&self, client: ClientId) -> Option<u16> {
+        self.peers
+            .get(&client)?
+            .peek_unreliable()
+            .and_then(|bytes| crate::message::message_id(bytes).ok())
+    }
+
     /// Round-trip time to `client`, if connected.
     pub fn rtt(&self, client: ClientId) -> Option<Duration> {
         self.transport.rtt(client)

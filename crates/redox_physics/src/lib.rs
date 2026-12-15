@@ -29,8 +29,12 @@ pub mod shapes;
 pub mod sync;
 pub mod trigger;
 
-pub use character::move_character_controllers;
-pub use components::{CharacterController, Collider, Kinematic, RigidBody, Trigger, Velocity};
+pub use character::{
+    CharacterGround, CharacterInput, CharacterState, move_character_controllers, step_character,
+};
+pub use components::{
+    CharacterController, CharacterSettings, Collider, Kinematic, RigidBody, Trigger, Velocity,
+};
 pub use contacts::{
     CombineRule, ContactEnter, ContactEvent, ContactExit, ContactStay, PhysicsMaterial,
 };
@@ -43,6 +47,7 @@ pub use ragdoll::{
     RagdollBody, RagdollBone, RagdollError, RagdollHandle, RagdollJoint, RagdollJointKind,
     RagdollShape, RagdollTemplate, bone_world_from_body,
 };
+pub use rapier3d::prelude::{ColliderHandle, RigidBodyHandle};
 pub use raycast::{RaycastRequest, RaycastResult};
 pub use shapes::{ClosestPoint, CollisionLayers, QueryShape, ShapeHit};
 pub use sync::{step_physics, sync_from_physics, sync_to_physics, tick_physics};

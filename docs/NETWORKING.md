@@ -59,3 +59,26 @@ replication_interp_system (client, every frame)
   unchanged components are not resent.
 - The loopback transport has no HELLO handshake (trusted in-process wire);
   UDP peers always run the cookie handshake (ADR 0018).
+
+## Prediction (local player only)
+
+```text
+client tick:  PendingInput -> step_character (immediate) -> buffer.push
+              send InputPacket{last 3 inputs} (Unreliable)
+server tick:  queued input (repeat <=3 ticks when missing, then idle)
+              wish speed clamped -> step_character -> PredictedStateMsg (Reliable)
+client ack:   match within 2 cm -> drop history
+              mismatch -> restore server state, replay tail, smooth the
+              visual error out over ~100 ms (snap beyond 0.5 m)
+```
+
+- The step is a pure function (`redox_physics::step_character`, fixed
+  1/30 s); the classic `move_character_controllers` loop calls the same code,
+  and the two paths are pinned bit-identical by tests.
+- The game writes one `PendingInput` per tick and registers its player entity
+  as `LocalPlayer` (client) / `PredictionServerState::players` (server).
+  Remote players are interpolated by replication above, never predicted.
+- Ground contact crosses the wire as a `NetId`, never a raw collider handle;
+  platform carry survives rollback because the ground pose is part of the
+  predicted state.
+

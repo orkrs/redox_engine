@@ -99,6 +99,170 @@ fn platform_carry(
     )
 }
 
+/// One tick of character movement input (NET-03): the desired displacement for this step
+/// (gravity is applied by the step itself) plus an edge-triggered jump request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterInput {
+    /// Client/server tick this input belongs to.
+    pub tick: u64,
+    /// Displacement this step, before gravity and collision.
+    pub wish: Vec3,
+    /// Jump requested this tick (honoured only while grounded).
+    pub jump: bool,
+}
+
+impl CharacterInput {
+    /// An idle input for `tick` (stand still).
+    pub fn idle(tick: u64) -> Self {
+        Self {
+            tick,
+            wish: Vec3::ZERO,
+            jump: false,
+        }
+    }
+}
+
+/// Ground contact recorded by a step: the collider stood on and its pose then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterGround {
+    /// Collider the character stood on.
+    pub collider: ColliderHandle,
+    /// Ground body position at the last step.
+    pub position: Vec3,
+    /// Ground body rotation at the last step.
+    pub rotation: Quat,
+}
+
+/// The dynamic state of a character controller — everything the step reads and writes.
+/// Static tuning (`CharacterSettings`, gravity, jump speed) stays outside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterState {
+    /// World position.
+    pub translation: Vec3,
+    /// World orientation.
+    pub rotation: Quat,
+    /// Vertical speed in units per second, positive is up.
+    pub vertical_velocity: f32,
+    /// Whether the character stood on ground after the last move.
+    pub grounded: bool,
+    /// Ground contact carried into the next step (platform carry), if any.
+    pub ground: Option<CharacterGround>,
+}
+
+impl CharacterState {
+    /// Snapshots the dynamic state out of a transform + controller pair.
+    pub fn from_controller(transform: &Transform, controller: &CharacterController) -> Self {
+        Self {
+            translation: transform.translation,
+            rotation: transform.rotation,
+            vertical_velocity: controller.vertical_velocity,
+            grounded: controller.grounded,
+            ground: controller
+                .ground_pose
+                .map(|(handle, position)| CharacterGround {
+                    collider: handle,
+                    position,
+                    rotation: controller.ground_rotation.unwrap_or(Quat::IDENTITY),
+                }),
+        }
+    }
+}
+
+/// One deterministic controller step (NET-03): a pure function of the physics world
+/// contents, `state` and `input` — no clock, no randomness. The classic
+/// [`move_character_controllers`] loop is this step applied per entity, so client
+/// prediction and the server run identical math. Returns `None` when the character's
+/// collider is gone from the physics world.
+#[allow(clippy::too_many_arguments)]
+pub fn step_character(
+    physics: &PhysicsContext,
+    body_handle: RigidBodyHandle,
+    collider_handle: ColliderHandle,
+    settings: &CharacterSettings,
+    gravity: f32,
+    jump_speed: f32,
+    state: &CharacterState,
+    input: &CharacterInput,
+    dt: f32,
+) -> Option<CharacterState> {
+    let collider = physics.colliders.get(collider_handle)?;
+    let shape = collider.shape();
+    // Semi-implicit Euler: accelerate first, then move with the new speed. A jump input
+    // replaces the carried vertical velocity before gravity (mirrors `jump()` + step).
+    let base_vy = if input.jump && state.grounded {
+        jump_speed
+    } else {
+        state.vertical_velocity
+    };
+    let mut vy = base_vy - gravity * dt;
+    let ground = state.ground.map(|g| (g.collider, g.position, g.rotation));
+    let (carry, platform_turn) = platform_carry(
+        &physics.colliders,
+        &physics.rigid_bodies,
+        ground,
+        state.translation,
+    );
+    // The platform drags the character; the controller only handles the character's own motion
+    // from the carried position, so the drag cannot be clipped away by the platform's own collider.
+    let mut wish = input.wish;
+    wish.y += vy * dt;
+    let yaw = if settings.inherit_platform_yaw {
+        yaw_of(platform_turn)
+    } else {
+        0.0
+    };
+
+    let iso = Pose::from_parts(state.translation + carry, state.rotation);
+    let filter = QueryFilter::default().exclude_rigid_body(body_handle);
+    let step_len = (wish.x * wish.x + wish.z * wish.z).sqrt();
+    let kcc = build_kcc(settings, base_vy, step_len);
+    // Rapier's controller replaces part of the motion of a character touching a *kinematic* body by that body's
+    // velocity. For position-driven platforms this froze the character (it could not walk on them at all), so the
+    // query sees no bodies and treats every collider as plain geometry; `platform_carry` moves the character instead.
+    let no_bodies = RigidBodySet::new();
+    let queries = physics.broad_phase.as_query_pipeline(
+        physics.narrow_phase.query_dispatcher(),
+        &no_bodies,
+        &physics.colliders,
+        filter,
+    );
+    // The last upward-facing hit within the slope limit is the floor the character stands on.
+    let mut floor = None;
+    let movement = kcc.move_shape(dt, &queries, shape, &iso, wish, |collision| {
+        if kcc.up.angle_between(collision.hit.normal1) <= kcc.max_slope_climb_angle {
+            floor = Some(collision.handle);
+        }
+    });
+    let delta = carry + movement.translation;
+    let grounded = movement.grounded;
+    let ground_collider = if grounded { floor } else { None };
+    let next_ground = ground_collider.and_then(|handle| {
+        platform_pose(&physics.colliders, &physics.rigid_bodies, handle).map(
+            |(position, rotation)| CharacterGround {
+                collider: handle,
+                position,
+                rotation,
+            },
+        )
+    });
+    // Landing stops the fall; hitting a ceiling stops the rise.
+    let hit_ceiling = vy > 0.0 && delta.y < wish.y - 1e-4;
+    if (grounded && vy < 0.0) || hit_ceiling {
+        vy = 0.0;
+    }
+    Some(CharacterState {
+        translation: state.translation + delta,
+        rotation: if yaw != 0.0 {
+            Quat::from_rotation_y(yaw) * state.rotation
+        } else {
+            state.rotation
+        },
+        vertical_velocity: vy,
+        grounded,
+        ground: next_ground,
+    })
+}
+
 /// Moves every [`CharacterController`] this step: gravity, wall slide, autostep, moving platforms.
 pub fn move_character_controllers(world: &mut World, dt: f32) {
     let Some(physics) = world.remove_resource::<PhysicsContext>() else {
@@ -118,13 +282,15 @@ pub fn move_character_controllers(world: &mut World, dt: f32) {
         .map(|(e, c, t, rb, col)| {
             (
                 e,
-                c.desired_translation,
+                CharacterInput {
+                    tick: 0,
+                    wish: c.desired_translation,
+                    jump: false,
+                },
                 c.gravity,
-                c.vertical_velocity,
+                c.jump_speed,
                 c.settings,
-                c.ground_pose
-                    .map(|(h, p)| (h, p, c.ground_rotation.unwrap_or(Quat::IDENTITY))),
-                *t,
+                CharacterState::from_controller(t, c),
                 rb.handle,
                 col.handle,
             )
@@ -132,101 +298,39 @@ pub fn move_character_controllers(world: &mut World, dt: f32) {
         .collect();
 
     let mut results = Vec::with_capacity(entities.len());
-    let no_bodies = RigidBodySet::new();
-    for (
-        entity,
-        desired,
-        gravity,
-        vertical,
-        settings,
-        ground_pose,
-        transform,
-        body_handle,
-        collider_handle,
-    ) in entities
+    for (entity, input, gravity, jump_speed, settings, state, body_handle, collider_handle) in
+        entities
     {
-        let Some(collider) = physics.colliders.get(collider_handle) else {
+        let Some(next) = step_character(
+            &physics,
+            body_handle,
+            collider_handle,
+            &settings,
+            gravity,
+            jump_speed,
+            &state,
+            &input,
+            dt,
+        ) else {
             continue;
         };
-        let shape = collider.shape();
-        // Semi-implicit Euler: accelerate first, then move with the new speed.
-        let mut vy = vertical - gravity * dt;
-        let (carry, platform_turn) = platform_carry(
-            &physics.colliders,
-            &physics.rigid_bodies,
-            ground_pose,
-            transform.translation,
-        );
-        // The platform drags the character; the controller only handles the character's own motion
-        // from the carried position, so the drag cannot be clipped away by the platform's own collider.
-        let mut wish = desired;
-        wish.y += vy * dt;
-        let yaw = if settings.inherit_platform_yaw {
-            yaw_of(platform_turn)
-        } else {
-            0.0
-        };
-
-        let iso = Pose::from_parts(transform.translation + carry, transform.rotation);
-        let filter = QueryFilter::default().exclude_rigid_body(body_handle);
-        let step_len = (wish.x * wish.x + wish.z * wish.z).sqrt();
-        let kcc = build_kcc(&settings, vertical, step_len);
-        // Rapier's controller replaces part of the motion of a character touching a *kinematic* body by that body's
-        // velocity. For position-driven platforms this froze the character (it could not walk on them at all), so the
-        // query sees no bodies and treats every collider as plain geometry; `platform_carry` moves the character instead.
-        let queries = physics.broad_phase.as_query_pipeline(
-            physics.narrow_phase.query_dispatcher(),
-            &no_bodies,
-            &physics.colliders,
-            filter,
-        );
-        // The last upward-facing hit within the slope limit is the floor the character stands on.
-        let mut floor = None;
-        let movement = kcc.move_shape(dt, &queries, shape, &iso, wish, |collision| {
-            if kcc.up.angle_between(collision.hit.normal1) <= kcc.max_slope_climb_angle {
-                floor = Some(collision.handle);
-            }
-        });
-        let delta = carry + movement.translation;
-        let grounded = movement.grounded;
-        let ground_collider = if grounded { floor } else { None };
-        let next_ground_pose = ground_collider.and_then(|handle| {
-            platform_pose(&physics.colliders, &physics.rigid_bodies, handle)
-                .map(|(position, rotation)| (handle, position, rotation))
-        });
-        // Landing stops the fall; hitting a ceiling stops the rise.
-        let hit_ceiling = vy > 0.0 && delta.y < wish.y - 1e-4;
-        if (grounded && vy < 0.0) || hit_ceiling {
-            vy = 0.0;
-        }
-        results.push((
-            entity,
-            delta,
-            grounded,
-            vy,
-            body_handle,
-            ground_collider,
-            next_ground_pose,
-            yaw,
-        ));
+        results.push((entity, next, body_handle));
     }
 
     world.insert_resource(physics);
 
-    for (entity, delta, grounded, vy, body_handle, ground_collider, ground_pose, yaw) in results {
+    for (entity, state, body_handle) in results {
         if let Some(t) = world.get_component_mut::<Transform>(entity) {
-            t.translation += delta;
-            if yaw != 0.0 {
-                t.rotation = Quat::from_rotation_y(yaw) * t.rotation;
-            }
+            t.translation = state.translation;
+            t.rotation = state.rotation;
         }
         if let Some(cc) = world.get_component_mut::<CharacterController>(entity) {
-            cc.grounded = grounded;
+            cc.grounded = state.grounded;
             cc.desired_translation = Vec3::ZERO;
-            cc.vertical_velocity = vy;
-            cc.ground_collider = ground_collider;
-            cc.ground_pose = ground_pose.map(|(handle, position, _)| (handle, position));
-            cc.ground_rotation = ground_pose.map(|(_, _, rotation)| rotation);
+            cc.vertical_velocity = state.vertical_velocity;
+            cc.ground_collider = state.ground.map(|g| g.collider);
+            cc.ground_pose = state.ground.map(|g| (g.collider, g.position));
+            cc.ground_rotation = state.ground.map(|g| g.rotation);
         }
         let translation = world
             .get_component::<Transform>(entity)

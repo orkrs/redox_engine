@@ -45,6 +45,7 @@ pub mod metrics;
 pub mod nav_load;
 pub mod net_plugin;
 pub mod plugin;
+pub mod prediction;
 pub mod ragdoll_system;
 pub mod reflection_probes;
 pub mod replication;
@@ -67,6 +68,11 @@ pub use nav_load::{insert_nav_from_path, load_nav_world};
 pub use net_plugin::{NetMode, NetPlugin};
 pub use plugin::{
     App, AudioPlugin, CorePlugin, NavPlugin, PhysicsPlugin, Plugin, RenderPlugin, ScriptWorldPlugin,
+};
+pub use prediction::{
+    CharacterInputWire, INPUT_PACKET_MSG_ID, InputPacket, LocalPlayer, PREDICT_DT,
+    PREDICTED_STATE_MSG_ID, PendingInput, PredictedStateMsg, PredictionClientState,
+    PredictionServerState, prediction_client_system, prediction_server_system,
 };
 pub use reflection_probes::{
     ReflectionProbePlugin, SceneLightScene, mark_all_reflection_probes_dirty, probes_from_world,

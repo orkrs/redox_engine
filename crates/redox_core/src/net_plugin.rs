@@ -21,6 +21,10 @@ use redox_net::{NetClient, NetEvent, NetServer, UdpTransport};
 use crate::app::AppBuilder;
 use crate::dispatcher::Stage;
 use crate::plugin::Plugin;
+use crate::prediction::{
+    PredictionClientState, PredictionServerState, prediction_client_system,
+    prediction_server_system,
+};
 use crate::replication::{
     ReplicationClientState, ReplicationServerState, ReplicationTypes, replication_interp_system,
     replication_receive_system, replication_send_system,
@@ -62,10 +66,16 @@ impl Plugin for NetPlugin {
         app.on_setup(move |world| install(world, mode));
         app.register_events::<NetEvent>();
         app.add_system_mut(Stage::Input, |world, _| net_poll_system(world));
+        app.add_system_mut(Stage::Input, |world, _| {
+            prediction_client_system::<UdpTransport>(world)
+        });
         // Replication (NET-02): apply lifecycle/snapshots right after the poll, send
         // deltas and interpolate remotes after the frame's simulation.
         app.add_system_mut(Stage::Input, |world, _| {
             replication_receive_system::<UdpTransport>(world)
+        });
+        app.add_system_mut(Stage::PostUpdate, |world, _| {
+            prediction_server_system::<UdpTransport>(world)
         });
         app.add_system_mut(Stage::PostUpdate, |world, _| {
             replication_send_system::<UdpTransport>(world)
@@ -81,6 +91,8 @@ fn install(world: &mut World, mode: NetMode) {
     world.insert_resource(ReplicationTypes::new());
     world.insert_resource(ReplicationServerState::default());
     world.insert_resource(ReplicationClientState::default());
+    world.insert_resource(PredictionClientState::new());
+    world.insert_resource(PredictionServerState::default());
     let result = match mode {
         NetMode::Off => Ok(()),
         NetMode::Server { bind } => start_server(world, bind),

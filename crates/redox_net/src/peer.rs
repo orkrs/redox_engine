@@ -276,6 +276,11 @@ impl Peer {
         self.inbox.reliable.front().map(Vec::as_slice)
     }
 
+    /// Front unreliable payload without consuming it (prediction peeks input packets here).
+    pub(crate) fn peek_unreliable(&self) -> Option<&[u8]> {
+        self.inbox.unreliable.front().map(Vec::as_slice)
+    }
+
     /// True when nothing was received for longer than `timeout`.
     pub(crate) fn is_silent(&self, now: Duration, timeout: Duration) -> bool {
         now.saturating_sub(self.last_heard) > timeout
