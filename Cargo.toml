@@ -35,6 +35,7 @@ members = [
     "crates/redox_editor_ui",
     "crates/redox_editor",
     "crates/rollout_game",
+    "crates/maratrauma",
 ]
 
 [workspace.package]
