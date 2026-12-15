@@ -14,6 +14,34 @@ use redox_ecs::World;
 use crate::metrics::WindowStats;
 use crate::time::Time;
 
+/// `&World` is shared read-only across the systems of one parallel layer;
+/// this assertion keeps that contract compile-checked.
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<World>();
+};
+
+/// Shared-reference wrapper for rayon tasks in one parallel layer.
+///
+/// Systems in a layer are pairwise conflict-free by their `SystemMeta`
+/// access declarations and only ever receive `&World`/`&Context`, which is
+/// the contract `add_system_parallel` already requires of registrants
+/// (`Fn(&World, &Context) + Send + Sync`). The wrapper supplies the
+/// `Send`/`Sync` bounds rayon needs for the shared references; the layer
+/// construction (`parallel_layers_into_with`) is what keeps the concurrent
+/// accesses themselves race-free.
+#[derive(Clone, Copy)]
+struct SharedRef<'a, T>(&'a T);
+
+unsafe impl<T> Send for SharedRef<'_, T> {}
+unsafe impl<T> Sync for SharedRef<'_, T> {}
+
+impl<'a, T> SharedRef<'a, T> {
+    fn get(&self) -> &'a T {
+        self.0
+    }
+}
+
 /// Stage planning helpers ([`resolve_system_order`], [`parallel_layers`]).
 pub mod plan;
 
@@ -168,6 +196,10 @@ enum SystemSlot<Context> {
     Parallel {
         meta: SystemMeta,
         func: Arc<dyn Fn(&World, &Context) + Send + Sync>,
+        /// Wall time of the last invocation (ns), measured on every flush so
+        /// the layer executor can tell trivial systems (stay sequential) from
+        /// heavy ones worth parallelizing.
+        last_ns: std::cell::Cell<u64>,
     },
 }
 
@@ -340,6 +372,7 @@ where
             .push(SystemSlot::Parallel {
                 meta,
                 func: Arc::new(system),
+                last_ns: std::cell::Cell::new(0),
             });
         self.orders
             .entry(stage)
@@ -542,24 +575,90 @@ where
             ready,
         );
 
+        // Estimated work of this layer from the last measured invocation
+        // durations. Rayon task overhead makes parallelizing trivial systems
+        // a pessimization (the parallel_10 bench regressed ~5x when layers
+        // ran unconditionally), so layers below the threshold stay
+        // sequential until their systems prove worth splitting.
+        const PARALLEL_MIN_WORK_NS: u64 = 100_000;
         for layer in layers.iter() {
+            let layer_work_ns: u64 = layer
+                .iter()
+                .map(|&layer_pos| match &slots[batch[layer_pos]] {
+                    SystemSlot::Parallel { last_ns, .. } => last_ns.get(),
+                    SystemSlot::Sequential(_) => 0,
+                })
+                .sum();
+            if layer.len() < 2 || layer_work_ns < PARALLEL_MIN_WORK_NS {
+                for &layer_pos in layer {
+                    let slot_idx = batch[layer_pos];
+                    let was_timing = timings.is_some();
+                    let start = Instant::now();
+                    let func = match &slots[slot_idx] {
+                        SystemSlot::Parallel { func, .. } => func,
+                        SystemSlot::Sequential(_) => continue,
+                    };
+                    #[cfg(feature = "tracy")]
+                    let _zone = redox_profile::zone_named(&system_name(orders, slot_idx));
+                    func(world, context);
+                    let duration_ns = start.elapsed().as_nanos() as u64;
+                    if let SystemSlot::Parallel { last_ns, .. } = &slots[slot_idx] {
+                        last_ns.set(duration_ns);
+                    }
+                    if was_timing
+                        && let Some(out) = timings.as_mut()
+                    {
+                        (*out).push(SystemTiming {
+                            stage,
+                            name: system_name(orders, slot_idx),
+                            duration_ns,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // Multi-system layer: the systems are pairwise conflict-free by
+            // construction (parallel_layers_into_with), so run them for real
+            // in parallel instead of walking the layer sequentially. The
+            // `Arc` clones are collected first so the scope never borrows the
+            // slot list (which also holds non-`Sync` sequential closures).
+            let mut tasks: Vec<(usize, Arc<dyn Fn(&World, &Context) + Send + Sync>)> =
+                Vec::with_capacity(layer.len());
             for &layer_pos in layer {
                 let slot_idx = batch[layer_pos];
-                let start = timings.is_some().then(Instant::now);
-                let func = match &slots[slot_idx] {
-                    SystemSlot::Parallel { func, .. } => func,
-                    SystemSlot::Sequential(_) => continue,
-                };
-                #[cfg(feature = "tracy")]
-                let _zone = redox_profile::zone_named(&system_name(orders, slot_idx));
-                func(world, context);
-                if let Some(start) = start
-                    && let Some(out) = timings.as_mut()
-                {
-                    (*out).push(SystemTiming {
+                if let SystemSlot::Parallel { func, .. } = &slots[slot_idx] {
+                    tasks.push((slot_idx, func.clone()));
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, u64)>();
+            rayon::scope(|scope| {
+                for (slot_idx, func) in &tasks {
+                    let slot_idx = *slot_idx;
+                    let tx = tx.clone();
+                    let world_ref = SharedRef(world);
+                    let context_ref = SharedRef(context);
+                    scope.spawn(move |_| {
+                        #[cfg(feature = "tracy")]
+                        let _zone = redox_profile::zone_named(&system_name(orders, slot_idx));
+                        let start = Instant::now();
+                        func(world_ref.get(), context_ref.get());
+                        let _ = tx.send((slot_idx, start.elapsed().as_nanos() as u64));
+                    });
+                }
+            });
+            drop(tx);
+            let mut layer_results: Vec<(usize, u64)> = rx.try_iter().collect();
+            layer_results.sort_by_key(|(slot_idx, _)| *slot_idx);
+            for (slot_idx, duration_ns) in layer_results {
+                if let SystemSlot::Parallel { last_ns, .. } = &slots[slot_idx] {
+                    last_ns.set(duration_ns);
+                }
+                if let Some(out) = timings.as_mut() {
+                    out.push(SystemTiming {
                         stage,
                         name: system_name(orders, slot_idx),
-                        duration_ns: start.elapsed().as_nanos() as u64,
+                        duration_ns,
                     });
                 }
             }
@@ -775,5 +874,50 @@ mod tests {
         dispatcher.run(&mut world, &mut ());
         assert!(dispatcher.system_history().is_empty());
         assert!(dispatcher.top_systems(4).is_empty());
+    }
+
+    #[test]
+    fn independent_systems_in_a_layer_run_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // Each system marks itself inside its body, records the peak number of
+        // simultaneously-inside systems, then burns ~60 ms of work. The first
+        // run teaches the adaptive gate the work size (sequential); the second
+        // run must overlap (peak == 2) once the layer is worth parallelizing.
+        let inside = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let make = |inside: Arc<AtomicUsize>, peak: Arc<AtomicUsize>| {
+            move |_world: &World, _ctx: &()| {
+                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_millis(60);
+                while Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+
+        let mut dispatcher: Dispatcher<()> = Dispatcher::new();
+        dispatcher.add_system_parallel(
+            Stage::Update,
+            SystemMeta::new().writes(&[TypeId::of::<u32>()]).parallel(true),
+            make(inside.clone(), peak.clone()),
+        );
+        dispatcher.add_system_parallel(
+            Stage::Update,
+            SystemMeta::new().writes(&[TypeId::of::<u64>()]).parallel(true),
+            make(inside.clone(), peak.clone()),
+        );
+        let mut world = World::new();
+        dispatcher.run(&mut world, &mut ()); // measures both systems
+        dispatcher.run(&mut world, &mut ()); // layer now exceeds the work gate
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "both systems of the layer must overlap on the second run"
+        );
     }
 }

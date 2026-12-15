@@ -57,9 +57,13 @@ pub struct Generated {
 
 /// Generates WGSL for `ir` under `opts`.
 pub fn generate(ir: &Ir, opts: &CodegenOptions) -> Generated {
-    let pruned = match opts.pass {
-        Pass::Main => ir.clone(),
-        Pass::Depth | Pass::Shadow => ir::opacity_only(ir),
+    use std::borrow::Cow;
+
+    // Main pass reads the IR as-is — no clone (MATGRAPH-02). Depth/Shadow
+    // build the pruned opacity-only copy via prune_outputs (single pass).
+    let pruned: Cow<Ir> = match opts.pass {
+        Pass::Main => Cow::Borrowed(ir),
+        Pass::Depth | Pass::Shadow => Cow::Owned(ir::opacity_only(ir)),
     };
     let mut body = String::new();
     for op in &pruned.ops {
@@ -72,10 +76,9 @@ pub fn generate(ir: &Ir, opts: &CodegenOptions) -> Generated {
     }
     let ret = return_expr(&pruned, opts.pass);
     let offset_ir = ir.offset.map(|id| {
-        ir::prune(Ir {
-            ops: ir.ops.clone(),
-            params: ir.params.clone(),
-            outputs: ir::SurfaceOutputs {
+        ir::prune_outputs(
+            ir,
+            ir::SurfaceOutputs {
                 base_color: id,
                 opacity: id,
                 normal: id,
@@ -86,11 +89,10 @@ pub fn generate(ir: &Ir, opts: &CodegenOptions) -> Generated {
                 coat_roughness: id,
                 anisotropy: id,
             },
-            offset: None,
-            wpo_max: 0.0,
-        })
+            None,
+        )
     });
-    let all_irs: Vec<&Ir> = std::iter::once(&pruned).chain(offset_ir.as_ref()).collect();
+    let all_irs: Vec<&Ir> = std::iter::once(&*pruned).chain(offset_ir.as_ref()).collect();
     let helpers = helper_text(&all_irs);
     let customs = custom_text(&all_irs);
     let vertex_fn = vertex_offset_text(offset_ir.as_ref());

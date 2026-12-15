@@ -75,8 +75,17 @@ where
             },
             arch_index: 0,
             row: 0,
+            matched: false,
+            arch_list: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Creates a stateful counterpart of this query with a cached list of
+    /// matching archetypes (ECS-05). Prefer it for hot per-frame iteration:
+    /// later iterations skip the archetype scan entirely.
+    pub fn state(&self) -> QueryState<Q, F> {
+        QueryState::new()
     }
 
     /// Returns an iterator with mutable access to fetched components.
@@ -111,6 +120,7 @@ where
             stamp_tick,
             arch_index: 0,
             row: 0,
+            matched: false,
             _marker: PhantomData,
         }
     }
@@ -125,7 +135,9 @@ where
     /// access (e.g. `(&mut T, &T)`, `(&mut T, &mut T)`), which would hand out
     /// aliasing references from safe code.
     pub(super) fn assert_no_aliasing() {
-        let mut seen: Vec<(std::any::TypeId, bool)> = Vec::new();
+        // Stack-backed for the common few-component query (ECS-06); the
+        // check itself is part of the soundness contract and stays.
+        let mut seen: smallvec::SmallVec<[(std::any::TypeId, bool); 8]> = smallvec::SmallVec::new();
         Q::for_each_access(&mut |tid, mutable| seen.push((tid, mutable)));
         for (i, &(tid, mutable)) in seen.iter().enumerate() {
             assert!(
@@ -159,6 +171,12 @@ pub struct QueryIter<'w, Q: ReadOnlyQueryData, F: QueryFilter> {
     ctx: TickCtx,
     arch_index: usize,
     row: usize,
+    /// Whether `arch_index` already passed the archetype match (checked once
+    /// per archetype, not per row — ECS-04).
+    matched: bool,
+    /// Precomputed matching-archetype list from a [`QueryState`] (ECS-05);
+    /// `arch_index` then indexes this list instead of the archetype slice.
+    arch_list: Option<&'w [usize]>,
     _marker: PhantomData<(Q, F)>,
 }
 
@@ -171,12 +189,22 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> 
             // items can borrow for `'w` rather than the `&mut self` call.
             let archetypes: &'w [Archetype] = self.archetypes;
             let sparse: &'w SparseStores = self.sparse;
-            let arch = archetypes.get(self.arch_index)?;
+            let arch_idx = match self.arch_list {
+                Some(list) => match list.get(self.arch_index) {
+                    Some(&idx) => idx,
+                    None => return None,
+                },
+                None => self.arch_index,
+            };
+            let arch = archetypes.get(arch_idx)?;
 
-            if !Q::matches(arch) || !F::matches(arch, self.ctx) {
-                self.arch_index += 1;
-                self.row = 0;
-                continue;
+            if self.arch_list.is_none() && !self.matched {
+                if !Q::matches(arch) || !F::matches(arch, self.ctx) {
+                    self.arch_index += 1;
+                    self.row = 0;
+                    continue;
+                }
+                self.matched = true;
             }
 
             let row_count = arch.table.row_count();
@@ -209,6 +237,9 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> 
 
             self.arch_index += 1;
             self.row = 0;
+            if self.arch_list.is_none() {
+                self.matched = false;
+            }
         }
     }
 }
@@ -234,6 +265,8 @@ pub struct QueryIterMut<'w, Q: QueryData, F: QueryFilter> {
     stamp_tick: u32,
     arch_index: usize,
     row: usize,
+    /// See [`QueryIter`]: archetype match checked once per archetype.
+    matched: bool,
     _marker: PhantomData<(&'w mut [Archetype], &'w mut SparseStores, (Q, F))>,
 }
 
@@ -259,10 +292,13 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
             let sparse: &'w mut SparseStores = unsafe { &mut *self.sparse };
             let arch = archetypes.get_mut(self.arch_index)?;
 
-            if !Q::matches(arch) || !F::matches(arch, self.ctx) {
-                self.arch_index += 1;
-                self.row = 0;
-                continue;
+            if !self.matched {
+                if !Q::matches(arch) || !F::matches(arch, self.ctx) {
+                    self.arch_index += 1;
+                    self.row = 0;
+                    continue;
+                }
+                self.matched = true;
             }
 
             let row_count = arch.table.row_count();
@@ -312,6 +348,106 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
 
             self.arch_index += 1;
             self.row = 0;
+            self.matched = false;
         }
+    }
+}
+
+/// Cached archetype list for a query (ECS-05).
+///
+/// Built lazily from the archetypes present at first iteration and extended
+/// as new archetypes appear (archetypes are append-only, so indices stay
+/// valid). Archetype-level filter matches are stable across frames for the
+/// built-in filters (`With`/`Without` are structural; `Changed`/`Added`
+/// decide per row), so the cached list stays correct without invalidation.
+pub struct QueryState<Q, F = NullFilter>
+where
+    Q: QueryData,
+    F: QueryFilter,
+{
+    matched: Vec<usize>,
+    scanned: usize,
+    _marker: PhantomData<(Q, F)>,
+}
+
+impl<Q, F> Default for QueryState<Q, F>
+where
+    Q: QueryData,
+    F: QueryFilter,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Q, F> QueryState<Q, F>
+where
+    Q: QueryData,
+    F: QueryFilter,
+{
+    /// Creates an empty state; the archetype list builds on first iteration.
+    pub fn new() -> Self {
+        Self {
+            matched: Vec::new(),
+            scanned: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Iterates like [`Query::iter`] but visits only the cached matching
+    /// archetypes, extending the cache for any archetypes created since the
+    /// last iteration.
+    pub fn iter<'w>(&'w mut self, world: &'w World) -> QueryIter<'w, Q, F>
+    where
+        Q: ReadOnlyQueryData,
+    {
+        let ctx = TickCtx {
+            frame_tick: world.frame_tick,
+        };
+        while self.scanned < world.archetypes.len() {
+            let arch = &world.archetypes[self.scanned];
+            if Q::matches(arch) && F::matches(arch, ctx) {
+                self.matched.push(self.scanned);
+            }
+            self.scanned += 1;
+        }
+        QueryIter {
+            archetypes: &world.archetypes,
+            sparse: &world.sparse_stores,
+            ctx,
+            arch_index: 0,
+            row: 0,
+            matched: true,
+            arch_list: Some(&self.matched),
+            _marker: PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::Entity;
+    use redox_math::{GlobalTransform, Transform};
+
+    #[test]
+    fn query_state_picks_up_new_archetypes() {
+        let mut world = World::new();
+        let mut state = Query::<(Entity, &Transform)>::new().state();
+        assert_eq!(state.iter(&world).count(), 0);
+
+        let e = world.spawn();
+        world.add_component(e, Transform::IDENTITY);
+        assert_eq!(state.iter(&world).count(), 1);
+
+        let e2 = world.spawn();
+        world.add_component(e2, Transform::IDENTITY);
+        world.add_component(e2, GlobalTransform::IDENTITY);
+        assert_eq!(state.iter(&world).count(), 2);
+        assert_eq!(
+            Query::<(Entity, &Transform)>::new().iter(&world).count(),
+            2,
+            "cached and scanning iteration agree"
+        );
     }
 }

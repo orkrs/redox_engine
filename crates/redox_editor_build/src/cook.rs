@@ -35,6 +35,14 @@ pub struct CookReport {
     pub probes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightmaps: Option<String>,
+    /// Navmesh sidecar status (`"written"` / `"skipped"`), filled by the cook
+    /// CLI after baking; part of the report itself so the JSON file and the
+    /// `--json` stdout output always agree (COOK-02).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nav: String,
+    /// HLOD sidecar status, same contract as `nav`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hlod: String,
 }
 
 /// Packs only the assets listed in `plan` into `out_pak` and writes `report_json` atomically.
@@ -88,6 +96,8 @@ pub fn cook_pack(
         runtime_entities,
         probes,
         lightmaps,
+        nav: String::new(),
+        hlod: String::new(),
     };
 
     let json =

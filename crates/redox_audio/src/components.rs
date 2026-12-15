@@ -198,7 +198,11 @@ pub struct ReverbZone {
     pub room_volume: f32,
     /// Surface area in square meters (affects reverb damping)
     pub surface_area: f32,
-    /// Distance outside the zone volume over which the weight fades from 1.0 to 0.0
+    /// Distance outside the zone volume over which the weight fades from 1.0 to 0.0.
+    ///
+    /// Measured in the zone's **local units** (through its matrix inverse):
+    /// with a non-uniformly scaled zone entity, the world-space fade width
+    /// stretches along the scaled axes. Use unit scale for world-unit blends.
     pub blend_distance: f32,
     /// Half-size of the zone box in the zone entity's local space
     pub half_extents: Vec3,

@@ -45,6 +45,11 @@ pub struct MouseState {
     current_buttons: HashSet<MouseButton>,
     /// Buttons held last frame.
     previous_buttons: HashSet<MouseButton>,
+    /// Buttons pressed at any point this frame, even if released again
+    /// before the frame ended (short taps, INPUT-02).
+    pressed_this_frame: HashSet<MouseButton>,
+    /// Buttons released at any point this frame.
+    released_this_frame: HashSet<MouseButton>,
 }
 
 impl MouseState {
@@ -56,14 +61,19 @@ impl MouseState {
             scroll_delta: [0.0; 2],
             current_buttons: HashSet::new(),
             previous_buttons: HashSet::new(),
+            pressed_this_frame: HashSet::new(),
+            released_this_frame: HashSet::new(),
         }
     }
 
     /// Call at the start of a new frame.
     pub fn begin_frame(&mut self) {
-        self.previous_buttons = self.current_buttons.clone();
+        // clone_from reuses the previous set's allocation (INPUT-01).
+        self.previous_buttons.clone_from(&self.current_buttons);
         self.delta = [0.0; 2];
         self.scroll_delta = [0.0; 2];
+        self.pressed_this_frame.clear();
+        self.released_this_frame.clear();
     }
 
     /// Records cursor movement.
@@ -75,18 +85,23 @@ impl MouseState {
 
     /// Records a mouse button press.
     pub fn press(&mut self, button: MouseButton) {
-        self.current_buttons.insert(button);
+        if self.current_buttons.insert(button) {
+            self.pressed_this_frame.insert(button);
+        }
     }
 
     /// Releases every held button (window focus loss, see
     /// [`crate::keyboard::KeyboardState::release_all`]).
     pub fn release_all(&mut self) {
+        self.released_this_frame.extend(self.current_buttons.iter().copied());
         self.current_buttons.clear();
     }
 
     /// Records a mouse button release.
     pub fn release(&mut self, button: MouseButton) {
-        self.current_buttons.remove(&button);
+        if self.current_buttons.remove(&button) {
+            self.released_this_frame.insert(button);
+        }
     }
 
     /// Records scroll input.
@@ -108,6 +123,17 @@ impl MouseState {
     /// Returns `true` only on the frame the button was released.
     pub fn just_released(&self, button: MouseButton) -> bool {
         !self.current_buttons.contains(&button) && self.previous_buttons.contains(&button)
+    }
+
+    /// Whether the button was pressed at any point this frame, including
+    /// taps that ended before queries ran (INPUT-02).
+    pub fn was_pressed(&self, button: MouseButton) -> bool {
+        self.pressed_this_frame.contains(&button)
+    }
+
+    /// Whether the button was released at any point this frame.
+    pub fn was_released(&self, button: MouseButton) -> bool {
+        self.released_this_frame.contains(&button)
     }
 }
 

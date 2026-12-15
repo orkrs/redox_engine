@@ -294,6 +294,7 @@ impl AssetManager {
         self.storage_mut::<StreamedTexture>()
             .mark_loading(Handle::new(id));
         self.path_to_handle.insert(full.clone(), (type_id, id));
+        self.id_to_path.insert(id, full.clone());
         self.track(id, type_id);
 
         let source: Arc<dyn AssetSource> = self

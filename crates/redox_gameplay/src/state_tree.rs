@@ -267,14 +267,15 @@ impl StateTree {
     }
 
     fn compute_chain(&self, id: StateId) -> Vec<StateId> {
+        // Construction validates acyclicity, so no visited set is needed on
+        // the hot path (GAME-01); the length bound only guards corrupt state.
         let mut chain = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         let mut cur = Some(id);
         while let Some(cur_id) = cur {
-            if !seen.insert(cur_id) {
+            chain.push(cur_id);
+            if chain.len() > self.nodes.len() {
                 break;
             }
-            chain.push(cur_id);
             cur = self.nodes.get(&cur_id).and_then(|n| n.parent);
         }
         chain
@@ -372,14 +373,24 @@ impl StateTreeBuilder {
 
     /// Nests `child` under `parent`.
     pub fn set_parent(&mut self, child: StateId, parent: StateId) {
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == child) {
+        // Builder ids are sequential from 0, so nodes are directly indexed
+        // by id (GAME-02) — no linear find per call.
+        if let Some(node) = self
+            .nodes
+            .get_mut(child as usize)
+            .filter(|n| n.id == child)
+        {
             node.parent = Some(parent);
         }
     }
 
     /// Adds a transition `from` -> `to` guarded by `condition`.
     pub fn add_transition(&mut self, from: StateId, to: StateId, condition: TransitionCondition) {
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == from) {
+        if let Some(node) = self
+            .nodes
+            .get_mut(from as usize)
+            .filter(|n| n.id == from)
+        {
             node.transitions.push(StateTransition::new(to, condition));
         }
     }

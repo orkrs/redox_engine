@@ -62,5 +62,35 @@ pub struct ScriptActionState {
 }
 
 /// Handle of an instance created by [`ScriptRuntime::instantiate`].
+///
+/// Generational (SCRIPT-01): the index selects a runtime slot and the
+/// generation distinguishes successive occupants of that slot, so a stale id
+/// can never address a newer instance that reused the slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct InstanceId(pub u32);
+pub struct InstanceId {
+    index: u32,
+    generation: u32,
+}
+
+impl InstanceId {
+    /// An id that never resolves to a live instance.
+    pub const INVALID: Self = Self {
+        index: u32::MAX,
+        generation: 0,
+    };
+
+    /// Builds an id from raw parts (tests, save-game migration).
+    pub fn from_raw(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Slot index inside the runtime.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Occupant generation of the slot.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+}

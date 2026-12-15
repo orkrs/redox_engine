@@ -70,9 +70,11 @@ impl Plane {
 ///
 /// The planes are stored in the following order:
 /// 0: Left, 1: Right, 2: Bottom, 3: Top, 4: Near, 5: Far.
-/// All planes are oriented so that their normals point outward (away from the
-/// interior of the frustum). An object is inside the frustum if it lies on the
-/// positive side (i.e., signed distance ≥ 0) of every plane.
+/// All planes are oriented so that their normals point **inward** (toward
+/// the interior of the frustum): a point is inside the frustum iff its signed
+/// distance is ≥ 0 for every plane. (With outward normals the inside test
+/// would be ≤ 0 — the Gribb–Hartmann combinations below produce the inward
+/// convention used by `intersects_aabb`/`intersects_sphere`.)
 pub struct Frustum {
     /// The six planes of the frustum.
     pub planes: [Plane; 6],
@@ -144,6 +146,9 @@ impl Frustum {
     /// `true` if the AABB intersects or is fully inside the frustum,
     /// `false` if it is completely outside.
     pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        if aabb.is_empty() {
+            return false;
+        }
         for plane in &self.planes {
             let min = aabb.min;
             let max = aabb.max;

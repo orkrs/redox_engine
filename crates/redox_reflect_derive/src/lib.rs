@@ -18,8 +18,8 @@
 //!
 //! Field attributes: `skip`, `label = "…"`, `category = "…"`, `tooltip = "…"`,
 //! `range(min = …, max = …)`, `step = …`, `unit = "…"`, `default = <literal>`, `read_only`,
-//! `hidden`, `advanced`, `editor_only`, `widget = "auto" | "color" | "angle" | "slider" |
-//! "multiline" | "path"`.
+//! `hidden`, `advanced`, `editor_only`, `accepts("glb", …)`,
+//! `widget = "auto" | "color" | "angle" | "slider" | "multiline" | "path"`.
 //!
 //! Type attributes: `name = "…"`, `category = "…"`, `tooltip = "…"`, `requires("…", …)`,
 //! `version = <integer>`, `editor_only`.

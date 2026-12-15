@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use redox_asset::AssetRegistry;
 use redox_editor_build::{BuildService, CookReport};
 use redox_editor_core::project::ProjectContext;
 
@@ -61,11 +60,13 @@ pub fn run(job: &CookJob) -> Result<CookReport, String> {
         .map_err(|e| e.to_string())?;
     report.probes = crate::probe_bake::cook_profile_bake_probes(project.root());
     report.lightmaps = crate::lightmap::cook_profile_bake_lightmap(project.root());
+    // Sidecars bake before the report is written, so the JSON file and the
+    // `--json` stdout output are the same document (COOK-02 — previously the
+    // file was patched after printing and the two disagreed).
+    report.nav = cook_nav_sidecar(&project, &profile, &out_dir, &report)?.to_string();
+    report.hlod = cook_hlod_sidecar(&project, &out_dir)?.to_string();
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&report_path, json).map_err(|e| e.to_string())?;
-    let nav_status = cook_nav_sidecar(&project, &profile, &out_dir)?;
-    let hlod_status = cook_hlod_sidecar(&project, &out_dir)?;
-    patch_cook_report(&report_path, nav_status, hlod_status)?;
     if job.json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{text}");
@@ -75,31 +76,25 @@ pub fn run(job: &CookJob) -> Result<CookReport, String> {
     Ok(report)
 }
 
-fn patch_cook_report(report_path: &Path, nav: &str, hlod: &str) -> Result<(), String> {
-    let text = fs::read_to_string(report_path).map_err(|e| e.to_string())?;
-    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let Some(obj) = value.as_object_mut() else {
-        return Err("cook_report.json root must be an object".into());
-    };
-    obj.insert("nav".into(), serde_json::Value::String(nav.into()));
-    obj.insert("hlod".into(), serde_json::Value::String(hlod.into()));
-    let patched = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    fs::write(report_path, patched).map_err(|e| e.to_string())
-}
-
+/// Picks the level geometry for the navmesh bake: the profile's explicit
+/// `nav_source` when set (COOK-03), otherwise the first GLB/glTF entry of the
+/// already-built cook report (COOK-01: no second plan build or registry scan).
 fn first_level_mesh(
     project: &ProjectContext,
     profile: &redox_editor_core::project::BuildProfile,
+    report: &CookReport,
 ) -> Option<PathBuf> {
-    let service = BuildService;
-    let plan = service.plan(project, profile).ok()?;
     let assets_root = project.root().join(project.manifest().assets_root.as_str());
-    let (registry, _) = AssetRegistry::scan(&assets_root).ok()?;
-    for guid in &plan.assets {
-        let Some(rel) = registry.path_of(*guid) else {
-            continue;
-        };
-        let path = assets_root.join(rel);
+    if let Some(source) = &profile.nav_source {
+        for candidate in [assets_root.join(source), project.root().join(source)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        eprintln!("warning: nav_source {source} not found; falling back to the first level mesh");
+    }
+    for entry in &report.assets {
+        let path = assets_root.join(&entry.path);
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -126,8 +121,9 @@ fn cook_nav_sidecar(
     project: &ProjectContext,
     profile: &redox_editor_core::project::BuildProfile,
     out_dir: &Path,
+    report: &CookReport,
 ) -> Result<&'static str, String> {
-    let Some(mesh) = first_level_mesh(project, profile) else {
+    let Some(mesh) = first_level_mesh(project, profile, report) else {
         return Ok("skipped");
     };
     let out = out_dir.join(format!("{}.nav", profile.name));
@@ -151,7 +147,36 @@ fn cook_hlod_sidecar(project: &ProjectContext, out_dir: &Path) -> Result<&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use redox_editor_build::{CookAssetEntry, InclusionReason};
     use redox_editor_core::project_template::ProjectTemplate;
+
+    /// A report built from a fresh registry scan (what `run` would produce),
+    /// for exercising the nav sidecar without a full cook.
+    fn report_for(
+        project: &ProjectContext,
+        profile: &redox_editor_core::project::BuildProfile,
+    ) -> CookReport {
+        let assets_root = project.root().join(project.manifest().assets_root.as_str());
+        let (registry, _) =
+            redox_asset::AssetRegistry::scan(&assets_root).expect("scan assets");
+        CookReport {
+            profile: profile.name.clone(),
+            pak: String::new(),
+            assets: registry
+                .iter()
+                .map(|(path, guid)| CookAssetEntry {
+                    guid: guid.to_string(),
+                    path: path.to_owned(),
+                    reason: InclusionReason::ProfileForced,
+                })
+                .collect(),
+            runtime_entities: None,
+            probes: None,
+            lightmaps: None,
+            nav: String::new(),
+            hlod: String::new(),
+        }
+    }
 
     #[test]
     fn parse_cook_flags() {
@@ -189,8 +214,10 @@ mod tests {
             .expect("profile");
         let out_dir = dir.join(".redox");
         fs::create_dir_all(&out_dir).unwrap();
-        let status = cook_nav_sidecar(&project, &profile, &out_dir).expect("nav sidecar");
-        let has_mesh = first_level_mesh(&project, &profile).is_some();
+        let report = report_for(&project, &profile);
+        let status =
+            cook_nav_sidecar(&project, &profile, &out_dir, &report).expect("nav sidecar");
+        let has_mesh = first_level_mesh(&project, &profile, &report).is_some();
         if has_mesh {
             assert_eq!(status, "written");
         } else {
@@ -211,8 +238,10 @@ mod tests {
             .expect("profile");
         let out_dir = dir.join(".redox");
         fs::create_dir_all(&out_dir).unwrap();
-        let status = cook_nav_sidecar(&project, &profile, &out_dir).expect("nav sidecar");
-        if first_level_mesh(&project, &profile).is_some() {
+        let report = report_for(&project, &profile);
+        let status =
+            cook_nav_sidecar(&project, &profile, &out_dir, &report).expect("nav sidecar");
+        if first_level_mesh(&project, &profile, &report).is_some() {
             assert_eq!(status, "written");
             assert!(out_dir.join(format!("{}.nav", profile.name)).is_file());
         }

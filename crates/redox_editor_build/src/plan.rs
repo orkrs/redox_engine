@@ -51,8 +51,13 @@ pub fn build_cook_plan(
     let mut queue: VecDeque<(AssetGuid, InclusionReason)> = VecDeque::new();
 
     let refs = scene_asset_refs(seed_scene).map_err(|e| e.to_string())?;
+    // Enqueued-guid set (BUILD-02): a guid enters the queue once, at first
+    // discovery, instead of once per referring parent.
+    let mut queued: HashSet<AssetGuid> = HashSet::new();
     for sref in refs {
-        if let Some(guid) = resolve_to_guid(registry, &sref)? {
+        if let Some(guid) = resolve_to_guid(registry, &sref)?
+            && queued.insert(guid)
+        {
             queue.push_back((guid, InclusionReason::DirectFromScene));
         }
     }
@@ -67,7 +72,7 @@ pub fn build_cook_plan(
         };
         let abs = registry.root().join(path);
         for child in gltf_dependencies(registry, &abs, guid)? {
-            if !reasons.contains_key(&child) {
+            if !reasons.contains_key(&child) && queued.insert(child) {
                 queue.push_back((
                     child,
                     InclusionReason::ImportedBy {
@@ -97,7 +102,19 @@ fn resolve_to_guid(
             Ok(Some(guid))
         }
         RefResolution::Unset => Ok(None),
-        RefResolution::Missing { .. } => Ok(None),
+        // BUILD-01: an explicit reference (guid and/or path present) that does
+        // not resolve is a broken cook input, not something to silently skip —
+        // the plan would otherwise ship a scene pointing at missing assets.
+        // Truly unset slots (both absent) stay skipped via `Unset` above.
+        RefResolution::Missing { guid, path } => {
+            if guid.is_some() || path.is_some() {
+                Err(format!(
+                    "missing asset reference (guid {guid:?}, path {path:?})"
+                ))
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 

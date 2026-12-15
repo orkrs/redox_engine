@@ -248,7 +248,7 @@ fn the_new_imports_need_their_permissions() {
 #[test]
 fn unknown_instances_do_not_panic() {
     let mut rt = runtime();
-    let ghost = redox_script::InstanceId(999);
+    let ghost = redox_script::InstanceId::from_raw(999, 0);
     assert!(!rt.set_input(ghost, "x", 1.0));
     assert_eq!(rt.read_output(ghost, "x"), None);
     assert!(rt.take_events(ghost).is_empty());

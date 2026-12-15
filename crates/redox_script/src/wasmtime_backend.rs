@@ -2,6 +2,7 @@
 //!
 //! Only compiled with the `wasmtime` cargo feature; used to compare numbers with `wasmi`.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use wasmtime::{
@@ -31,6 +32,8 @@ struct State {
 /// Compiles modules with a shared fuel-metered `wasmtime` engine.
 pub(crate) struct WasmtimeBackend {
     engine: Engine,
+    /// Compiled modules by content hash (SCRIPT-02), shared across instances.
+    cache: HashMap<u64, Module>,
 }
 
 impl WasmtimeBackend {
@@ -38,7 +41,10 @@ impl WasmtimeBackend {
         let mut config = Config::new();
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| ScriptError::Compile(format!("{e:#}")))?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            cache: HashMap::new(),
+        })
     }
 }
 
@@ -48,8 +54,16 @@ impl ScriptBackend for WasmtimeBackend {
         wasm: &[u8],
         config: &ScriptConfig,
     ) -> Result<Box<dyn BackendInstance>, ScriptError> {
-        let module =
-            Module::new(&self.engine, wasm).map_err(|e| ScriptError::Compile(format!("{e:#}")))?;
+        let key = redox_asset::content_hash(wasm);
+        let module = match self.cache.get(&key) {
+            Some(m) => m.clone(),
+            None => {
+                let m = Module::new(&self.engine, wasm)
+                    .map_err(|e| ScriptError::Compile(format!("{e:#}")))?;
+                self.cache.insert(key, m.clone());
+                m
+            }
+        };
         let linker = build_linker(&self.engine, config)?;
 
         let state = State {
@@ -76,6 +90,7 @@ impl ScriptBackend for WasmtimeBackend {
             instance,
             on_update,
             fuel_per_call: config.fuel_per_call,
+            last_fuel_used: 0,
         }))
     }
 }
@@ -496,6 +511,7 @@ struct WasmtimeInstance {
     instance: Instance,
     on_update: TypedFunc<f32, ()>,
     fuel_per_call: u64,
+    last_fuel_used: u64,
 }
 
 /// Exclusive access to a store behind a mutex; a poisoned lock is still usable here.
@@ -513,7 +529,11 @@ impl BackendInstance for WasmtimeInstance {
         store
             .set_fuel(self.fuel_per_call)
             .map_err(|e| ScriptError::Trap(format!("{e:#}")))?;
-        self.on_update.call(store, dt).map_err(map_call_error)
+        let result = self.on_update.call(&mut *store, dt).map_err(map_call_error);
+        self.last_fuel_used = self
+            .fuel_per_call
+            .saturating_sub(store.get_fuel().unwrap_or(0));
+        result
     }
 
     fn call_i32(&mut self, name: &str) -> Result<i32, ScriptError> {
@@ -526,7 +546,15 @@ impl BackendInstance for WasmtimeInstance {
         store
             .set_fuel(self.fuel_per_call)
             .map_err(|e| ScriptError::Trap(format!("{e:#}")))?;
-        func.call(store, ()).map_err(map_call_error)
+        let result = func.call(&mut *store, ()).map_err(map_call_error);
+        self.last_fuel_used = self
+            .fuel_per_call
+            .saturating_sub(store.get_fuel().unwrap_or(0));
+        result
+    }
+
+    fn last_fuel_used(&self) -> u64 {
+        self.last_fuel_used
     }
 
     fn take_logs(&mut self) -> Vec<String> {

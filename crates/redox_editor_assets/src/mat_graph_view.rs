@@ -1,6 +1,6 @@
 //! UI-facing adapter over [`MaterialGraph`]: pin types, connections and undo via graph snapshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use redox_matgraph::graph::{
     MaterialGraph, NodeId, NodeKind, PortRef, Ty, arity, input_types, output_type,
@@ -33,43 +33,76 @@ pub enum ConnectError {
 }
 
 /// Undo history of whole-graph snapshots (one step per committed edit).
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Deques at both ends (EDT-ASSET-02): evicting the oldest snapshot is
+/// O(1) instead of an O(n) `Vec::remove(0)` shift. History is bounded by
+/// step count AND by total node count across both stacks (EDT-ASSET-01) —
+/// a few huge graphs cannot grow the history without bound.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MatGraphUndo {
-    past: Vec<MaterialGraph>,
-    future: Vec<MaterialGraph>,
+    past: VecDeque<MaterialGraph>,
+    future: VecDeque<MaterialGraph>,
     limit: usize,
+    node_budget: usize,
+}
+
+impl Default for MatGraphUndo {
+    fn default() -> Self {
+        Self {
+            past: VecDeque::new(),
+            future: VecDeque::new(),
+            limit: 0,
+            node_budget: 0,
+        }
+    }
+}
+
+/// Default cap on total nodes held across both undo stacks.
+pub const MAX_UNDO_NODES: usize = 65_536;
+
+fn total_nodes(stack: &VecDeque<MaterialGraph>) -> usize {
+    stack.iter().map(|g| g.nodes.len()).sum()
+}
+
+fn evict(stack: &mut VecDeque<MaterialGraph>, limit: usize, node_budget: usize) {
+    while stack.len() > limit || total_nodes(stack) > node_budget {
+        if stack.pop_front().is_none() {
+            break;
+        }
+    }
 }
 
 impl MatGraphUndo {
     /// Creates an undo stack with at most `limit` steps.
     pub fn new(limit: usize) -> Self {
         Self {
-            past: Vec::new(),
-            future: Vec::new(),
+            past: VecDeque::new(),
+            future: VecDeque::new(),
             limit: limit.max(1),
+            node_budget: MAX_UNDO_NODES,
         }
     }
 
     /// Records `graph` before a mutation. Call once per user gesture on commit.
     pub fn push_snapshot(&mut self, graph: &MaterialGraph) {
-        self.past.push(graph.clone());
-        if self.past.len() > self.limit {
-            self.past.remove(0);
-        }
+        self.past.push_back(graph.clone());
+        evict(&mut self.past, self.limit, self.node_budget);
         self.future.clear();
     }
 
     /// Pops the last snapshot and returns it, pushing `current` onto redo.
     pub fn undo(&mut self, current: &MaterialGraph) -> Option<MaterialGraph> {
-        let prev = self.past.pop()?;
-        self.future.push(current.clone());
+        let prev = self.past.pop_back()?;
+        self.future.push_back(current.clone());
+        evict(&mut self.future, self.limit, self.node_budget);
         Some(prev)
     }
 
     /// Redo after undo.
     pub fn redo(&mut self, current: &MaterialGraph) -> Option<MaterialGraph> {
-        let next = self.future.pop()?;
-        self.past.push(current.clone());
+        let next = self.future.pop_back()?;
+        self.past.push_back(current.clone());
+        evict(&mut self.past, self.limit, self.node_budget);
         Some(next)
     }
 

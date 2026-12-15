@@ -16,15 +16,22 @@ use crate::systems::RenderObject;
 /// split a group. The sort is stable, so objects with equal keys keep their relative order.
 pub(crate) fn draw_order(objects: &[RenderObject], visible: &[bool]) -> Option<Vec<usize>> {
     let mut out = Vec::new();
-    draw_order_into(objects, visible, &mut out).then_some(out)
+    let mut aux = Vec::new();
+    draw_order_into(objects, visible, &mut out, &mut aux).then_some(out)
 }
 
 /// [`draw_order`] into a caller-owned buffer (F12-06 scratch reuse):
 /// returns `false` (and clears `out`) when the list is already grouped.
+/// `aux` is caller-owned scratch for the radix path (cleared on use).
+///
+/// Large lists go through an LSD radix sort over the packed
+/// (culled, mesh, material) key instead of comparison sorting: the key is
+/// computed once per object per pass from registers, not per comparison.
 pub(crate) fn draw_order_into(
     objects: &[RenderObject],
     visible: &[bool],
     out: &mut Vec<usize>,
+    aux: &mut Vec<usize>,
 ) -> bool {
     out.clear();
     if objects.len() < 2 || visible.len() != objects.len() {
@@ -38,8 +45,72 @@ pub(crate) fn draw_order_into(
         return false;
     }
     out.extend(0..objects.len());
-    out.sort_by_key(|&i| key(i));
+    if objects.len() >= RADIX_MIN_LEN
+        && objects
+            .iter()
+            .all(|o| o.mesh_index < (1usize << 31) && o.material_index < (1usize << 32))
+    {
+        radix_sort_indices(objects, visible, out, aux);
+    } else {
+        out.sort_by_key(|&i| key(i));
+    }
     true
+}
+
+/// Minimum list length where the radix path beats comparison sorting.
+const RADIX_MIN_LEN: usize = 1024;
+
+/// Stable LSD radix sort of `out` (initially `0..n`) by the packed key
+/// `(culled, mesh, material)`. Eleven-bit digits over a 64-bit key: six
+/// passes, an even count, so the result lands back in `out`.
+fn radix_sort_indices(
+    objects: &[RenderObject],
+    visible: &[bool],
+    out: &mut Vec<usize>,
+    aux: &mut Vec<usize>,
+) {
+    fn packed(objects: &[RenderObject], visible: &[bool], i: usize) -> u64 {
+        let o = &objects[i];
+        ((uv(!visible[i]) as u64) << 62)
+            | ((o.mesh_index as u64 & 0x3FFF_FFFF) << 32)
+            | (o.material_index as u64 & 0xFFFF_FFFF)
+    }
+    fn uv(b: bool) -> u32 {
+        u32::from(b)
+    }
+
+    const DIGIT_BITS: u32 = 11;
+    const RADIX: usize = 1 << DIGIT_BITS;
+    const MASK: u64 = (RADIX as u64) - 1;
+
+    aux.clear();
+    aux.resize(out.len(), 0);
+
+    let mut src: &mut [usize] = out.as_mut_slice();
+    let mut dst: &mut [usize] = aux.as_mut_slice();
+    // Six 11-bit passes cover the 64-bit key (11*5 + 9); the count is even,
+    // so after the final swap the sorted indices are back in `out`. Digits
+    // are extracted from the objects directly — no per-frame key array.
+    for pass in 0..6u32 {
+        let shift = pass * DIGIT_BITS;
+        let mut counts = [0u32; RADIX];
+        for &i in src.iter() {
+            counts[((packed(objects, visible, i) >> shift) & MASK) as usize] += 1;
+        }
+        let mut offsets = [0u32; RADIX];
+        let mut sum = 0u32;
+        for (digit, count) in counts.iter().enumerate() {
+            offsets[digit] = sum;
+            sum += *count;
+        }
+        for &i in src.iter() {
+            let digit = ((packed(objects, visible, i) >> shift) & MASK) as usize;
+            let at = offsets[digit] as usize;
+            dst[at] = i;
+            offsets[digit] += 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
 }
 
 /// Reorders `items` so that `items[k]` becomes the old `items[order[k]]`.
@@ -179,6 +250,28 @@ mod tests {
     #[test]
     fn permute_applies_the_order() {
         assert_eq!(permute(&["a", "b", "c"], &[2, 0, 1]), vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn radix_order_matches_stable_sort_on_a_large_shuffled_list() {
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let n = 5000;
+        let objects: Vec<RenderObject> = (0..n)
+            .map(|_| object((next() % 37) as usize, (next() % 53) as usize))
+            .collect();
+        let visible: Vec<bool> = (0..n).map(|_| next() % 4 != 0).collect();
+
+        let order = draw_order(&objects, &visible).unwrap();
+        let mut expected: Vec<usize> = (0..n).collect();
+        expected.sort_by_key(|&i| {
+            let o = &objects[i];
+            (!visible[i], o.mesh_index, o.material_index)
+        });
+        assert_eq!(order, expected);
     }
 
     fn collect(len: usize, visible: &[bool], group: &[u32]) -> Vec<Range<u32>> {

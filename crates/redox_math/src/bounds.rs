@@ -37,11 +37,23 @@ impl Aabb {
     /// The minimum corner is set to positive infinity and the maximum to
     /// negative infinity, so that any call to [`expand`](Self::expand) will
     /// produce a valid box containing at least that point.
+    ///
+    /// Contract for empty boxes: [`transform`](Self::transform) preserves
+    /// emptiness (no NaN), [`contains_point`](Self::contains_point) is always
+    /// false, and frustum intersection treats them as intersecting nothing.
+    /// `center`/`half_extents`/`size` on an empty box are meaningless
+    /// (infinities/NaN) — check [`is_empty`](Self::is_empty) first.
     pub fn empty() -> Self {
         Self {
             min: Vec3::splat(f32::INFINITY),
             max: Vec3::splat(f32::NEG_INFINITY),
         }
+    }
+
+    /// Whether the box is empty (any axis has `min > max`, as produced by
+    /// [`empty`](Self::empty)).
+    pub fn is_empty(&self) -> bool {
+        self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
     }
 
     /// Returns the center of the AABB.
@@ -76,7 +88,14 @@ impl Aabb {
     /// 3 matrix-vector products instead of the 8 corner transforms.
     ///
     /// The result is always axis‑aligned in the target space.
+    ///
+    /// An empty box ([`is_empty`](Self::is_empty)) transforms to itself:
+    /// running the Arvo math on ±∞ bounds would otherwise manufacture NaN
+    /// extents that then poison culling downstream.
     pub fn transform(&self, matrix: Mat4) -> Self {
+        if self.is_empty() {
+            return *self;
+        }
         let center = self.center();
         let he = self.half_extents();
 
@@ -143,5 +162,52 @@ impl Sphere {
         let distance_squared = self.center.distance_squared(other.center);
         let radius_sum = self.radius + other.radius;
         distance_squared <= radius_sum * radius_sum
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Quat;
+
+    #[test]
+    fn empty_aabb_survives_transform_without_nan() {
+        let empty = Aabb::empty();
+        assert!(empty.is_empty());
+        let rotated = empty.transform(Mat4::from_rotation_translation(
+            Quat::from_axis_angle(Vec3::Y, 0.7),
+            Vec3::new(3.0, -1.0, 2.0),
+        ));
+        assert!(rotated.is_empty(), "empty must stay empty, got {rotated:?}");
+        assert!(
+            !rotated.min.x.is_nan() && !rotated.max.x.is_nan(),
+            "transform must not manufacture NaN from infinities: {rotated:?}"
+        );
+        assert!(!empty.contains_point(Vec3::ZERO));
+    }
+
+    #[test]
+    fn valid_aabb_transform_rotates_extents() {
+        let aabb = Aabb::from_center_size(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0));
+        let turned =
+            aabb.transform(Mat4::from_rotation_translation(
+                Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2),
+                Vec3::new(10.0, 0.0, 0.0),
+            ));
+        // Center (1,2,3) rotated 90° about Z -> (-2,1,3), + (10,0,0) = (8,1,3);
+        // half extents (1,2,3) swap x/y -> (2,1,3).
+        let eps = 1e-5;
+        assert!((turned.center().x - 8.0).abs() < eps, "center {turned:?}");
+        assert!((turned.center().y - 1.0).abs() < eps, "center {turned:?}");
+        assert!((turned.center().z - 3.0).abs() < eps, "center {turned:?}");
+        assert!((turned.half_extents().x - 2.0).abs() < eps, "extents {turned:?}");
+        assert!((turned.half_extents().y - 1.0).abs() < eps, "extents {turned:?}");
+    }
+
+    #[test]
+    fn empty_aabb_intersects_no_frustum() {
+        let proj = crate::matrix::perspective(1.2, 1.0, 0.1, 100.0);
+        let frustum = crate::frustum::Frustum::from_view_projection(proj);
+        assert!(!frustum.intersects_aabb(&Aabb::empty()));
     }
 }

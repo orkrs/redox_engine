@@ -134,7 +134,8 @@ impl Renderer {
         compute_main_visibility(&self.camera_uniform.view_proj, objects, &mut visible);
         let mut grouped = self.object_pool.take();
         let mut order = self.index_pool.take();
-        let objects = if batching::draw_order_into(objects, &visible, &mut order) {
+        let mut sort_aux = self.index_pool.take();
+        let objects = if batching::draw_order_into(objects, &visible, &mut order, &mut sort_aux) {
             batching::permute_into(objects, &order, &mut grouped);
             if let Some(ids) = self.frame_object_ids.as_mut()
                 && ids.len() == order.len()
@@ -203,6 +204,7 @@ impl Renderer {
         self.object_pool.put(grouped);
         self.object_pool.put(selected);
         self.index_pool.put(order);
+        self.index_pool.put(sort_aux);
         self.bool_pool.put(visible);
         let t3 = std::time::Instant::now();
         self.last_cpu_timings = FrameCpuTimings {

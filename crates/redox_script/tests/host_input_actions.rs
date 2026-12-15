@@ -122,7 +122,7 @@ fn action_edges_are_pulses_and_levels_persist() {
     assert_eq!(rt.read_output(id, "out_move"), Some(-1.0));
     assert_eq!(rt.read_output(id, "out_press"), Some(1.0));
     assert!(!rt.set_action_state(
-        redox_script::InstanceId(9999),
+        redox_script::InstanceId::from_raw(9999, 0),
         "move",
         ScriptActionState::default(),
     ));

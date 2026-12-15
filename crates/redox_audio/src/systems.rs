@@ -3,7 +3,7 @@
 //! Implements occlusion/obstruction raycast checking (via rapier3d when [`redox_physics::PhysicsContext`]
 //! is present), reverb zone management, and real-time acoustic parameter updates.
 
-use redox_ecs::World;
+use redox_ecs::{Entity, World};
 use redox_math::{GlobalTransform, Mat4, Transform, Vec3};
 
 use crate::components::{AudioListener, ReverbPreset, ReverbZone, SpatialAudioEmitter};
@@ -85,26 +85,22 @@ fn count_occluder_hits(
 ///
 /// Interpolates between zones for smooth transitions.
 pub fn reverb_listener_system(world: &mut World) {
-    // Find listener position
-    let mut listener_pos = None;
-
-    for entity in world.all_entities() {
-        if let Some(listener) = world.get_component::<AudioListener>(entity) {
-            listener_pos = Some(listener.position);
-            break;
-        }
-    }
+    // Typed queries instead of all-entities scans (AUDIO-01): cost tracks the
+    // listener/zone population, not the whole world size.
+    let listener_pos = world
+        .query::<(Entity, &AudioListener)>()
+        .iter(world)
+        .next()
+        .map(|(_, listener)| listener.position);
 
     let Some(listener_pos) = listener_pos else {
         return;
     };
 
     let mut zones_to_update = Vec::new();
-    for entity in world.all_entities() {
-        if let Some(zone) = world.get_component::<ReverbZone>(entity) {
-            let pose = zone_pose(world, entity);
-            zones_to_update.push((entity, zone.clone(), pose));
-        }
+    for (entity, zone) in world.query::<(Entity, &ReverbZone)>().iter(world) {
+        let pose = zone_pose(world, entity);
+        zones_to_update.push((entity, zone.clone(), pose));
     }
 
     for (entity, mut zone, pose) in zones_to_update {
@@ -129,7 +125,14 @@ fn zone_pose(world: &World, entity: redox_ecs::Entity) -> Mat4 {
 /// Distance from `point` to the zone box (0.0 when inside).
 ///
 /// The box is axis-aligned in the zone's local space; the distance is measured in local units.
+/// A degenerate zone matrix (zero/non-finite determinant, e.g. zero scale)
+/// has no meaningful local space: the point is treated as infinitely far
+/// outside instead of propagating NaN distances (AUDIO-02).
 pub fn distance_to_zone(point: Vec3, zone_matrix: &Mat4, half_extents: Vec3) -> f32 {
+    let det = zone_matrix.determinant();
+    if !det.is_finite() || det == 0.0 {
+        return f32::INFINITY;
+    }
     let local = zone_matrix.inverse().transform_point3(point);
     let outside = (local.abs() - half_extents).max(Vec3::ZERO);
     outside.length()
@@ -156,8 +159,10 @@ pub fn zone_weight(distance: f32, blend_distance: f32) -> f32 {
 /// the main-track lowpass.
 pub fn occlusion_raycast_system(world: &mut World) {
     let listener_entity = world
-        .all_entities()
-        .find(|&e| world.get_component::<AudioListener>(e).is_some());
+        .query::<(Entity, &AudioListener)>()
+        .iter(world)
+        .next()
+        .map(|(e, _)| e);
     let listener_pos = listener_entity
         .and_then(|e| world.get_component::<AudioListener>(e))
         .map(|l| l.position);

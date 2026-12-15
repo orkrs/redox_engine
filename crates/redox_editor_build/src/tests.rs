@@ -45,6 +45,7 @@ fn manifest_roundtrip_with_two_profiles() {
             compress: true,
             include_debug_assets: false,
             scene: None,
+            nav_source: None,
         },
         BuildProfile {
             name: "debug".into(),
@@ -52,6 +53,7 @@ fn manifest_roundtrip_with_two_profiles() {
             compress: false,
             include_debug_assets: true,
             scene: Some("scenes/main.scene.ron".into()),
+            nav_source: None,
         },
     ];
     let text = ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default())

@@ -168,7 +168,7 @@ fn reload_revives_a_trapped_instance() {
 fn reload_of_an_unknown_instance_is_an_error() {
     for kind in backends() {
         let mut rt = runtime(kind);
-        let err = rt.reload(InstanceId(9), &wasm(V1)).unwrap_err();
+        let err = rt.reload(InstanceId::from_raw(9, 0), &wasm(V1)).unwrap_err();
         assert!(matches!(err, ScriptError::Disabled), "{kind:?}: {err:?}");
     }
 }

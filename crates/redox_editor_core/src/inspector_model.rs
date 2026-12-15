@@ -211,28 +211,37 @@ fn rows_for(
         .filter(|field| is_listed(&field.meta, show_advanced))
         .filter(|field| needle.is_empty() || search::field_matches(field, needle))
         .filter_map(|field| {
-            let stored: Vec<&ReflectValue> = values
-                .iter()
-                .filter_map(|value| value.field(field.name))
-                .collect();
-            if stored.is_empty() || stored.len() != values.len() {
+            // Compare fields in place (EDT-CORE-01): no intermediate Vec of
+            // references per field; missing in any selected value hides the row.
+            let mut stored = values.iter().filter_map(|value| value.field(field.name));
+            let first = stored.next()?;
+            let mut mixed = false;
+            let mut present = 1usize;
+            for other in stored {
+                present += 1;
+                if other != first {
+                    mixed = true;
+                }
+            }
+            if present != values.len() {
                 return None;
             }
             let meta = &field.meta;
-            let mixed = stored.iter().any(|value| *value != stored[0]);
             let value = if mixed {
                 RowValue::Mixed
             } else {
-                RowValue::Single(stored[0].clone())
+                RowValue::Single(first.clone())
             };
             let modified_from_default = match &value {
                 RowValue::Single(current) => {
-                    let reference = meta.default.clone().or_else(|| {
+                    // Borrowed comparison (EDT-CORE-02): no clone of the
+                    // default ReflectValue just to compare against it.
+                    let reference = meta.default.as_ref().or_else(|| {
                         type_default
                             .as_ref()
-                            .and_then(|default| default.field(field.name).cloned())
+                            .and_then(|default| default.field(field.name))
                     });
-                    reference.is_some_and(|reference| reference != *current)
+                    reference.is_some_and(|reference| reference != current)
                 }
                 RowValue::Mixed => false,
             };

@@ -110,38 +110,47 @@ fn is_current_target(world: &World, entity: Entity, goal: Vec3) -> bool {
 /// and its target and path are removed. Agents with a path that does not lead to their target
 /// wait for a new path.
 pub fn nav_follow_system(world: &mut World, dt: f32) {
-    let movers: Vec<(Entity, NavAgent, NavPath, Vec3)> = world
+    // Snapshot only cheap scalars (entity, agent tuning, position). The
+    // `NavPath` itself stays in the ECS and is mutated in place below — no
+    // per-agent path clone per frame (NAV-01), and inactive agents are
+    // filtered before anything is copied (NAV-02).
+    let mut movers: Vec<(Entity, NavAgent, Vec3)> = Vec::new();
+    for (entity, agent, _path, transform) in world
         .query::<(Entity, &NavAgent, &NavPath, &Transform)>()
         .iter(world)
-        .map(|(entity, agent, path, transform)| {
-            (entity, *agent, path.clone(), transform.translation)
-        })
-        .collect();
-    let mut reached = Vec::new();
-    for (entity, agent, path, position) in movers {
+    {
         if world.get_component::<Inactive>(entity).is_some() {
             continue;
         }
-        if !is_current_target(world, entity, path.goal) {
+        movers.push((entity, *agent, transform.translation));
+    }
+    let mut reached = Vec::new();
+    for (entity, agent, position) in movers {
+        let Some(goal) = world.get_component::<NavPath>(entity).map(|p| p.goal) else {
+            continue;
+        };
+        if !is_current_target(world, entity, goal) {
             continue;
         }
         let velocity = world
             .get_component::<NavVelocity>(entity)
             .map(|v| v.0)
             .unwrap_or(Vec3::ZERO);
-        match advance(&agent, path, position, velocity, dt) {
+        let outcome = {
+            let Some(path) = world.get_component_mut::<NavPath>(entity) else {
+                continue;
+            };
+            advance(&agent, path, position, velocity, dt)
+        };
+        match outcome {
             Advance::Moved {
                 position,
                 velocity,
-                path,
             } => {
                 if let Some(transform) = world.get_component_mut::<Transform>(entity) {
                     transform.translation = position;
                 }
                 store_velocity(world, entity, velocity);
-                if let Some(slot) = world.get_component_mut::<NavPath>(entity) {
-                    *slot = path;
-                }
             }
             Advance::Reached => {
                 world.remove_component::<NavPath>(entity);
@@ -155,24 +164,22 @@ pub fn nav_follow_system(world: &mut World, dt: f32) {
 
 /// Result of one movement step.
 enum Advance {
-    Moved {
-        position: Vec3,
-        velocity: Vec3,
-        path: NavPath,
-    },
+    Moved { position: Vec3, velocity: Vec3 },
     Reached,
 }
 
 /// One step of movement towards the next waypoint, passing waypoints already reached.
+/// Mutates `path.next` in place (no path clone, NAV-01); the arrival test
+/// compares squared distances (NAV-03).
 fn advance(
     agent: &NavAgent,
-    mut path: NavPath,
+    path: &mut NavPath,
     position: Vec3,
     velocity: Vec3,
     dt: f32,
 ) -> Advance {
     while path.next < path.points.len()
-        && position.distance(path.points[path.next]) <= ARRIVE_DISTANCE
+        && position.distance_squared(path.points[path.next]) <= ARRIVE_DISTANCE * ARRIVE_DISTANCE
     {
         path.next += 1;
     }
@@ -196,7 +203,6 @@ fn advance(
     Advance::Moved {
         position: new_position,
         velocity: new_velocity,
-        path,
     }
 }
 

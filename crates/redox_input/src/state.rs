@@ -508,6 +508,32 @@ mod tests {
     }
 
     #[test]
+    fn short_tap_between_frames_is_visible_via_was_pressed() {
+        use winit::event::{ElementState, MouseButton as WinitButton};
+
+        let mut input = InputState::new();
+        input.begin_frame();
+        input.on_key(
+            &winit::keyboard::PhysicalKey::Code(KeyCode::KeyW),
+            ElementState::Pressed,
+        );
+        input.on_key(
+            &winit::keyboard::PhysicalKey::Code(KeyCode::KeyW),
+            ElementState::Released,
+        );
+        input.on_mouse_button(ElementState::Pressed, WinitButton::Left);
+        input.on_mouse_button(ElementState::Released, WinitButton::Left);
+        assert!(!input.keyboard.is_pressed(KeyCode::KeyW));
+        assert!(input.keyboard.was_pressed(KeyCode::KeyW), "tap must be visible");
+        assert!(input.keyboard.was_released(KeyCode::KeyW));
+        assert!(input.mouse.was_pressed(MouseButton::Left));
+        assert!(input.mouse.was_released(MouseButton::Left));
+
+        input.begin_frame();
+        assert!(!input.keyboard.was_pressed(KeyCode::KeyW), "taps clear next frame");
+    }
+
+    #[test]
     fn focus_loss_releases_held_key_button_and_preedit() {
         use winit::event::{ElementState, MouseButton as WinitButton};
 

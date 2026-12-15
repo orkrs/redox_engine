@@ -5,6 +5,13 @@
 use std::collections::BTreeMap;
 
 /// Playback delay in frames (20 ms each) absorbed before playout starts.
+///
+/// Semantics (VOICE-02): the first packet anchors the cursor this many frames
+/// *ahead*, so audio shipped before the cursor (the first
+/// `PLAYOUT_DELAY_FRAMES` packets) is dropped rather than played late.
+/// This trades the opening ~40 ms for bounded startup latency instead of
+/// accumulating a full delay buffer before starting; gaps after the cursor
+/// still conceal via PLC.
 pub const PLAYOUT_DELAY_FRAMES: u32 = 2;
 /// Buffered packets kept at most; the oldest beyond this is dropped as late.
 const MAX_BUFFERED: usize = 10;

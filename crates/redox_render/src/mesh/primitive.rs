@@ -117,8 +117,8 @@ pub fn create_sphere(radius: f32, segments: u32) -> Mesh {
             let current = ring * (segments + 1) + seg;
             let next = current + segments + 1;
 
-            indices.extend_from_slice(&[current, next, current + 1]);
-            indices.extend_from_slice(&[current + 1, next, next + 1]);
+            indices.extend_from_slice(&[current, current + 1, next]);
+            indices.extend_from_slice(&[current + 1, next + 1, next]);
         }
     }
 
@@ -175,8 +175,8 @@ pub fn create_torus(radius: f32, tube_radius: f32, segments: u32, tube_segments:
             let current = seg * (tube_segments + 1) + tube;
             let next = (seg + 1) * (tube_segments + 1) + tube;
 
-            indices.extend_from_slice(&[current, next, current + 1]);
-            indices.extend_from_slice(&[current + 1, next, next + 1]);
+            indices.extend_from_slice(&[current, current + 1, next]);
+            indices.extend_from_slice(&[current + 1, next + 1, next]);
         }
     }
 
@@ -279,5 +279,59 @@ mod tests {
         let cube = create_cube();
         assert!(cube.aabb.min.x <= -0.49);
         assert!(cube.aabb.max.x >= 0.49);
+    }
+
+    /// (outward, inward) triangle counts by geometric-vs-vertex normal dot.
+    /// Degenerate triangles (zero area, e.g. at sphere poles) count neither.
+    fn winding_counts(mesh: &Mesh) -> (usize, usize) {
+        let mut outward = 0;
+        let mut inward = 0;
+        for tri in mesh.indices.chunks_exact(3) {
+            let p = |i: u32| mesh.vertices[i as usize].position;
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let vn = mesh.vertices[tri[0] as usize].normal;
+            let dot = n[0] * vn[0] + n[1] * vn[1] + n[2] * vn[2];
+            // Skip (near-)degenerate triangles: at sphere poles the fan
+            // triangles collapse to float32-noise slivers whose geometric
+            // normal direction is meaningless.
+            let area2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            if area2 < 1e-12 {
+                continue;
+            }
+            if dot > 0.0 {
+                outward += 1;
+            } else if dot < 0.0 {
+                inward += 1;
+            }
+        }
+        (outward, inward)
+    }
+
+    #[test]
+    fn sphere_winding_faces_outward() {
+        let (outward, inward) = winding_counts(&create_sphere(1.0, 16));
+        assert!(outward > 0);
+        assert_eq!(inward, 0, "sphere triangles must wind outward");
+    }
+
+    #[test]
+    fn torus_winding_faces_outward() {
+        let (outward, inward) = winding_counts(&create_torus(1.0, 0.3, 16, 8));
+        assert!(outward > 0);
+        assert_eq!(inward, 0, "torus triangles must wind outward");
+    }
+
+    #[test]
+    fn cube_winding_faces_outward() {
+        let (outward, inward) = winding_counts(&create_cube());
+        assert!(outward > 0);
+        assert_eq!(inward, 0, "cube triangles must wind outward");
     }
 }

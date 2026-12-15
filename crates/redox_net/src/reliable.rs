@@ -1,6 +1,7 @@
 //! Acknowledged, ordered delivery over datagrams that may be lost, duplicated or reordered.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::frame::Frame;
@@ -11,7 +12,8 @@ pub const RELIABLE_WINDOW: u32 = 1024;
 
 struct Pending {
     seq: u32,
-    payload: Vec<u8>,
+    /// Shared immutably: retransmissions clone the `Arc`, not the bytes (NET-01).
+    payload: Arc<[u8]>,
     last_sent: Option<Duration>,
 }
 
@@ -27,7 +29,7 @@ impl ReliableSender {
     pub fn queue(&mut self, payload: Vec<u8>) {
         self.pending.push_back(Pending {
             seq: self.next_seq,
-            payload,
+            payload: Arc::from(payload.into_boxed_slice()),
             last_sent: None,
         });
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -62,8 +64,8 @@ impl ReliableSender {
 #[derive(Default)]
 pub struct ReliableReceiver {
     next_expected: u32,
-    buffered: BTreeMap<u32, Vec<u8>>,
-    ready: VecDeque<Vec<u8>>,
+    buffered: BTreeMap<u32, Arc<[u8]>>,
+    ready: VecDeque<Arc<[u8]>>,
 }
 
 impl ReliableReceiver {
@@ -73,7 +75,7 @@ impl ReliableReceiver {
     }
 
     /// Handles one reliable frame. Duplicates and packets beyond the window are ignored.
-    pub fn on_data(&mut self, seq: u32, payload: Vec<u8>) {
+    pub fn on_data(&mut self, seq: u32, payload: Arc<[u8]>) {
         let ahead = seq.wrapping_sub(self.next_expected);
         if ahead >= RELIABLE_WINDOW {
             return;
@@ -89,7 +91,7 @@ impl ReliableReceiver {
 
     /// Takes the next payload that is ready to be delivered in order.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        self.ready.pop_front()
+        self.ready.pop_front().map(|payload| payload.to_vec())
     }
 
     fn release_buffered(&mut self) {
@@ -107,10 +109,10 @@ mod tests {
     #[test]
     fn the_receiver_reorders_and_drops_duplicates() {
         let mut receiver = ReliableReceiver::default();
-        receiver.on_data(1, vec![1]);
+        receiver.on_data(1, vec![1].into());
         assert_eq!(receiver.pop(), None);
-        receiver.on_data(0, vec![0]);
-        receiver.on_data(0, vec![0]);
+        receiver.on_data(0, vec![0].into());
+        receiver.on_data(0, vec![0].into());
         assert_eq!(receiver.pop(), Some(vec![0]));
         assert_eq!(receiver.pop(), Some(vec![1]));
         assert_eq!(receiver.pop(), None);

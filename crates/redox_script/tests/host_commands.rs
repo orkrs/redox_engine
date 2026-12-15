@@ -92,7 +92,7 @@ fn commands_arrive_in_order_with_their_arguments_and_stay_apart_from_events() {
 #[test]
 fn unknown_instances_have_no_commands() {
     let mut rt = runtime(BackendKind::Wasmi);
-    assert!(rt.take_commands(redox_script::InstanceId(9)).is_empty());
+    assert!(rt.take_commands(redox_script::InstanceId::from_raw(9, 0)).is_empty());
 }
 
 #[test]
@@ -179,6 +179,6 @@ fn set_inputs_sets_many_values_and_rejects_unknown_instances() {
         );
         rt.update(id, 0.016).unwrap();
         assert_eq!(rt.read_output(id, "sum"), Some(15.0));
-        assert!(!rt.set_inputs(redox_script::InstanceId(5), [("a", 1.0)]));
+        assert!(!rt.set_inputs(redox_script::InstanceId::from_raw(5, 0), [("a", 1.0)]));
     }
 }

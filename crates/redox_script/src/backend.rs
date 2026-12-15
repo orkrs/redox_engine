@@ -54,6 +54,11 @@ pub(crate) trait BackendInstance {
     fn clock_seconds(&self) -> f32;
     /// Restores the guest clock after a reload.
     fn restore_clock(&mut self, seconds: f32);
+    /// Fuel consumed by the most recent `update`/`call_i32` (0 if unknown).
+    /// Feeds the runtime's per-frame fuel budget (SCRIPT-03).
+    fn last_fuel_used(&self) -> u64 {
+        0
+    }
     /// Re-queues events carried over a reload (capped like `emit`).
     fn restore_events(&mut self, events: Vec<ScriptEvent>);
     /// Re-queues commands carried over a reload (capped like `emit_command`).

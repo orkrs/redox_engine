@@ -384,14 +384,26 @@ impl Log for Facade {
         {
             ring.write_line(seq, &ring_line(&entry));
         }
-        let mirror = inner.mirror_stderr;
-        inner.queue.push(entry);
-        if mirror {
-            eprintln!("{} {}: {}", record.level(), record.target(), record.args());
+        if inner.mirror_stderr {
+            // Reuse the already-formatted message (LOG-02): formatting
+            // `record.args()` a second time here was pure waste.
+            eprintln!("{} {}: {}", entry.level, entry.target, entry.message);
         }
+        inner.queue.push(entry);
     }
 
-    fn flush(&self) {}
+    /// Waits (bounded) until the writer has drained the queue, then flushes
+    /// stderr. The file buffer itself flushes on the writer's 100 ms cadence,
+    /// so this guarantees queue drain, not instant file visibility (LOG-03).
+    fn flush(&self) {
+        use std::io::Write as _;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while self.inner.queue.depth() > 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let _ = std::io::stderr().flush();
+    }
 }
 
 /// env_logger-style directives: bare levels apply globally, `target=level`

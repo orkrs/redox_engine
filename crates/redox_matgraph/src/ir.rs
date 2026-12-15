@@ -502,7 +502,7 @@ pub fn optimize(ir: Ir) -> Ir {
     }
     let roots = outputs.map(|r| remap.get(r as usize).copied().unwrap_or(0));
     let offset = offset.map(|r| remap.get(r as usize).copied().unwrap_or(0));
-    prune(Ir {
+    prune(&Ir {
         ops: folded,
         params,
         outputs: roots,
@@ -548,15 +548,17 @@ fn is_pure(kind: &OpKind) -> bool {
 }
 
 /// Removes operations that do not contribute to a surface output and renumbers the rest.
-pub fn prune(ir: Ir) -> Ir {
-    let Ir {
-        ops,
-        params,
-        outputs,
-        offset,
-        wpo_max,
-    } = ir;
-    let mut live = vec![false; ops.len()];
+/// Parameters referenced only by pruned-away ops are dropped and indices remapped,
+/// so the result is a compact IR with no dead ops or parameter slots.
+pub fn prune(ir: &Ir) -> Ir {
+    prune_outputs(ir, ir.outputs, ir.offset)
+}
+
+/// Like [`prune`], but with explicit roots (outputs + optional offset root)
+/// instead of the IR's own. Takes the source by reference: only kept ops and
+/// referenced params are cloned, exactly once.
+pub fn prune_outputs(ir: &Ir, outputs: SurfaceOutputs, offset: Option<u32>) -> Ir {
+    let mut live = vec![false; ir.ops.len()];
     let mut stack: Vec<u32> = outputs.as_array().to_vec();
     stack.extend(offset);
     while let Some(id) = stack.pop() {
@@ -567,34 +569,53 @@ pub fn prune(ir: Ir) -> Ir {
             continue;
         }
         *flag = true;
-        if let Some(op) = ops.get(id as usize) {
+        if let Some(op) = ir.ops.get(id as usize) {
             stack.extend(op.args.iter().copied());
         }
     }
-    let mut renumber = vec![0u32; ops.len()];
+    let mut renumber = vec![0u32; ir.ops.len()];
     let mut kept: Vec<Op> = Vec::new();
-    for (old, op) in ops.into_iter().enumerate() {
+    for (old, op) in ir.ops.iter().enumerate() {
         if live.get(old).copied().unwrap_or(false) {
             renumber[old] = kept.len() as u32;
-            kept.push(op);
+            kept.push(op.clone());
         }
     }
-    for (new, op) in kept.iter_mut().enumerate() {
-        op.id = new as u32;
+    // Parameters: keep only slots referenced by kept ops, in first-reference
+    // order, and remap the Param indices in the kept ops accordingly.
+    let mut param_remap: Vec<Option<u32>> = vec![None; ir.params.len()];
+    let mut kept_params: Vec<ParamSlot> = Vec::new();
+    for (new_id, op) in kept.iter_mut().enumerate() {
+        op.id = new_id as u32;
         op.args = op
             .args
             .iter()
             .map(|&a| renumber.get(a as usize).copied().unwrap_or(0))
             .collect();
+        if let OpKind::Param(p) = &mut op.kind {
+            let old_p = *p;
+            let new_p = match param_remap.get(old_p).copied().flatten() {
+                Some(n) => n,
+                None => {
+                    let n = kept_params.len() as u32;
+                    if let Some(slot) = ir.params.get(old_p) {
+                        kept_params.push(slot.clone());
+                    }
+                    if old_p < param_remap.len() {
+                        param_remap[old_p] = Some(n);
+                    }
+                    n
+                }
+            };
+            *p = new_p as usize;
+        }
     }
-    let outputs = outputs.map(|r| renumber.get(r as usize).copied().unwrap_or(0));
-    let offset = offset.map(|r| renumber.get(r as usize).copied().unwrap_or(0));
     Ir {
         ops: kept,
-        params,
-        outputs,
-        offset,
-        wpo_max,
+        params: kept_params,
+        outputs: outputs.map(|r| renumber.get(r as usize).copied().unwrap_or(0)),
+        offset: offset.map(|r| renumber.get(r as usize).copied().unwrap_or(0)),
+        wpo_max: ir.wpo_max,
     }
 }
 
@@ -612,11 +633,5 @@ pub fn opacity_only(ir: &Ir) -> Ir {
         coat_roughness: opacity,
         anisotropy: opacity,
     };
-    prune(Ir {
-        ops: ir.ops.clone(),
-        params: ir.params.clone(),
-        outputs,
-        offset: None,
-        wpo_max: ir.wpo_max,
-    })
+    prune_outputs(ir, outputs, None)
 }

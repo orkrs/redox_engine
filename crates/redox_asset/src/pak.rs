@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::sync::Mutex;
 
 use crate::guid::content_hash;
@@ -186,35 +187,59 @@ impl PakWriter {
         self.entries.is_empty()
     }
 
+    /// Compresses one entry for storage; `None` means store raw.
+    fn stored_entry(&self, name: &str, bytes: &[u8]) -> (Option<Vec<u8>>, u8) {
+        let compressible = !self.raw.contains(name);
+        match self.compression {
+            PakCompression::Stored => (None, CODEC_STORED),
+            PakCompression::Lz4 if compressible => {
+                let c = lz4_flex::block::compress(bytes);
+                if c.len() < bytes.len() {
+                    (Some(c), CODEC_LZ4)
+                } else {
+                    (None, CODEC_STORED)
+                }
+            }
+            PakCompression::Zstd(_) if compressible => {
+                let level = self.compression.zstd_level().unwrap_or(3) as i32;
+                match zstd::encode_all(bytes, level) {
+                    Ok(c) if c.len() < bytes.len() => (Some(c), CODEC_ZSTD),
+                    _ => (None, CODEC_STORED),
+                }
+            }
+            _ => (None, CODEC_STORED),
+        }
+    }
+
+    fn index_bytes(&self, metas: &[(String, u64, u64, u64, u64, u8)]) -> (Vec<u8>, u32) {
+        if self.fb_index
+            && let Some(bytes) = build_fb_index(metas)
+        {
+            return (bytes, VERSION_FB_INDEX);
+        }
+        (manual_index(metas), VERSION)
+    }
+
+    fn patch_header(header: &mut [u8], version: u32, count: u32, index_offset: u64) {
+        header[8..12].copy_from_slice(&version.to_le_bytes());
+        header[12..16].copy_from_slice(&count.to_le_bytes());
+        header[16..24].copy_from_slice(&index_offset.to_le_bytes());
+    }
+
     /// Serializes the archive to bytes.
+    ///
+    /// Entries stream straight into the output buffer (one compressed temp
+    /// entry at a time): peak memory is the writer's own entries plus the
+    /// archive itself — no separate full-archive `data` copy (AST-01).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut data = Vec::new();
         // (name, offset, stored_size, hash, raw_size, codec)
         let mut metas: Vec<(String, u64, u64, u64, u64, u8)> = Vec::new();
+        let mut out = vec![0u8; HEADER_LEN as usize];
         for (name, bytes) in &self.entries {
-            let offset = HEADER_LEN + data.len() as u64;
-            let compressible = !self.raw.contains(name);
-            let (stored_vec, codec) = match self.compression {
-                PakCompression::Stored => (None, CODEC_STORED),
-                PakCompression::Lz4 if compressible => {
-                    let c = lz4_flex::block::compress(bytes);
-                    if c.len() < bytes.len() {
-                        (Some(c), CODEC_LZ4)
-                    } else {
-                        (None, CODEC_STORED)
-                    }
-                }
-                PakCompression::Zstd(_) if compressible => {
-                    let level = self.compression.zstd_level().unwrap_or(3) as i32;
-                    match zstd::encode_all(bytes.as_slice(), level) {
-                        Ok(c) if c.len() < bytes.len() => (Some(c), CODEC_ZSTD),
-                        _ => (None, CODEC_STORED),
-                    }
-                }
-                _ => (None, CODEC_STORED),
-            };
+            let offset = out.len() as u64;
+            let (stored_vec, codec) = self.stored_entry(name, bytes);
             let stored: &[u8] = stored_vec.as_deref().unwrap_or(bytes);
-            data.extend_from_slice(stored);
+            out.extend_from_slice(stored);
             metas.push((
                 name.clone(),
                 offset,
@@ -224,30 +249,45 @@ impl PakWriter {
                 codec,
             ));
         }
-        let index_offset = HEADER_LEN + data.len() as u64;
-        let fb = if self.fb_index {
-            build_fb_index(&metas)
-        } else {
-            None
-        };
-        let (index, version) = match fb {
-            Some(bytes) => (bytes, VERSION_FB_INDEX),
-            None => (manual_index(&metas), VERSION),
-        };
-        let mut out = Vec::with_capacity(HEADER_LEN as usize + data.len() + index.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&version.to_le_bytes());
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        out.extend_from_slice(&index_offset.to_le_bytes());
-        out.extend_from_slice(&data);
+        let index_offset = out.len() as u64;
+        let (index, version) = self.index_bytes(&metas);
+        out[..8].copy_from_slice(MAGIC);
+        Self::patch_header(&mut out, version, self.entries.len() as u32, index_offset);
         out.extend_from_slice(&index);
         out
     }
 
-    /// Writes the archive to `path`.
+    /// Writes the archive to `path`, streaming entry by entry to the file
+    /// (AST-01): peak memory stays at the writer's entries plus one
+    /// compressed entry, and the header's index offset is patched at the end.
     pub fn write_to(&self, path: &Path) -> Result<(), PakError> {
         let mut file = fs::File::create(path)?;
-        file.write_all(&self.to_bytes())?;
+        file.write_all(&vec![0u8; HEADER_LEN as usize])?;
+        let mut metas: Vec<(String, u64, u64, u64, u64, u8)> = Vec::new();
+        let mut written = HEADER_LEN;
+        for (name, bytes) in &self.entries {
+            let offset = written;
+            let (stored_vec, codec) = self.stored_entry(name, bytes);
+            let stored: &[u8] = stored_vec.as_deref().unwrap_or(bytes);
+            file.write_all(stored)?;
+            written += stored.len() as u64;
+            metas.push((
+                name.clone(),
+                offset,
+                stored.len() as u64,
+                content_hash(bytes),
+                bytes.len() as u64,
+                codec,
+            ));
+        }
+        let index_offset = written;
+        let (index, version) = self.index_bytes(&metas);
+        file.write_all(&index)?;
+        let mut header = [0u8; HEADER_LEN as usize];
+        header[..8].copy_from_slice(MAGIC);
+        Self::patch_header(&mut header, version, self.entries.len() as u32, index_offset);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
         Ok(())
     }
 }
@@ -266,8 +306,47 @@ struct Entry {
 /// Random-access reader over an archive file.
 #[derive(Debug)]
 pub struct PakReader {
+    /// On Unix the file is read positionally (`read_at`) with no locking, so
+    /// concurrent reads from several workers truly overlap (AST-02); other
+    /// platforms fall back to a mutex-guarded seek+read.
+    #[cfg(unix)]
+    file: fs::File,
+    #[cfg(not(unix))]
     file: Mutex<fs::File>,
     entries: BTreeMap<String, Entry>,
+}
+
+impl PakReader {
+    /// Reads exactly `buf.len()` bytes at `offset` (looping over short reads).
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), PakError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut read = 0usize;
+            while read < buf.len() {
+                let n = self.file.read_at(&mut buf[read..], offset + read as u64)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short read in pak archive",
+                    )
+                    .into());
+                }
+                read += n;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)?;
+            Ok(())
+        }
+    }
 }
 
 fn corrupt<T>(msg: &str) -> Result<T, PakError> {
@@ -440,6 +519,9 @@ impl PakReader {
         if version == VERSION_FB_INDEX {
             let entries = parse_fb_index(&index, count, index_offset)?;
             return Ok(Self {
+                #[cfg(unix)]
+                file,
+                #[cfg(not(unix))]
                 file: Mutex::new(file),
                 entries,
             });
@@ -474,6 +556,9 @@ impl PakReader {
             entries.insert(name, entry);
         }
         Ok(Self {
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
             file: Mutex::new(file),
             entries,
         })
@@ -496,14 +581,7 @@ impl PakReader {
             .get(name)
             .ok_or_else(|| PakError::NotFound(name.to_owned()))?;
         let mut buf = vec![0u8; entry.size as usize];
-        {
-            let mut file = self
-                .file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            file.seek(SeekFrom::Start(entry.offset))?;
-            file.read_exact(&mut buf)?;
-        }
+        self.read_exact_at(&mut buf, entry.offset)?;
         if entry.codec == CODEC_LZ4 {
             buf = lz4_flex::block::decompress(&buf, entry.raw_size as usize)
                 .map_err(|e| PakError::Corrupt(format!("lz4: {e}")))?;
@@ -550,12 +628,7 @@ impl PakReader {
             return Ok(all[offset as usize..end as usize].to_vec());
         }
         let mut buf = vec![0u8; len];
-        let mut file = self
-            .file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        file.seek(SeekFrom::Start(entry.offset + offset))?;
-        file.read_exact(&mut buf)?;
+        self.read_exact_at(&mut buf, entry.offset + offset)?;
         Ok(buf)
     }
 }

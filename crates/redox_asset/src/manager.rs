@@ -191,6 +191,13 @@ pub struct AssetManager {
     pub(crate) failed_markers: HashMap<TypeId, fn(&mut dyn Any, AssetId)>,
     /// Path -> (type_id, asset_id) for cache and hot-reload.
     pub(crate) path_to_handle: HashMap<PathBuf, (TypeId, AssetId)>,
+    /// Reverse index for `path_to_handle` (AST-05): unload drops one entry
+    /// instead of scanning the whole table.
+    pub(crate) id_to_path: HashMap<AssetId, PathBuf>,
+    /// Cached `status_with_dependencies` results keyed by dependency epoch
+    /// (AST-04); the epoch bumps on every status-affecting change.
+    dep_cache: std::cell::RefCell<HashMap<AssetId, (u64, AssetStatus)>>,
+    dep_epoch: std::cell::Cell<u64>,
     /// Loader registry (shared with worker thread).
     loaders: LoaderRegistry,
     /// Pending loads, most urgent first; shared with the worker threads.
@@ -264,6 +271,9 @@ impl AssetManager {
             inserters: HashMap::new(),
             failed_markers: HashMap::new(),
             path_to_handle: HashMap::new(),
+            id_to_path: HashMap::new(),
+            dep_cache: std::cell::RefCell::new(HashMap::new()),
+            dep_epoch: std::cell::Cell::new(0),
             loaders,
             queue,
             complete_tx,
@@ -452,6 +462,7 @@ impl AssetManager {
         let id = AssetId::next();
         self.storage_mut::<T>().mark_loading(Handle::new(id));
         self.path_to_handle.insert(path.clone(), (type_id, id));
+        self.id_to_path.insert(id, path.clone());
         self.track(id, type_id);
         self.load_diag.capture(id, relative.clone());
 
@@ -532,6 +543,7 @@ impl AssetManager {
                 );
                 continue;
             }
+            self.bump_dep_epoch();
             match item.result {
                 Ok(boxed) => {
                     self.load_diag.on_loaded(item.id);
@@ -630,6 +642,11 @@ impl AssetManager {
         self.kinds.insert(id, type_id);
         self.refs.insert(id, 1);
         self.generations.entry(id).or_insert(1);
+        self.bump_dep_epoch();
+    }
+
+    fn bump_dep_epoch(&self) {
+        self.dep_epoch.set(self.dep_epoch.get().wrapping_add(1));
     }
 
     /// Number of owners of the asset (0 for unknown or unloaded ids).
@@ -671,6 +688,7 @@ impl AssetManager {
         }
         self.deps.entry(parent).or_default().push(child);
         *self.refs.entry(child).or_insert(0) += 1;
+        self.bump_dep_epoch();
         true
     }
 
@@ -708,7 +726,30 @@ impl AssetManager {
 
     /// `Ready` when the asset and everything it depends on (transitively) is ready, `Loading`
     /// while any part still loads, `Failed` when any part failed or is unknown.
+    ///
+    /// Results are cached per dependency epoch (AST-04): the epoch bumps on
+    /// tracked inserts, applied load completions, dependency edits and
+    /// unloads, so a per-frame readiness poll over many assets does not
+    /// re-walk (and re-allocate) the whole graph every frame.
     pub fn status_with_dependencies(&self, id: AssetId) -> AssetStatus {
+        let epoch = self.dep_epoch.get();
+        if let Some(&(cached_epoch, status)) = self.dep_cache.borrow().get(&id)
+            && cached_epoch == epoch
+        {
+            return status;
+        }
+        let status = self.compute_status_with_dependencies(id);
+        {
+            let mut cache = self.dep_cache.borrow_mut();
+            if cache.len() > 4096 {
+                cache.clear();
+            }
+            cache.insert(id, (epoch, status));
+        }
+        status
+    }
+
+    fn compute_status_with_dependencies(&self, id: AssetId) -> AssetStatus {
         let mut stack = vec![id];
         let mut seen = std::collections::HashSet::new();
         let mut loading = false;
@@ -756,7 +797,17 @@ impl AssetManager {
         {
             remove(storage.as_mut(), id);
         }
-        self.path_to_handle.retain(|_, (_, asset)| *asset != id);
+        // AST-05: drop the path entry through the reverse index; the scan
+        // remains only as a safety net for entries recorded before it existed.
+        match self.id_to_path.remove(&id) {
+            Some(path) => {
+                self.path_to_handle.remove(&path);
+            }
+            None => {
+                self.path_to_handle.retain(|_, (_, asset)| *asset != id);
+            }
+        }
+        self.bump_dep_epoch();
         for child in self.deps.remove(&id).unwrap_or_default() {
             self.release_id(child);
         }

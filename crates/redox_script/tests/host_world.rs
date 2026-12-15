@@ -148,7 +148,7 @@ fn the_world_permission_is_required_to_import_raycast() {
 #[test]
 fn an_unknown_instance_cannot_get_a_world() {
     let mut rt = runtime(BackendKind::Wasmi);
-    assert!(!rt.set_world_queries(redox_script::InstanceId(7), Box::new(Ground::default())));
+    assert!(!rt.set_world_queries(redox_script::InstanceId::from_raw(7, 0), Box::new(Ground::default())));
 }
 
 /// Casts a sideways ray with a non-unit direction (3, 0, 4), max 5000 m.

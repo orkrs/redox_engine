@@ -33,7 +33,7 @@ pub struct World {
     /// removal it is every source type except the removed one. A given
     /// `(from, to)` pair can only be reached one way (the target differs
     /// from the source by exactly one type), so add/remove plans never clash.
-    copy_plans: HashMap<(usize, usize), Vec<TypeId>>,
+    copy_plans: HashMap<(usize, usize), Arc<[TypeId]>>,
     /// Cache hits/misses across both transition caches. Plain `u64`s mutated
     /// only under `&mut World` keep `World: Sync` (shared `&World` iteration
     /// never touches them).
@@ -543,7 +543,7 @@ impl World {
         // in source order). For a located entity this goes through the
         // transition cache: a hit skips the infos clone, the sort and the
         // `type_to_archetype` hash lookup entirely.
-        let (target_arch_idx, copy_plan): (usize, Vec<TypeId>) =
+        let (target_arch_idx, copy_plan): (usize, Arc<[TypeId]>) =
             if let Some((old_arch_idx, _)) = location {
                 if let Some(target) = self
                     .add_transitions
@@ -570,14 +570,15 @@ impl World {
                     let target = self.find_or_create_archetype(new_infos);
                     self.add_transitions
                         .insert((old_arch_idx, component_info.type_id), target);
-                    self.copy_plans.insert((old_arch_idx, target), plan.clone());
-                    (target, plan)
+                    self.copy_plans
+                        .insert((old_arch_idx, target), Arc::from(plan.as_slice()));
+                    (target, Arc::from(plan.as_slice()))
                 }
             } else {
                 // Fresh entity (reserved id, no location): direct creation, no
                 // transition and no cache accounting.
                 let target = self.find_or_create_archetype(vec![component_info]);
-                (target, Vec::new())
+                (target, Arc::from([] as [TypeId; 0]))
             };
         let tick = self.next_tick();
 
@@ -609,7 +610,7 @@ impl World {
 
                 new_arch.table.push_entity(entity);
 
-                for &type_id in &copy_plan {
+                for &type_id in copy_plan.iter() {
                     let src_ptr = old_arch
                         .table
                         .get_component_ptr(type_id, old_row)
@@ -704,7 +705,7 @@ impl World {
         // Resolve target + copy plan through the transition cache, as in
         // `add_component_inner`. On a miss the plan is the source types minus
         // `T`, in source order.
-        let (target_arch_idx, copy_plan): (usize, Vec<TypeId>) = if let Some(target) = self
+        let (target_arch_idx, copy_plan): (usize, Arc<[TypeId]>) = if let Some(target) = self
             .remove_transitions
             .get(&(arch_idx, component_info.type_id))
             .copied()
@@ -736,8 +737,9 @@ impl World {
             let target = self.find_or_create_archetype(new_infos);
             self.remove_transitions
                 .insert((arch_idx, component_info.type_id), target);
-            self.copy_plans.insert((arch_idx, target), plan.clone());
-            (target, plan)
+            self.copy_plans
+                .insert((arch_idx, target), Arc::from(plan.as_slice()));
+            (target, Arc::from(plan.as_slice()))
         };
         let _tick = self.next_tick();
 
@@ -765,7 +767,7 @@ impl World {
 
             new_arch.table.push_entity(entity);
 
-            for &type_id in &copy_plan {
+            for &type_id in copy_plan.iter() {
                 let src_ptr = old_arch
                     .table
                     .get_component_ptr(type_id, row)

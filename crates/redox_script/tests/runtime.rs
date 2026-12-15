@@ -250,7 +250,7 @@ fn calling_an_unknown_export_is_an_error_not_a_panic() {
 #[test]
 fn unknown_instance_ids_do_not_panic() {
     let mut rt = runtime();
-    let ghost = InstanceId(999);
+    let ghost = InstanceId::from_raw(999, 0);
     assert!(rt.update(ghost, 0.016).is_err());
     assert!(rt.take_logs(ghost).is_empty());
     assert_eq!(rt.read_global_f32(ghost, "x"), None);

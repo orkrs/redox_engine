@@ -89,6 +89,9 @@ struct Checker<'a> {
     index: HashMap<NodeId, &'a Node>,
     memo: HashMap<NodeId, Option<Ty>>,
     stack: Vec<NodeId>,
+    /// Node -> position in `stack`, for O(1) cycle checks (MATGRAPH-04
+    /// instead of a linear scan of the stack per node).
+    stack_pos: HashMap<NodeId, usize>,
     errors: Vec<GraphError>,
 }
 
@@ -105,6 +108,7 @@ impl<'a> Checker<'a> {
             index,
             memo: HashMap::new(),
             stack: Vec::new(),
+            stack_pos: HashMap::new(),
             errors,
         }
     }
@@ -247,7 +251,7 @@ impl<'a> Checker<'a> {
         if let Some(known) = self.memo.get(&id) {
             return *known;
         }
-        if let Some(pos) = self.stack.iter().position(|&s| s == id) {
+        if let Some(&pos) = self.stack_pos.get(&id) {
             let chain: Vec<String> = self.stack[pos..]
                 .iter()
                 .chain(std::iter::once(&id))
@@ -257,9 +261,11 @@ impl<'a> Checker<'a> {
             return None;
         }
         let node = self.index.get(&id).copied()?;
+        self.stack_pos.insert(id, self.stack.len());
         self.stack.push(id);
         let result = self.compute(node);
         self.stack.pop();
+        self.stack_pos.remove(&id);
         self.memo.insert(id, result);
         result
     }

@@ -161,3 +161,55 @@ fn spawn_debt_is_capped_at_max_particles() {
         e.accumulator
     );
 }
+
+#[test]
+fn system_clear_credits_emitter_budgets() {
+    let mut sys = ParticleSystem::with_capacity(4);
+    let mut e = ParticleEmitter {
+        max_particles: 1,
+        spawn_rate: 1000.0,
+        lifetime: 100.0,
+        ..Default::default()
+    };
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 0);
+    sys.clear();
+    assert_eq!(sys.alive_count(), 0);
+    assert_eq!(
+        sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y),
+        1,
+        "clear must return the emitter budget"
+    );
+}
+
+#[test]
+fn tick_counting_aggregates_deaths_by_owner() {
+    let mut buf = ParticleBuffer::with_capacity(8);
+    assert!(buf.push_owned(particle(0.01), 7));
+    assert!(buf.push_owned(particle(0.01), 7));
+    assert!(buf.push_owned(particle(0.01), 9));
+    assert!(buf.push(particle(0.01))); // unowned
+    assert!(buf.push_owned(particle(10.0), 9)); // survives
+    let died = buf.tick_counting(0.1, Vec3::ZERO);
+    assert_eq!(died, vec![(7, 2), (9, 1), (u32::MAX, 1)]);
+    assert_eq!(buf.alive_count(), 1);
+}
+
+#[test]
+fn forget_emitter_drops_its_pending_credit() {
+    let mut sys = ParticleSystem::with_capacity(4);
+    let mut e = ParticleEmitter {
+        max_particles: 1,
+        spawn_rate: 1000.0,
+        lifetime: 0.05,
+        ..Default::default()
+    };
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    sys.tick(0.1); // particle dies; credit pending for this emitter
+    sys.forget_emitter(&mut e);
+    assert_eq!(e.owner_id, 0);
+    assert_eq!(e.alive, 0);
+    // Clean slate: a fresh budget, no double credit.
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 0);
+}

@@ -1,5 +1,7 @@
 //! Wire framing. Every datagram starts with a kind byte and a `u32` sequence number.
 
+use std::sync::Arc;
+
 use crate::error::NetError;
 
 /// Largest datagram produced by the layer, below a typical 1500-byte Ethernet MTU.
@@ -43,11 +45,14 @@ pub enum Frame {
         payload: Vec<u8>,
     },
     /// Payload that the receiver must acknowledge.
+    ///
+    /// Shared immutably (`Arc`) so retransmissions of a pending reliable
+    /// packet reuse the same allocation instead of cloning per send (NET-01).
     Reliable {
         /// Sender-side sequence number.
         seq: u32,
         /// Application bytes.
-        payload: Vec<u8>,
+        payload: Arc<[u8]>,
     },
     /// Cumulative acknowledgement: every reliable frame below `next_expected` arrived.
     Ack {
@@ -142,7 +147,7 @@ impl Frame {
             }),
             KIND_RELIABLE => Ok(Frame::Reliable {
                 seq,
-                payload: body.to_vec(),
+                payload: Arc::from(body),
             }),
             KIND_ACK if body.is_empty() => Ok(Frame::Ack { next_expected: seq }),
             KIND_ACK => Err(NetError::Malformed("acknowledgement with a payload")),
@@ -219,7 +224,7 @@ mod tests {
             },
             Frame::Reliable {
                 seq: u32::MAX,
-                payload: vec![9; 10],
+                payload: vec![9; 10].into(),
             },
             Frame::Ack { next_expected: 9 },
             Frame::Snapshot {
@@ -246,7 +251,7 @@ mod tests {
     fn an_encoding_over_the_limit_is_refused() {
         let frame = Frame::Reliable {
             seq: 0,
-            payload: vec![0; MAX_RELIABLE_PAYLOAD + 1],
+            payload: vec![0; MAX_RELIABLE_PAYLOAD + 1].into(),
         };
         assert!(matches!(frame.encode(), Err(NetError::TooLarge { .. })));
     }

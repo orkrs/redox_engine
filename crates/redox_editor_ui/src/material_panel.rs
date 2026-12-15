@@ -59,17 +59,13 @@ impl MaterialPanel {
             if session.compile.errors.is_empty() {
                 ui.label("No compile errors");
             } else {
-                let errors: Vec<(Option<u32>, String)> = session
-                    .compile
-                    .errors
-                    .iter()
-                    .map(|err| (err.node, err.message.clone()))
-                    .collect();
-                for (i, (node, message)) in errors.iter().enumerate() {
-                    let label = if let Some(n) = node {
-                        format!("#{n}: {message}")
-                    } else {
-                        message.clone()
+                // Iterate the session's errors in place (UI-01): indices only,
+                // no cloned (node, message) list per frame; the label is
+                // built per row and the borrow ends before focus_error.
+                for i in 0..session.compile.errors.len() {
+                    let label = match session.compile.errors[i].node {
+                        Some(n) => format!("#{n}: {}", session.compile.errors[i].message),
+                        None => session.compile.errors[i].message.clone(),
                     };
                     if ui.selectable_label(false, label).clicked() {
                         session.focus_error(i);

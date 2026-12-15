@@ -108,13 +108,23 @@ impl VoiceBudget {
     pub fn set_max_voices(&mut self, max_voices: usize, now: f32) -> Vec<u64> {
         self.expire(now);
         self.max_voices = max_voices;
-        let mut evicted = Vec::new();
-        while self.voices.len() > self.max_voices {
-            let Some(weakest) = self.weakest() else {
-                break;
-            };
-            evicted.push(self.voices.remove(weakest).id);
+        let excess = self.voices.len().saturating_sub(self.max_voices);
+        if excess == 0 {
+            return Vec::new();
         }
+        // Batch eviction (AUDIO-04): one stable sort by (priority, start)
+        // instead of a fresh weakest-scan + remove per evicted voice
+        // (was O(voices × evicted) with a Vec shift per removal).
+        let mut order: Vec<usize> = (0..self.voices.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.voices[a]
+                .priority
+                .cmp(&self.voices[b].priority)
+                .then(self.voices[a].start.total_cmp(&self.voices[b].start))
+        });
+        let evicted: Vec<u64> = order[..excess].iter().map(|&i| self.voices[i].id).collect();
+        let evict: std::collections::HashSet<u64> = evicted.iter().copied().collect();
+        self.voices.retain(|v| !evict.contains(&v.id));
         evicted
     }
 

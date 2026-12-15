@@ -60,6 +60,11 @@ pub struct BuildProfile {
     /// Scene that seeds the dependency closure; defaults to [`ProjectManifest::start_scene`].
     #[serde(default)]
     pub scene: Option<String>,
+    /// Explicit level geometry for the navmesh bake (path relative to the
+    /// assets root, or to the project root), instead of the first GLB/glTF in
+    /// the cook plan (COOK-03).
+    #[serde(default)]
+    pub nav_source: Option<String>,
 }
 
 fn default_compress() -> bool {
@@ -75,6 +80,7 @@ impl BuildProfile {
             compress: true,
             include_debug_assets: false,
             scene: None,
+            nav_source: None,
         }
     }
 }

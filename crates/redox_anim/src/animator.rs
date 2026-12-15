@@ -82,7 +82,8 @@ impl Default for Animator {
 impl Animator {
     /// Advances time; a non-looping clip stops at its end. Clip events
     /// crossed by the move are queued for [`Self::drain_events`] (F7-04);
-    /// negative speeds emit nothing (forward playback only in v1).
+    /// negative speeds emit nothing (forward playback only in v1 — reversing
+    /// across an event does not fire it, ANIM-02 documented contract).
     pub fn advance(&mut self, dt: f32, clips: &[AnimationClip]) {
         if !self.playing {
             return;
@@ -102,6 +103,7 @@ impl Animator {
                 // congruent to its time modulo the duration — events at
                 // t=0 fire at each wrap (they were lost before: every segment
                 // after the first excluded its start).
+                let events_base = self.events.len();
                 let mut remaining = raw;
                 let mut cycles = 0u32;
                 while remaining >= duration && cycles < 4096 {
@@ -141,6 +143,24 @@ impl Animator {
                             }
                         }
                     }
+                }
+                if cycles > 0 && remaining == 0.0 {
+                    // Landed exactly on the wrap boundary: the new cycle's
+                    // t=0 events fire at this instant (ANIM-01) — the final
+                    // partial segment above is skipped when remaining is 0.
+                    for event in &clip.events {
+                        if event.time == 0.0 {
+                            self.events.push(event.name.clone());
+                        }
+                    }
+                }
+                // Bound the work one advance can queue (ANIM-03): cycles are
+                // already capped at 4096, but a clip with many events could
+                // still enqueue thousands of names (each a String clone) in
+                // one call. Excess newest events are dropped.
+                const MAX_EVENTS_PER_ADVANCE: usize = 1024;
+                if self.events.len() > events_base + MAX_EVENTS_PER_ADVANCE {
+                    self.events.truncate(events_base + MAX_EVENTS_PER_ADVANCE);
                 }
             }
         } else if self.time >= clip.duration {
@@ -272,5 +292,50 @@ mod tests {
         // at t=0.4 in the new loop.
         a.advance(1.2, &clips);
         assert_eq!(a.drain_events(), ["mid", "zero"]);
+    }
+
+    #[test]
+    fn event_at_zero_fires_when_advance_lands_exactly_on_the_wrap() {
+        let mut clip = clips()[0].clone();
+        clip.duration = 1.0;
+        clip.events = vec![
+            crate::ClipEvent {
+                time: 0.0,
+                name: "zero".into(),
+            },
+            crate::ClipEvent {
+                time: 1.0,
+                name: "end".into(),
+            },
+        ];
+        let clips = vec![clip];
+        let mut a = Animator { time: 0.9, ..Default::default() };
+        a.advance(0.1, &clips); // lands exactly on t=1.0 == the wrap
+        assert_eq!(
+            a.drain_events(),
+            ["end", "zero"],
+            "both boundary instants fire at the exact wrap"
+        );
+    }
+
+    #[test]
+    fn reverse_playback_emits_no_events_by_contract() {
+        let mut clip = clips()[0].clone();
+        clip.duration = 1.0;
+        clip.events = vec![crate::ClipEvent {
+            time: 0.5,
+            name: "mid".into(),
+        }];
+        let clips = vec![clip];
+        let mut a = Animator {
+            time: 0.9,
+            speed: -1.0,
+            ..Default::default()
+        };
+        a.advance(0.5, &clips); // moves backwards across 0.5
+        assert!(
+            a.drain_events().is_empty(),
+            "negative speed is documented to emit nothing (ANIM-02)"
+        );
     }
 }

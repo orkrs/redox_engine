@@ -1,5 +1,7 @@
 //! `wasmi` implementation of the script backend (interpreter, fuel metered).
 
+use std::collections::HashMap;
+
 use wasmi::{
     Caller, Config, CustomFuelCosts, Engine, Extern, Instance, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, TrapCode, TypedFunc, Val,
@@ -30,6 +32,9 @@ struct State {
 /// Compiles modules with a shared fuel-metered `wasmi` engine.
 pub(crate) struct WasmiBackend {
     engine: Engine,
+    /// Compiled modules by content hash (SCRIPT-02): hundreds of NPCs running
+    /// the same script share one compilation; linking/limits stay per-instance.
+    cache: HashMap<u64, Module>,
 }
 
 impl WasmiBackend {
@@ -47,6 +52,7 @@ impl WasmiBackend {
         });
         Self {
             engine: Engine::new(&config),
+            cache: HashMap::new(),
         }
     }
 }
@@ -57,8 +63,16 @@ impl ScriptBackend for WasmiBackend {
         wasm: &[u8],
         config: &ScriptConfig,
     ) -> Result<Box<dyn BackendInstance>, ScriptError> {
-        let module =
-            Module::new(&self.engine, wasm).map_err(|e| ScriptError::Compile(e.to_string()))?;
+        let key = redox_asset::content_hash(wasm);
+        let module = match self.cache.get(&key) {
+            Some(m) => m.clone(),
+            None => {
+                let m = Module::new(&self.engine, wasm)
+                    .map_err(|e| ScriptError::Compile(e.to_string()))?;
+                self.cache.insert(key, m.clone());
+                m
+            }
+        };
         let linker = build_linker(&self.engine, config)?;
 
         let state = State {
@@ -86,6 +100,7 @@ impl ScriptBackend for WasmiBackend {
             instance,
             on_update,
             fuel_per_call: config.fuel_per_call,
+            last_fuel_used: 0,
         }))
     }
 }
@@ -503,6 +518,7 @@ struct WasmiInstance {
     instance: Instance,
     on_update: TypedFunc<f32, ()>,
     fuel_per_call: u64,
+    last_fuel_used: u64,
 }
 
 impl WasmiInstance {
@@ -511,6 +527,11 @@ impl WasmiInstance {
             .set_fuel(self.fuel_per_call)
             .map_err(|e| ScriptError::Trap(e.to_string()))
     }
+
+    fn finish_fuel(&mut self) {
+        let remaining = self.store.get_fuel().unwrap_or(0);
+        self.last_fuel_used = self.fuel_per_call.saturating_sub(remaining);
+    }
 }
 
 impl BackendInstance for WasmiInstance {
@@ -518,9 +539,9 @@ impl BackendInstance for WasmiInstance {
         self.store.data_mut().host.clock += dt;
         self.store.data_mut().host.begin_call();
         self.refuel()?;
-        self.on_update
-            .call(&mut self.store, dt)
-            .map_err(map_call_error)
+        let result = self.on_update.call(&mut self.store, dt).map_err(map_call_error);
+        self.finish_fuel();
+        result
     }
 
     fn call_i32(&mut self, name: &str) -> Result<i32, ScriptError> {
@@ -530,7 +551,13 @@ impl BackendInstance for WasmiInstance {
             .map_err(|_| ScriptError::MissingExport(name.to_string()))?;
         self.store.data_mut().host.begin_call();
         self.refuel()?;
-        func.call(&mut self.store, ()).map_err(map_call_error)
+        let result = func.call(&mut self.store, ()).map_err(map_call_error);
+        self.finish_fuel();
+        result
+    }
+
+    fn last_fuel_used(&self) -> u64 {
+        self.last_fuel_used
     }
 
     fn take_logs(&mut self) -> Vec<String> {

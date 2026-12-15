@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use smallvec::SmallVec;
 
 use crate::entity::Entity;
-use crate::query::filter::Changed;
+use crate::query::filter::{Changed, Without};
 use crate::world::World;
 use redox_math::{GlobalTransform, Mat4, Transform};
 
@@ -64,20 +64,26 @@ pub fn set_parent(world: &mut World, child: Entity, parent: Entity) {
         remove_from_children_list(world, old, child);
     }
     world.add_component(child, Parent(parent));
-    let mut kids = world
-        .get_component::<Children>(parent)
-        .cloned()
-        .unwrap_or_default();
-    if !kids.list.contains(&child) {
-        kids.list.push(child);
+    // Mutate the existing Children list in place (ECS-13): cloning the whole
+    // list per reparent cost O(children) allocations for wide parents.
+    match world.get_component_mut::<Children>(parent) {
+        Some(kids) => {
+            if !kids.list.contains(&child) {
+                kids.list.push(child);
+            }
+        }
+        None => world.add_component(
+            parent,
+            Children {
+                list: std::iter::once(child).collect(),
+            },
+        ),
     }
-    world.add_component(parent, kids);
 }
 
 fn remove_from_children_list(world: &mut World, parent: Entity, child: Entity) {
-    if let Some(mut kids) = world.get_component::<Children>(parent).cloned() {
+    if let Some(kids) = world.get_component_mut::<Children>(parent) {
         kids.list.retain(|e| *e != child);
-        world.add_component(parent, kids);
     }
 }
 
@@ -104,7 +110,6 @@ pub(crate) fn detach_children(world: &mut World, entity: Entity) {
 use std::cell::RefCell;
 
 struct HierarchyScratch {
-    with_transform: Vec<Entity>,
     dirty: HashSet<Entity>,
     flood: VecDeque<Entity>,
     dirties: Vec<Entity>,
@@ -114,7 +119,6 @@ struct HierarchyScratch {
 
 thread_local! {
     static HIERARCHY_SCRATCH: RefCell<HierarchyScratch> = RefCell::new(HierarchyScratch {
-        with_transform: Vec::with_capacity(256),
         dirty: HashSet::with_capacity(128),
         flood: VecDeque::with_capacity(128),
         dirties: Vec::with_capacity(128),
@@ -131,7 +135,6 @@ pub fn transform_hierarchy_system(world: &mut World) {
     HIERARCHY_SCRATCH.with(|scratch| {
         let mut s = scratch.borrow_mut();
         let HierarchyScratch {
-            with_transform,
             dirty,
             flood,
             dirties,
@@ -139,18 +142,20 @@ pub fn transform_hierarchy_system(world: &mut World) {
             visiting,
         } = &mut *s;
 
-        with_transform.clear();
         dirty.clear();
         flood.clear();
         dirties.clear();
         cache.clear();
         visiting.clear();
 
-        for (e, _) in world.query::<(Entity, &Transform)>().iter(world) {
-            with_transform.push(e);
-            if world.get_component::<GlobalTransform>(e).is_none() {
-                dirty.insert(e);
-            }
+        // Entities with a Transform but no GlobalTransform yet are dirty by
+        // definition — a targeted Without-filter query instead of scanning
+        // every Transform in the world each frame (ECS-10/11).
+        for (e, _) in world
+            .query_filtered::<(Entity, &Transform), Without<GlobalTransform>>()
+            .iter(world)
+        {
+            dirty.insert(e);
         }
 
         for e in world
@@ -198,27 +203,58 @@ fn compose_global(
     cache: &mut HashMap<Entity, Mat4>,
     visiting: &mut HashSet<Entity>,
 ) -> Mat4 {
+    // Iterative post-order walk (ECS-12): collect the ancestor chain down to
+    // a cached/root/cyclic node, then unwind it applying locals — no
+    // recursion depth limit for deep hierarchies.
     if let Some(m) = cache.get(&entity) {
         return *m;
     }
-    if !visiting.insert(entity) {
-        return world
-            .get_component::<Transform>(entity)
+    let local = |e: Entity| {
+        world
+            .get_component::<Transform>(e)
             .map(|t| t.matrix())
-            .unwrap_or(Mat4::IDENTITY);
-    }
-    let local = world
-        .get_component::<Transform>(entity)
-        .map(|t| t.matrix())
-        .unwrap_or(Mat4::IDENTITY);
-    let world_mat = if let Some(Parent(parent)) = world.get_component::<Parent>(entity).copied() {
-        compose_global(world, parent, cache, visiting) * local
-    } else {
-        local
+            .unwrap_or(Mat4::IDENTITY)
     };
-    visiting.remove(&entity);
-    cache.insert(entity, world_mat);
-    world_mat
+    let mut chain: Vec<Entity> = Vec::new();
+    let mut cur = entity;
+    let mut acc: Mat4;
+    // `acc` starts as the matrix of the first node *above* the chain (cached
+    // ancestor) or of the chain's top node itself (root/cycle).
+    let mut top_in_chain = false;
+    loop {
+        if let Some(m) = cache.get(&cur) {
+            acc = *m;
+            break;
+        }
+        if visiting.contains(&cur) {
+            acc = local(cur);
+            chain.push(cur);
+            top_in_chain = true;
+            break;
+        }
+        visiting.insert(cur);
+        chain.push(cur);
+        match world.get_component::<Parent>(cur).copied() {
+            Some(Parent(parent)) => cur = parent,
+            None => {
+                acc = local(cur);
+                top_in_chain = true;
+                break;
+            }
+        }
+    }
+    let mut nodes = chain.iter().rev();
+    if top_in_chain {
+        nodes.next(); // the top node's local is already in `acc`
+    }
+    for node in nodes {
+        acc = acc * local(*node);
+        cache.insert(*node, acc);
+    }
+    for node in &chain {
+        visiting.remove(node);
+    }
+    acc
 }
 
 #[cfg(test)]

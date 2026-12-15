@@ -27,8 +27,12 @@ impl GlobalTransform {
     }
 
     /// Translation part of the world matrix.
+    ///
+    /// Read straight from the matrix's translation column — no decomposition,
+    /// so this stays correct (and cheap) even for degenerate matrices where
+    /// scale/rotation decomposition would be meaningless.
     pub fn translation(&self) -> Vec3 {
-        self.matrix.to_scale_rotation_translation().2
+        self.matrix.w_axis.truncate()
     }
 }
 
@@ -263,5 +267,18 @@ mod tests {
         let global = GlobalTransform::from_matrix(m);
         assert_eq!(global.matrix, m);
         assert_eq!(global, GlobalTransform { matrix: m });
+    }
+
+    #[test]
+    fn global_translation_survives_a_degenerate_zero_scale_matrix() {
+        // Decomposition-based translation would be garbage here; the w_axis
+        // column is the translation by definition.
+        let transform = Transform {
+            translation: Vec3::new(3.0, -2.0, 5.0),
+            rotation: sample_rotation(),
+            scale: Vec3::ZERO,
+        };
+        let global = GlobalTransform::from_matrix(transform.matrix());
+        assert_vec3_approx(global.translation(), transform.translation);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use redox_ecs::World;
@@ -75,6 +75,9 @@ pub struct WorldGitTracker {
     pub scene_status: Option<SceneGitStatus>,
     /// Last GUID-level diff of the scene vs `HEAD`.
     pub scene_diff: Vec<SceneEntityChange>,
+    /// Disk actor records per cell, keyed with the cell dir's mtime at read
+    /// time (EDT-SCENE-01): refreshes re-read only cells whose files changed.
+    disk_cache: HashMap<PartitionCell, (Option<std::time::SystemTime>, Vec<redox_scene::ofpa::ActorRecord>)>,
 }
 
 impl std::fmt::Debug for WorldGitTracker {
@@ -109,12 +112,14 @@ impl WorldGitTracker {
             project_root: None,
             scene_status: None,
             scene_diff: Vec::new(),
+            disk_cache: HashMap::new(),
         }
     }
 
     /// Rebind world root and rediscover git repo when `editor-git` is enabled.
     pub fn set_world_root(&mut self, world_root: impl AsRef<Path>) {
         self.world_root = world_root.as_ref().to_path_buf();
+        self.disk_cache.clear();
         #[cfg(feature = "editor-git")]
         {
             self.repo = git2::Repository::discover(&self.world_root)
@@ -128,8 +133,11 @@ impl WorldGitTracker {
         self.status_cache.clear();
         self.ghosts.clear();
 
-        // Index disk actors
+        // Index disk actors (EDT-SCENE-01: reuse cached records for cells
+        // whose directory mtime is unchanged instead of re-reading + re-parsing
+        // the whole world on every refresh).
         let mut disk: HashMap<String, (PartitionCell, ActorRecord)> = HashMap::new();
+        let mut present_cells: HashSet<PartitionCell> = HashSet::new();
         let cells_root = self.world_root.join(ofpa::CELLS_DIR);
         if let Ok(entries) = std::fs::read_dir(&cells_root) {
             for cell_dir in entries.flatten() {
@@ -139,13 +147,29 @@ impl WorldGitTracker {
                 let Some(cell) = ofpa::parse_cell_dir(&name) else {
                     continue;
                 };
-                if let Ok(actors) = ofpa::load_cell_actors(&self.world_root, cell) {
-                    for a in actors {
-                        disk.insert(a.id.clone(), (cell, a));
-                    }
+                present_cells.insert(cell);
+                let mtime = ofpa::cell_mtime(&self.world_root, cell);
+                let cached = self
+                    .disk_cache
+                    .get(&cell)
+                    .filter(|(cached_mtime, _)| *cached_mtime == mtime)
+                    .map(|(_, records)| records.clone());
+                let actors = match cached {
+                    Some(records) => records,
+                    None => match ofpa::load_cell_actors(&self.world_root, cell) {
+                        Ok(actors) => {
+                            self.disk_cache.insert(cell, (mtime, actors.clone()));
+                            actors
+                        }
+                        Err(_) => continue,
+                    },
+                };
+                for a in actors {
+                    disk.insert(a.id.clone(), (cell, a));
                 }
             }
         }
+        self.disk_cache.retain(|cell, _| present_cells.contains(cell));
 
         let mut seen = std::collections::HashSet::new();
         for e in world.all_entities() {
@@ -158,7 +182,17 @@ impl WorldGitTracker {
             seen.insert(actor.id.clone());
             if let Some((_, disk_rec)) = disk.get(&actor.id) {
                 let disk_pos = Vec3::from_array(disk_rec.position);
-                let dirty = (xf.translation - disk_pos).length() > 0.05;
+                // EDT-SCENE-02: rotation counts too — a pure yaw edit must not
+                // read as Unmodified just because the position stayed put.
+                let forward = xf.rotation * Vec3::Z;
+                let live_yaw = forward.x.atan2(forward.z);
+                let mut dyaw = (live_yaw - disk_rec.yaw)
+                    .abs()
+                    .rem_euclid(std::f32::consts::TAU);
+                if dyaw > std::f32::consts::PI {
+                    dyaw = std::f32::consts::TAU - dyaw;
+                }
+                let dirty = (xf.translation - disk_pos).length() > 0.05 || dyaw > 0.01;
                 if dirty {
                     let old = Transform {
                         translation: disk_pos,
@@ -181,9 +215,19 @@ impl WorldGitTracker {
         }
 
         // Brush-spawned without matching? already Added.
-        // Disk-only actors not in world → Deleted (optional ghosts)
-        for (id, (_, rec)) in &disk {
-            if !seen.contains(id) {
+        // Disk-only actors → Deleted, but only within cells that are actually
+        // loaded in the partition (EDT-SCENE-03): an actor in an unloaded cell
+        // is streamed out, not deleted. Without a partition resource (full
+        // editor scene) every disk actor is expected in the ECS.
+        let loaded_cells: Option<HashSet<PartitionCell>> = world
+            .get_resource::<redox_scene::WorldPartition>()
+            .map(|p| p.loaded_cells().collect());
+        for (id, (cell, rec)) in &disk {
+            if !seen.contains(id)
+                && loaded_cells
+                    .as_ref()
+                    .is_none_or(|loaded| loaded.contains(cell))
+            {
                 let old = Transform {
                     translation: Vec3::from_array(rec.position),
                     rotation: redox_math::Quat::from_rotation_y(rec.yaw),

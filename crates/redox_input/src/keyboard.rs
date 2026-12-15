@@ -10,6 +10,11 @@ pub struct KeyboardState {
     current: HashSet<KeyCode>,
     /// Keys held down last frame.
     previous: HashSet<KeyCode>,
+    /// Keys pressed at any point this frame, even if released again before
+    /// the frame ended (short taps the current/previous diff would miss).
+    pressed_this_frame: HashSet<KeyCode>,
+    /// Keys released at any point this frame.
+    released_this_frame: HashSet<KeyCode>,
 }
 
 impl KeyboardState {
@@ -18,27 +23,50 @@ impl KeyboardState {
         Self {
             current: HashSet::new(),
             previous: HashSet::new(),
+            pressed_this_frame: HashSet::new(),
+            released_this_frame: HashSet::new(),
         }
     }
 
     /// Call at the start of a new frame to shift current → previous.
     pub fn begin_frame(&mut self) {
-        self.previous = self.current.clone();
+        // clone_from reuses the previous set's allocation (INPUT-01).
+        self.previous.clone_from(&self.current);
+        self.pressed_this_frame.clear();
+        self.released_this_frame.clear();
     }
 
     /// Records a key press.
     pub fn press(&mut self, key: KeyCode) {
-        self.current.insert(key);
+        if self.current.insert(key) {
+            self.pressed_this_frame.insert(key);
+        }
     }
 
     /// Records a key release.
     pub fn release(&mut self, key: KeyCode) {
-        self.current.remove(&key);
+        if self.current.remove(&key) {
+            self.released_this_frame.insert(key);
+        }
+    }
+
+    /// Whether the key was pressed at any point this frame, including taps
+    /// that ended (released) before the frame's queries ran (INPUT-02).
+    /// Unlike [`Self::just_pressed`], repeat presses of a held key do not
+    /// count — only fresh entries into the held set.
+    pub fn was_pressed(&self, key: KeyCode) -> bool {
+        self.pressed_this_frame.contains(&key)
+    }
+
+    /// Whether the key was released at any point this frame.
+    pub fn was_released(&self, key: KeyCode) -> bool {
+        self.released_this_frame.contains(&key)
     }
 
     /// Releases every held key (window focus loss: the matching release
     /// events may never arrive, and keys must not stay stuck down).
     pub fn release_all(&mut self) {
+        self.released_this_frame.extend(self.current.iter().copied());
         self.current.clear();
     }
 

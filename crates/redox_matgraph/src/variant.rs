@@ -24,8 +24,24 @@ pub fn compile_variant(
     graph: &MaterialGraph,
     opts: &CodegenOptions,
 ) -> Result<Variant, Vec<GraphError>> {
-    let ir = optimize(lower(graph)?);
-    let key = variant_key(&ir, opts);
-    let generated = generate(&ir, opts);
-    Ok(Variant { key, generated, ir })
+    let ir = lower_optimized(graph)?;
+    Ok(generate_variant(&ir, opts))
+}
+
+/// Lowers and optimises `graph` once (MATGRAPH-01): callers compiling several
+/// pass/feature variants of the same graph reuse the result via
+/// [`generate_variant`] instead of paying lower+optimize per variant.
+pub fn lower_optimized(graph: &MaterialGraph) -> Result<Ir, Vec<GraphError>> {
+    Ok(optimize(lower(graph)?))
+}
+
+/// Generates one pass/feature variant from an already-optimised IR.
+pub fn generate_variant(ir: &Ir, opts: &CodegenOptions) -> Variant {
+    let key = variant_key(ir, opts);
+    let generated = generate(ir, opts);
+    Variant {
+        key,
+        generated,
+        ir: ir.clone(),
+    }
 }

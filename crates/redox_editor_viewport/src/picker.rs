@@ -20,6 +20,16 @@ pub struct EntityPicker {
     /// View of the id texture.
     pub id_view: Option<wgpu::TextureView>,
     staging_buffer: Option<wgpu::Buffer>,
+    /// In-flight asynchronous pick (VIEWPORT-01): requested in one frame,
+    /// harvested by later `poll_pick` calls without blocking the caller.
+    pending: Option<PendingPick>,
+}
+
+/// One in-flight GPU pick: staging buffer + completion channel + deadline.
+struct PendingPick {
+    buf: wgpu::Buffer,
+    receiver: flume::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    deadline: Instant,
 }
 
 impl EntityPicker {
@@ -32,6 +42,7 @@ impl EntityPicker {
             id_texture: Some(tex),
             id_view: Some(view),
             staging_buffer: Some(buf),
+            pending: None,
         }
     }
 
@@ -76,6 +87,7 @@ impl EntityPicker {
         self.id_texture = Some(tex);
         self.id_view = Some(view);
         self.staging_buffer = Some(buf);
+        self.pending = None;
     }
 
     /// Replace staging after a failed/abandoned map so the next read is usable.
@@ -83,27 +95,31 @@ impl EntityPicker {
         self.staging_buffer = Some(Self::create_staging(device));
     }
 
-    /// Read entity ID at pixel. Uses timed `Maintain::Poll` — never blocking `Wait`
-    /// (which can deadlock/crash when the surface presents on the same device).
-    ///
-    /// Returns `None` on miss (`u32::MAX`), OOB, timeout, or map error.
-    pub fn read_pixel_at(
+    /// Starts an asynchronous GPU pick at pixel (`x`, `y`): copies the ID
+    /// texel into staging and maps it without waiting. Returns `false` when
+    /// out of bounds, when no staging buffer is free, or when a pick is
+    /// already in flight. Harvest with [`Self::poll_pick`] in later frames
+    /// (VIEWPORT-01) so the caller never blocks on the GPU.
+    pub fn request_pick(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         x: u32,
         y: u32,
-    ) -> Option<u32> {
-        if x >= self.width || y >= self.height {
-            return None;
+    ) -> bool {
+        if x >= self.width || y >= self.height || self.pending.is_some() {
+            return false;
         }
-        let buf = self.staging_buffer.take()?;
+        let buf = match self.staging_buffer.take() {
+            Some(buf) => buf,
+            None => return false,
+        };
         let Some(tex) = self.id_texture.as_ref() else {
             self.staging_buffer = Some(buf);
-            return None;
+            return false;
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("picker_read"),
+            label: Some("picker_request"),
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -127,53 +143,94 @@ impl EntityPicker {
             },
         );
         queue.submit(Some(encoder.finish()));
-        // tex borrow ends here before we mutate self again
 
-        let slice = buf.slice(..4);
         let (sender, receiver) = flume::bounded(1);
-        slice.map_async(wgpu::MapMode::Read, move |r| {
+        buf.slice(..4).map_async(wgpu::MapMode::Read, move |r| {
             let _ = sender.send(r);
         });
+        self.pending = Some(PendingPick {
+            buf,
+            receiver,
+            deadline: Instant::now() + GPU_PICK_TIMEOUT,
+        });
+        true
+    }
 
-        let deadline = Instant::now() + GPU_PICK_TIMEOUT;
-        let map_ok = loop {
-            // Safe polling only — never `Maintain::Wait`.
-            let _ = device.poll(wgpu::PollType::Poll);
-            match receiver.try_recv() {
-                Ok(Ok(())) => break true,
-                Ok(Err(_)) => break false,
-                Err(flume::TryRecvError::Disconnected) => break false,
-                Err(flume::TryRecvError::Empty) => {
-                    if Instant::now() >= deadline {
-                        break false;
-                    }
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-            }
-        };
-
-        if !map_ok {
-            drop(buf);
-            self.reset_staging(device);
-            return None;
-        }
-
-        let data = slice
-            .get_mapped_range()
-            .expect("buffer was mapped before reading");
-        let id = match data.get(0..4).and_then(|b| b.try_into().ok()) {
-            Some(bytes) => u32::from_ne_bytes(bytes),
-            None => {
-                drop(data);
+    /// Harvests a pending pick without blocking.
+    ///
+    /// Returns `None` when no pick is in flight or it is not ready yet;
+    /// `Some(None)` on a finished miss (sentinel id, map error, or timeout);
+    /// `Some(Some(id))` with the picked entity id. Safe polling only — never
+    /// `Maintain::Wait`.
+    pub fn poll_pick(&mut self, device: &wgpu::Device) -> Option<Option<u32>> {
+        let pending = self.pending.as_ref()?;
+        let _ = device.poll(wgpu::PollType::Poll);
+        match pending.receiver.try_recv() {
+            Ok(Ok(())) => {
+                let pending = self.pending.take().expect("pending checked above");
+                let buf = pending.buf;
+                let slice = buf.slice(..4);
+                let id = {
+                    let data = slice
+                        .get_mapped_range()
+                        .expect("buffer was mapped before reading");
+                    let id = data
+                        .get(0..4)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u32::from_ne_bytes);
+                    drop(data);
+                    id
+                };
                 buf.unmap();
                 self.staging_buffer = Some(buf);
-                return None;
+                Some(id.filter(|id| *id != u32::MAX))
             }
-        };
-        drop(data);
-        buf.unmap();
-        self.staging_buffer = Some(buf);
-        if id == u32::MAX { None } else { Some(id) }
+            Ok(Err(_)) => {
+                self.pending = None;
+                self.reset_staging(device);
+                Some(None)
+            }
+            Err(flume::TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.reset_staging(device);
+                Some(None)
+            }
+            Err(flume::TryRecvError::Empty) => {
+                if Instant::now() >= pending.deadline {
+                    self.pending = None;
+                    self.reset_staging(device);
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Read entity ID at pixel. Uses timed `Maintain::Poll` — never blocking `Wait`
+    /// (which can deadlock/crash when the surface presents on the same device).
+    ///
+    /// Synchronous convenience wrapper over [`Self::request_pick`] +
+    /// [`Self::poll_pick`]; interactive callers should prefer the deferred
+    /// pair so the frame never waits on the GPU (VIEWPORT-01).
+    ///
+    /// Returns `None` on miss (`u32::MAX`), OOB, timeout, or map error.
+    pub fn read_pixel_at(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        x: u32,
+        y: u32,
+    ) -> Option<u32> {
+        if !self.request_pick(device, queue, x, y) {
+            return None;
+        }
+        loop {
+            if let Some(result) = self.poll_pick(device) {
+                return result;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     /// Non-blocking GPU pick: poll once after copy+map. Returns `None` if not ready

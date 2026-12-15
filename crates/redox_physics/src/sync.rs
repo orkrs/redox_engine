@@ -16,6 +16,8 @@ thread_local! {
         RefCell::new(Vec::with_capacity(256));
     static LAYERS_SCRATCH: RefCell<Vec<(Entity, CollisionLayers)>> =
         RefCell::new(Vec::with_capacity(64));
+    static CHANGED_VELOCITY_SCRATCH: RefCell<HashSet<Entity>> =
+        RefCell::new(HashSet::with_capacity(64));
 }
 
 /// Применяет изменения из ECS в физический движок без удаления ресурса и без аллокаций в куче.
@@ -27,44 +29,79 @@ thread_local! {
 /// from the body's current velocity (PHYS-2), so impulses applied directly to
 /// Rapier survive and sleeping bodies are not woken by a no-op write.
 pub fn sync_to_physics(world: &mut World) {
-    apply_collision_layers(world);
-
     TO_PHYSICS_SCRATCH.with(|scratch| {
         let mut updates = scratch.borrow_mut();
         updates.clear();
         let mut dead: Vec<Entity> = Vec::new();
 
-        // 1. Read-only pass: query World & PhysicsContext simultaneously (both borrow &World)
-        if let Some(context) = world.get_resource::<PhysicsContext>() {
-            let changed_velocity: HashSet<Entity> =
+        // One read pass over the active bodies (layers + transforms +
+        // velocities collected together; the changed-velocity set lives in
+        // reused thread-local scratch so a steady-state sync allocates
+        // nothing). No-op entries — unchanged kinematic poses, unchanged
+        // velocities — never enter the update buffer.
+        CHANGED_VELOCITY_SCRATCH.with(|changed_scratch| {
+            let mut changed_velocity = changed_scratch.borrow_mut();
+            changed_velocity.clear();
+            changed_velocity.extend(
                 Query::<(Entity, &Velocity), Changed<Velocity>>::new()
                     .iter(world)
-                    .map(|(entity, _)| entity)
-                    .collect();
-            for (&entity, &body_handle) in context.active_bodies() {
-                if !world.is_alive(entity) {
-                    dead.push(entity);
-                    continue;
+                    .map(|(entity, _)| entity),
+            );
+            LAYERS_SCRATCH.with(|layers_scratch| {
+                let mut changed_layers = layers_scratch.borrow_mut();
+                changed_layers.clear();
+                if let Some(context) = world.get_resource::<PhysicsContext>() {
+                    for (&entity, &body_handle) in context.active_bodies() {
+                        if !world.is_alive(entity) {
+                            dead.push(entity);
+                            continue;
+                        }
+                        if let Some(&layers) = world.get_component::<CollisionLayers>(entity)
+                            && context.applied_layers.get(&entity) != Some(&layers)
+                        {
+                            changed_layers.push((entity, layers));
+                        }
+                        if world.get_component::<Kinematic>(entity).is_some() {
+                            if let Some(transform) =
+                                world.get_component::<Transform>(entity).copied()
+                            {
+                                let unchanged = context
+                                    .get_rigid_body_transform(body_handle)
+                                    .is_some_and(|(pos, rot)| {
+                                        pos == transform.translation && rot == transform.rotation
+                                    });
+                                if !unchanged {
+                                    updates.push((body_handle, Some(transform), None));
+                                }
+                            }
+                        } else if changed_velocity.contains(&entity)
+                            && let Some(velocity) =
+                                world.get_component::<Velocity>(entity).copied()
+                        {
+                            updates.push((body_handle, None, Some(velocity)));
+                        }
+                    }
                 }
-                if world.get_component::<Kinematic>(entity).is_some() {
-                    let transform = world.get_component::<Transform>(entity).copied();
-                    updates.push((body_handle, transform, None));
-                } else {
-                    let velocity = if changed_velocity.contains(&entity) {
-                        world.get_component::<Velocity>(entity).copied()
-                    } else {
-                        None
-                    };
-                    updates.push((body_handle, None, velocity));
-                }
-            }
-        }
+            });
+        });
 
-        // 2. Mutable pass: prune dead bodies, then apply updates to PhysicsContext
+        // Mutable pass: prune dead bodies, apply changed layers, then updates.
         if let Some(context) = world.get_resource_mut::<PhysicsContext>() {
             for entity in dead {
                 let _ = context.remove_rigid_body(entity);
             }
+            LAYERS_SCRATCH.with(|layers_scratch| {
+                for (entity, layers) in layers_scratch.borrow_mut().drain(..) {
+                    match context.set_collider_layers(entity, layers) {
+                        Ok(()) => {
+                            context.applied_layers.insert(entity, layers);
+                        }
+                        Err(err) => {
+                            log::warn!("Failed to apply collision layers to {entity:?}: {err:?}");
+                        }
+                    }
+                }
+            });
             for (body_handle, transform, velocity) in updates.drain(..) {
                 if let Some(t) = transform {
                     context.set_rigid_body_next_transform(body_handle, t.translation, t.rotation);
@@ -72,40 +109,6 @@ pub fn sync_to_physics(world: &mut World) {
                     && context.rigid_body_velocity(body_handle) != Some((v.linvel, v.angvel))
                 {
                     context.set_rigid_body_velocity(body_handle, v.linvel, v.angvel);
-                }
-            }
-        }
-    });
-}
-
-/// Applies each simulated entity's `CollisionLayers` component to its colliders, but only when the
-/// component differs from the value last applied (the value is remembered in `PhysicsContext`).
-fn apply_collision_layers(world: &mut World) {
-    LAYERS_SCRATCH.with(|scratch| {
-        let mut changed = scratch.borrow_mut();
-        changed.clear();
-
-        // 1. Read-only pass: entities whose component differs from the applied value
-        if let Some(context) = world.get_resource::<PhysicsContext>() {
-            for (&entity, _) in context.active_bodies() {
-                if let Some(&layers) = world.get_component::<CollisionLayers>(entity)
-                    && context.applied_layers.get(&entity) != Some(&layers)
-                {
-                    changed.push((entity, layers));
-                }
-            }
-        }
-
-        // 2. Mutable pass: apply to the colliders and remember the applied value
-        if let Some(context) = world.get_resource_mut::<PhysicsContext>() {
-            for (entity, layers) in changed.drain(..) {
-                match context.set_collider_layers(entity, layers) {
-                    Ok(()) => {
-                        context.applied_layers.insert(entity, layers);
-                    }
-                    Err(err) => {
-                        log::warn!("Failed to apply collision layers to {entity:?}: {err:?}");
-                    }
                 }
             }
         }

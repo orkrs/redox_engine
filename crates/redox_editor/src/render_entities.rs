@@ -10,13 +10,21 @@ use redox_scene::AssetRefs;
 /// Collects every visible entity with a transform for viewport rendering.
 pub fn collect_viewport_draws(world: &World) -> Vec<ViewportDrawItem> {
     let mut out = Vec::new();
-    for entity in world.all_entities() {
-        let Some(transform) = world.get_component::<Transform>(entity).copied() else {
-            continue;
-        };
-        if transform.translation.y < -0.05 {
-            continue;
-        }
+    collect_viewport_draws_into(world, &mut out);
+    out
+}
+
+/// [`collect_viewport_draws`] into a caller-owned buffer (reused across
+/// frames by the editor redraw path).
+///
+/// Iterates the typed `(Entity, &Transform)` query instead of scanning every
+/// entity and probing for a transform (EDT-01). There is deliberately no
+/// Y-coordinate filter (EDT-02): basements and below-origin geometry are
+/// legitimate scene content — visibility is the camera's business.
+pub fn collect_viewport_draws_into(world: &World, out: &mut Vec<ViewportDrawItem>) {
+    out.clear();
+    for (entity, transform) in world.query::<(redox_ecs::Entity, &Transform)>().iter(world) {
+        let transform = *transform;
         let mesh_path = world
             .get_component::<EditorMeshProxy>(entity)
             .map(|p| p.path.clone());
@@ -36,7 +44,6 @@ pub fn collect_viewport_draws(world: &World) -> Vec<ViewportDrawItem> {
             material_overrides,
         });
     }
-    out
 }
 
 /// Merges scene [`AssetRefs`] when spawning from the asset browser.

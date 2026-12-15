@@ -204,6 +204,12 @@ pub struct UdpTransport {
     hello_buckets: BTreeMap<SocketAddr, TokenBucket>,
     challenge_bucket: TokenBucket,
     stats: TransportStats,
+    /// Reused staging for outgoing datagrams (NET-03): header+payload are
+    /// assembled here instead of a fresh `Vec` per send.
+    send_scratch: Vec<u8>,
+    /// Last HELLO-bucket sweep (NET-04): sweeping runs at most once a second
+    /// instead of on every poll.
+    last_bucket_sweep: Duration,
 }
 
 impl UdpTransport {
@@ -272,6 +278,8 @@ impl UdpTransport {
             hello_buckets: BTreeMap::new(),
             challenge_bucket: TokenBucket::new(Duration::ZERO, CHALLENGE_BUCKET_BURST),
             stats: TransportStats::default(),
+            send_scratch: Vec::with_capacity(MAX_PACKET_BYTES),
+            last_bucket_sweep: Duration::ZERO,
         })
     }
 
@@ -435,7 +443,7 @@ impl UdpTransport {
         self.stats.dropped_unauth += 1;
     }
 
-    fn send_accept(&self, from: SocketAddr, cookie: &[u8; COOKIE_LEN], nonce: u64) {
+    fn send_accept(&mut self, from: SocketAddr, cookie: &[u8; COOKIE_LEN], nonce: u64) {
         if self.secret.is_some() {
             self.send_control(from, CLASS_ACCEPT, &self.mac_for(cookie, nonce));
         } else {
@@ -609,18 +617,22 @@ impl UdpTransport {
         Some(peer)
     }
 
-    fn send_data(&self, addr: SocketAddr, data: &[u8]) {
-        let mut datagram = Vec::with_capacity(data.len() + 1);
-        datagram.push(CLASS_DATA);
-        datagram.extend_from_slice(data);
+    fn send_data(&mut self, addr: SocketAddr, data: &[u8]) {
+        self.send_scratch.clear();
+        self.send_scratch.push(CLASS_DATA);
+        self.send_scratch.extend_from_slice(data);
+        let datagram = std::mem::take(&mut self.send_scratch);
         self.send_datagram(addr, &datagram);
+        self.send_scratch = datagram;
     }
 
-    fn send_control(&self, addr: SocketAddr, class: u8, body: &[u8]) {
-        let mut datagram = Vec::with_capacity(body.len() + 1);
-        datagram.push(class);
-        datagram.extend_from_slice(body);
+    fn send_control(&mut self, addr: SocketAddr, class: u8, body: &[u8]) {
+        self.send_scratch.clear();
+        self.send_scratch.push(class);
+        self.send_scratch.extend_from_slice(body);
+        let datagram = std::mem::take(&mut self.send_scratch);
         self.send_datagram(addr, &datagram);
+        self.send_scratch = datagram;
     }
 
     fn send_datagram(&self, addr: SocketAddr, datagram: &[u8]) {
@@ -639,10 +651,14 @@ impl Transport for UdpTransport {
         self.now += dt;
         self.receive_all();
         self.send_timers();
-        // Sweep idle HELLO buckets so the map stays bounded under addr rotation floods.
-        let now = self.now;
-        self.hello_buckets
-            .retain(|_, bucket| now.saturating_sub(bucket.last) < Duration::from_secs(60));
+        // Sweep idle HELLO buckets so the map stays bounded under addr rotation
+        // floods — at most once a second, not on every poll (NET-04).
+        if self.now.saturating_sub(self.last_bucket_sweep) >= Duration::from_secs(1) {
+            self.last_bucket_sweep = self.now;
+            let now = self.now;
+            self.hello_buckets
+                .retain(|_, bucket| now.saturating_sub(bucket.last) < Duration::from_secs(60));
+        }
     }
 
     fn send(&mut self, client: ClientId, _channel: Channel, data: &[u8]) {

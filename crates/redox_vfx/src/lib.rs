@@ -32,7 +32,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use redox_math::Vec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Owner tag for particles pushed without an emitter (direct buffer use).
 const UNOWNED_OWNER: u32 = u32::MAX;
@@ -171,21 +171,20 @@ impl ParticleBuffer {
     }
 
     /// Like [`Self::tick`], but returns how many particles died per owner id
-    /// as `(owner, count)` pairs (unowned particles included under
-    /// `u32::MAX`), so [`ParticleSystem`] can retire emitter budgets (FX-1).
+    /// as `(owner, count)` pairs sorted by owner (unowned particles included
+    /// under `u32::MAX`), so [`ParticleSystem`] can retire emitter budgets
+    /// (FX-1). Aggregation collects the dead owners and sorts them instead of
+    /// a linear search per death (was O(deaths × owners), VFX-02).
     pub fn tick_counting(&mut self, delta_time: f32, gravity: Vec3) -> Vec<(u32, u32)> {
         let dt = delta_time.max(0.0);
-        let mut died: Vec<(u32, u32)> = Vec::new();
+        let mut dead_owners: Vec<u32> = Vec::new();
         let mut write = 0usize;
         for read in 0..self.alive_count {
             let mut p = self.particles[read];
             let owner = self.owners[read];
             p.life -= dt;
             if p.life <= 0.0 {
-                match died.iter_mut().find(|(o, _)| *o == owner) {
-                    Some((_, n)) => *n += 1,
-                    None => died.push((owner, 1)),
-                }
+                dead_owners.push(owner);
                 continue;
             }
             p.velocity[0] += gravity.x * dt;
@@ -200,13 +199,35 @@ impl ParticleBuffer {
             write += 1;
         }
         self.alive_count = write;
-        died
+        aggregate_owners(dead_owners)
     }
 
     /// Marks every particle dead.
     pub fn clear(&mut self) {
-        self.alive_count = 0;
+        let _ = self.clear_counting();
     }
+
+    /// Marks every particle dead and returns the per-owner death counts, so
+    /// [`ParticleSystem::clear`] can credit emitter budgets (VFX-01) instead
+    /// of leaving emitters blocked at their own limit after a buffer clear.
+    pub fn clear_counting(&mut self) -> Vec<(u32, u32)> {
+        let dead_owners: Vec<u32> = self.owners[..self.alive_count].to_vec();
+        self.alive_count = 0;
+        aggregate_owners(dead_owners)
+    }
+}
+
+/// Counts runs of equal owner ids in an unsorted list (sorted by owner).
+fn aggregate_owners(mut owners: Vec<u32>) -> Vec<(u32, u32)> {
+    owners.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for owner in owners {
+        match out.last_mut() {
+            Some((last, n)) if *last == owner => *n += 1,
+            _ => out.push((owner, 1)),
+        }
+    }
+    out
 }
 
 /// Uniform block matching a future compute / draw pass (16-byte aligned).
@@ -300,6 +321,14 @@ impl ParticleEmitter {
                 direction * (1.0 / len_sq.sqrt())
             }
         };
+        // Emitter basis depends only on `dir`, which is fixed for the whole
+        // call — hoist it out of the per-particle loop (VFX-03).
+        let right = if dir.y.abs() > 0.9 {
+            Vec3::X.cross(dir).normalize_or_zero()
+        } else {
+            Vec3::Y.cross(dir).normalize_or_zero()
+        };
+        let up = dir.cross(right);
         let mut spawned = 0u32;
         let mut salt = self.alive.wrapping_add(self.accumulator.to_bits());
         while self.accumulator >= 1.0 && self.alive < self.max_particles {
@@ -314,13 +343,6 @@ impl ParticleEmitter {
             let pitch = (v - 0.5) * 2.0 * self.spread;
             let (sy, cy) = yaw.sin_cos();
             let (sp, cp) = pitch.sin_cos();
-            // Build a basis around `dir`.
-            let right = if dir.y.abs() > 0.9 {
-                Vec3::X.cross(dir).normalize_or_zero()
-            } else {
-                Vec3::Y.cross(dir).normalize_or_zero()
-            };
-            let up = dir.cross(right);
             let vel_dir = (dir * cp * cy + right * sy + up * sp).normalize_or_zero();
             let vel = vel_dir * self.initial_speed;
             if out.push_owned(
@@ -346,13 +368,18 @@ impl ParticleEmitter {
     }
 
     /// Legacy helper: returns newly spawned particles (allocating). Prefer [`Self::emit_into`].
+    ///
+    /// The temporary buffer is sized to the particles this call can actually
+    /// spawn (accumulated debt + this tick's rate, capped by the emitter
+    /// budget) instead of the emitter's full `max_particles` capacity
+    /// (VFX-05); the returned `Vec` copy is inherent to this API.
     pub fn tick(&mut self, delta_time: f32, origin: Vec3) -> Vec<GpuParticle> {
-        let mut tmp = ParticleBuffer::with_capacity(self.max_particles as usize);
-        // Mirror current alive budget into temp capacity limit via max_particles.
-        let before = self.alive;
+        let owed = self.accumulator + (self.spawn_rate * delta_time.max(0.0));
+        let cap = (owed.ceil() as usize)
+            .min(self.max_particles as usize)
+            .max(1);
+        let mut tmp = ParticleBuffer::with_capacity(cap);
         self.emit_into(&mut tmp, delta_time, origin, Vec3::Y);
-        // `emit_into` increments alive; for the Vec API we keep that accounting.
-        let _ = before;
         tmp.as_slice().to_vec()
     }
 
@@ -370,9 +397,15 @@ pub struct ParticleSystem {
     /// Next owner id to hand out in `spawn_from_emitter` (ids start at 1;
     /// 0 = unassigned, `u32::MAX` = unowned).
     next_owner: u32,
+    /// Owners with a live emitter that may still spawn (VFX-04): deaths are
+    /// only credited to owners in this set, so a forgotten emitter's pending
+    /// entry cannot leak or resurrect.
+    live_owners: HashSet<u32>,
     /// Deaths per owner collected by `tick`, credited to the emitter's
     /// `alive` budget at its next spawn (FX-1) — emitters live outside the
-    /// system, so the credit cannot be applied at compaction time.
+    /// system, so the credit cannot be applied at compaction time. Entries
+    /// for emitters that are never spawned again stay until
+    /// [`Self::forget_emitter`] drops them.
     died_pending: HashMap<u32, u32>,
 }
 
@@ -383,6 +416,7 @@ impl ParticleSystem {
             buffer: ParticleBuffer::with_capacity(capacity),
             gravity: Vec3::new(0.0, -9.8, 0.0),
             next_owner: 0,
+            live_owners: HashSet::new(),
             died_pending: HashMap::new(),
         }
     }
@@ -398,6 +432,10 @@ impl ParticleSystem {
     }
 
     /// The shared particle buffer, mutable.
+    ///
+    /// Direct buffer edits (push/clear) bypass emitter accounting: deaths
+    /// credit budgets only through [`Self::tick`]/[`Self::clear`]. Prefer
+    /// those for emitter-owned particles.
     pub fn buffer_mut(&mut self) -> &mut ParticleBuffer {
         &mut self.buffer
     }
@@ -419,6 +457,7 @@ impl ParticleSystem {
             self.next_owner = self.next_owner.wrapping_add(1).max(1);
             emitter.owner_id = self.next_owner;
         }
+        self.live_owners.insert(emitter.owner_id);
         if let Some(died) = self.died_pending.remove(&emitter.owner_id) {
             emitter.retire(died);
         }
@@ -436,10 +475,39 @@ impl ParticleSystem {
     /// Deaths are credited per owner and applied to each emitter's budget at
     /// its next [`Self::spawn_from_emitter`] call (FX-1).
     pub fn tick(&mut self, delta_time: f32) {
-        for (owner, died) in self.buffer.tick_counting(delta_time, self.gravity) {
-            if owner != UNOWNED_OWNER {
+        let deaths = self.buffer.tick_counting(delta_time, self.gravity);
+        self.credit_deaths(deaths);
+    }
+
+    /// Credits per-owner death counts to `died_pending`, but only for owners
+    /// with a live emitter (VFX-04): deaths of forgotten emitters' leftover
+    /// particles are dropped instead of recreating a pending entry forever.
+    fn credit_deaths(&mut self, deaths: Vec<(u32, u32)>) {
+        for (owner, died) in deaths {
+            if owner != UNOWNED_OWNER && self.live_owners.contains(&owner) {
                 *self.died_pending.entry(owner).or_insert(0) += died;
             }
+        }
+    }
+
+    /// Kills every particle and credits the deaths to emitter budgets, so an
+    /// emitter blocked at its limit can spawn again after a clear (VFX-01).
+    /// (Clearing through [`Self::buffer_mut`] bypasses the credit.)
+    pub fn clear(&mut self) {
+        let deaths = self.buffer.clear_counting();
+        self.credit_deaths(deaths);
+    }
+
+    /// Drops all bookkeeping for a discarded emitter: its pending death
+    /// credit and live-owner registration. The emitter's budget counter is
+    /// reset — reuse after forgetting starts from a clean slate, and its
+    /// still-buffered particles become unowned for accounting purposes.
+    pub fn forget_emitter(&mut self, emitter: &mut ParticleEmitter) {
+        if emitter.owner_id != 0 {
+            self.died_pending.remove(&emitter.owner_id);
+            self.live_owners.remove(&emitter.owner_id);
+            emitter.owner_id = 0;
+            emitter.alive = 0;
         }
     }
 
