@@ -255,3 +255,62 @@ fn many_entities_converge_despite_snapshot_budget() {
         );
     }
 }
+
+#[test]
+fn snapshot_before_spawn_is_not_acked_and_retry_is_applied() {
+    use redox_net::{
+        AckTickMsg, Channel, Replicated, ReplicationRegistry, SnapshotDelta, SpawnMsg, decode,
+        encode, encode_snapshot_delta,
+    };
+
+    let wire = LoopbackWire::new(LoopbackConditions::default());
+    let id = ClientId(1);
+    let mut server = NetServer::new(wire.server());
+    let mut client_world = World::new();
+    client_world.insert_resource(NetClient::new(wire.client(id)));
+    client_world.insert_resource(ReplicationTypes::new());
+
+    let mut exchange = |server: &mut NetServer<LoopbackTransport>| {
+        for _ in 0..4 {
+            server.poll(TICK);
+            client_world
+                .get_resource_mut::<NetClient<LoopbackTransport>>()
+                .unwrap()
+                .poll(TICK);
+            replication_receive_system::<LoopbackTransport>(&mut client_world);
+        }
+        remote_x(&client_world)
+    };
+    exchange(&mut server);
+
+    let mut codecs = ReplicationRegistry::new();
+    codecs.register::<Transform>().unwrap();
+    let component = |x| {
+        codecs
+            .encode_component(Transform::TYPE_ID, &transform(x))
+            .unwrap()
+    };
+    let snapshot = |tick| {
+        encode_snapshot_delta(&SnapshotDelta {
+            tick,
+            changes: vec![(NetId(7), Transform::TYPE_ID, component(2.0))],
+        })
+    };
+
+    server.send(id, Channel::Snapshots, &snapshot(10)).unwrap();
+    assert_eq!(exchange(&mut server), None);
+    assert!(server.recv(id, Channel::Reliable).is_none());
+
+    let spawn = encode(&SpawnMsg {
+        net_id: 7,
+        components: vec![(Transform::TYPE_ID, component(1.0))],
+    })
+    .unwrap();
+    server.send(id, Channel::Reliable, &spawn).unwrap();
+    assert!((exchange(&mut server).unwrap() - 1.0).abs() < 0.01);
+
+    server.send(id, Channel::Snapshots, &snapshot(11)).unwrap();
+    assert!((exchange(&mut server).unwrap() - 2.0).abs() < 0.01);
+    let ack = server.recv(id, Channel::Reliable).unwrap();
+    assert_eq!(decode::<AckTickMsg>(&ack).unwrap().tick, 11);
+}

@@ -255,7 +255,9 @@ pub fn replication_send_system<T: Transport + Send + Sync + 'static>(world: &mut
             }
             *known_c = current_nets.clone();
         }
-        state.last_sent.retain(|net_id, _| current_nets.contains(net_id));
+        state
+            .last_sent
+            .retain(|net_id, _| current_nets.contains(net_id));
 
         // Per-client deltas against the acked baseline, oldest-sent first within budget.
         for client in server.client_ids() {
@@ -389,10 +391,17 @@ pub fn replication_receive_system<T: Transport + Send + Sync + 'static>(world: &
     while let Some((tick, payload)) = client.recv_snapshot() {
         match decode_snapshot_delta(&payload) {
             Ok(delta) => {
+                // Reliable lifecycle messages can arrive after this snapshot.
+                // Keep the old baseline so the server retries the missed state.
+                if delta
+                    .changes
+                    .iter()
+                    .any(|(net_id, _, _)| !state.by_net.contains_key(&net_id.0))
+                {
+                    continue;
+                }
                 for (net_id, type_id, bytes) in &delta.changes {
-                    let Some(&entity) = state.by_net.get(&net_id.0) else {
-                        continue;
-                    };
+                    let entity = state.by_net[&net_id.0];
                     apply_components(
                         world,
                         &types,
