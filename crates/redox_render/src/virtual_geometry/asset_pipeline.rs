@@ -3,8 +3,10 @@
 //!
 //! ## Algorithm (per LOD level `L` from [`LodChainConfig`])
 //!
-//! 1. **Simplify** — [`meshopt::simplify()`](meshopt::simplify()) (quadric-error decimation) reduces
-//!    the triangle count towards `triangle_fraction × source_triangles`.
+//! 1. **Simplify** — [`meshopt::simplify_with_attributes_and_locks()`] (quadric-error
+//!    decimation aware of normals, UVs and tangents, F9-10) reduces the triangle count
+//!    towards `triangle_fraction × source_triangles`, so collapses across UV/normal seams
+//!    are penalised instead of free.
 //!    Each level is simplified from the previous one so the LOD chain stays
 //!    topologically consistent. The result is watertight — unlike triangle
 //!    subsampling, no holes are ever produced. Vertices never move; only the
@@ -23,8 +25,8 @@
 //! only meshlets of that level.
 
 use meshopt::{
-    SimplifyOptions, VertexDataAdapter, build_meshlets, compute_meshlet_bounds, simplify,
-    simplify_scale,
+    SimplifyOptions, VertexDataAdapter, build_meshlets, compute_meshlet_bounds, simplify_scale,
+    simplify_with_attributes_and_locks,
 };
 
 use super::lod::LodChainConfig;
@@ -49,6 +51,22 @@ pub(super) fn position_adapter(verts: &[Vertex]) -> VertexDataAdapter<'_> {
         std::mem::offset_of!(Vertex, position),
     )
     .expect("vertex slice is evenly divisible by the vertex stride")
+}
+
+/// Per-vertex attributes fed to the attribute-aware simplifier (F9-10): normal, uv, uv2
+/// and tangent interleaved per vertex, with their meshopt weights and byte stride.
+/// Shared with the DAG builder, where canonical welded ids index representative vertices.
+pub(super) fn simplification_attributes(verts: &[Vertex]) -> (Vec<f32>, Vec<f32>, usize) {
+    const WEIGHTS: [f32; 10] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5];
+    let mut attributes = Vec::with_capacity(verts.len() * WEIGHTS.len());
+    for v in verts {
+        attributes.extend_from_slice(&v.normal);
+        attributes.extend_from_slice(&v.uv);
+        attributes.extend_from_slice(&v.uv2);
+        attributes.extend_from_slice(&v.tangent);
+    }
+    let stride = WEIGHTS.len() * std::mem::size_of::<f32>();
+    (attributes, WEIGHTS.to_vec(), stride)
 }
 
 // ── Simplification ───────────────────────────────────────────────────────────
@@ -79,10 +97,17 @@ fn simplify_level(
 
     // LockBorder pins topological border vertices so open meshes (terrain
     // chunks, patches) keep a stable silhouette across LODs; it is a no-op
-    // for closed meshes.
-    let simplified = simplify(
+    // for closed meshes. Normals/UVs/tangents join the quadric (F9-10), so
+    // collapses across attribute seams cost more than flat-area collapses.
+    let (attributes, weights, stride) = simplification_attributes(verts);
+    let locks = vec![false; verts.len()];
+    let simplified = simplify_with_attributes_and_locks(
         indices,
         &adapter,
+        &attributes,
+        &weights,
+        stride,
+        &locks,
         target_count,
         error_bound,
         SimplifyOptions::LockBorder,
@@ -523,5 +548,89 @@ mod tests {
         assert_eq!(per_level[0].1, src_tris);
         assert!(asset.meshlets.iter().all(|m| m.lod_error == 0.0));
         assert!(asset.meshlets.iter().all(|m| m.material_index == 3));
+    }
+
+    #[test]
+    fn simplification_attributes_pack_normal_uv_uv2_tangent() {
+        let v = Vertex {
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.25, 0.75],
+            uv2: [0.5, 0.5],
+            tangent: [1.0, 0.0, 0.0],
+            ..vertex([0.0; 3], [0.0; 3])
+        };
+        let (attributes, weights, stride) = simplification_attributes(&[v]);
+        assert_eq!(
+            attributes,
+            vec![0.0, 1.0, 0.0, 0.25, 0.75, 0.5, 0.5, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(weights.len(), 10);
+        assert_eq!(stride, 10 * std::mem::size_of::<f32>());
+    }
+
+    /// Two coplanar sheets sharing a position seam: duplicated seam vertices with UVs
+    /// offset by half an atlas (F9-10 regression fixture).
+    fn uv_seam_mesh() -> (Mesh, Vec<u32>, Vec<u32>) {
+        let mut verts: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut seam_sets = Vec::new();
+        for sheet in 0..2u32 {
+            let base = verts.len() as u32;
+            let x0 = sheet * 4;
+            let uv_offset = sheet as f32 * 0.5;
+            let mut seam = Vec::new();
+            for row in 0..3u32 {
+                for col in 0..=4u32 {
+                    let x = x0 + col;
+                    let id = verts.len() as u32;
+                    if col == 0 && sheet == 1 {
+                        seam.push(id);
+                    }
+                    if col == 4 && sheet == 0 {
+                        seam.push(id);
+                    }
+                    verts.push(Vertex {
+                        uv: [uv_offset + col as f32 / 8.0, row as f32 / 2.0],
+                        ..vertex([x as f32, 0.0, row as f32], [0.0, 1.0, 0.0])
+                    });
+                }
+            }
+            for row in 0..2u32 {
+                for col in 0..4u32 {
+                    let a = base + row * 5 + col;
+                    let b = a + 1;
+                    let c = a + 5;
+                    let d = c + 1;
+                    indices.extend([a, b, d, a, d, c]);
+                }
+            }
+            seam_sets.push(seam);
+        }
+        (
+            Mesh::new(verts, indices),
+            seam_sets[0].clone(),
+            seam_sets[1].clone(),
+        )
+    }
+
+    #[test]
+    fn simplification_keeps_both_sides_of_a_uv_seam() {
+        let (mesh, left_seam, right_seam) = uv_seam_mesh();
+        let tris = mesh.indices.len() / 3;
+        let (simplified, _error) = simplify_level(&mesh.vertices, &mesh.indices, tris / 2, 0.05);
+        assert!(simplified.len() / 3 < tris, "decimation happened");
+        assert!(
+            left_seam.iter().any(|id| simplified.contains(id)),
+            "left seam vertices survive: {left_seam:?}"
+        );
+        assert!(
+            right_seam.iter().any(|id| simplified.contains(id)),
+            "right seam vertices survive: {right_seam:?}"
+        );
+
+        // The full pipeline keeps the asset invariants on the seam mesh too.
+        let asset = build_vg_asset(&mesh, &LodChainConfig::default(), 0);
+        let per_level = check_asset(&asset, 3);
+        assert!(per_level[1].1 < per_level[0].1, "LOD 1 shrinks");
     }
 }

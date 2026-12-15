@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 
 use meshopt::{
-    SimplifyOptions, VertexDataAdapter, build_meshlets, compute_meshlet_bounds, simplify,
-    simplify_scale,
+    SimplifyOptions, VertexDataAdapter, build_meshlets, compute_meshlet_bounds, simplify_scale,
+    simplify_with_attributes_and_locks,
 };
 
 use super::group::{adjacency, group_clusters};
 use super::{ClusterDag, DagCluster, DagError, DagParams, dist, validate};
 use crate::mesh::Vertex;
-use crate::virtual_geometry::asset_pipeline::position_adapter;
+use crate::virtual_geometry::asset_pipeline::{position_adapter, simplification_attributes};
 use crate::virtual_geometry::meshlet::{MAX_TRIANGLES_PER_MESHLET, MAX_VERTICES_PER_MESHLET};
 
 /// `group` value of leaves.
@@ -174,6 +174,10 @@ impl DagBuilder {
     fn simplify_group(
         &self,
         adapter: &VertexDataAdapter<'_>,
+        attributes: &[f32],
+        weights: &[f32],
+        stride: usize,
+        locks: &[bool],
         members: &[u32],
         ratio: f32,
     ) -> Option<(Vec<u32>, f32)> {
@@ -183,9 +187,15 @@ impl DagBuilder {
         }
         let target = (((flat.len() as f32) * ratio) as usize / 3 * 3).max(3);
         let mut err = 0.0f32;
-        let raw = simplify(
+        // Attribute-aware (F9-10): canonical ids index representative vertices, whose
+        // normals/UVs/tangents feed the quadric alongside positions.
+        let raw = simplify_with_attributes_and_locks(
             &flat,
             adapter,
+            attributes,
+            weights,
+            stride,
+            locks,
             target,
             GROUP_TARGET_ERROR,
             SimplifyOptions::LockBorder,
@@ -252,6 +262,8 @@ pub fn build_cluster_dag(
     }
 
     let adapter = position_adapter(vertices);
+    let (attributes, weights, stride) = simplification_attributes(vertices);
+    let locks = vec![false; vertices.len()];
     let mut b = DagBuilder {
         weld,
         clusters: Vec::new(),
@@ -268,9 +280,15 @@ pub fn build_cluster_dag(
         let mut next = Vec::new();
         for local in groups {
             let members: Vec<u32> = local.iter().map(|&i| cur[i as usize]).collect();
-            let Some((simplified, error)) =
-                b.simplify_group(&adapter, &members, params.target_ratio)
-            else {
+            let Some((simplified, error)) = b.simplify_group(
+                &adapter,
+                &attributes,
+                &weights,
+                stride,
+                &locks,
+                &members,
+                params.target_ratio,
+            ) else {
                 continue; // stuck: members stay roots
             };
             let sphere = b.enclosing_sphere(&members);
