@@ -1,5 +1,9 @@
 //! Localisation tables: `key = value` text files per language, a fallback language, `{name}`
 //! arguments and plural forms (Russian has three rules, most others two).
+//!
+//! Lookup walks a **fallback chain**: the current language, its base language (so
+//! `en-US` resolves through an `en` table), the configured fallback, then the
+//! fallback's base. Region codes therefore work with base-language tables only.
 
 use std::collections::HashMap;
 
@@ -44,9 +48,10 @@ impl Localization {
         Ok(count)
     }
 
-    /// Switches language; `false` (and no change) when it has no table.
+    /// Switches language; `false` (and no change) when neither the language nor its base
+    /// language (`en-US` -&gt; `en`) has a table.
     pub fn set_language(&mut self, language: &str) -> bool {
-        if self.tables.contains_key(language) {
+        if self.tables.contains_key(language) || self.tables.contains_key(base_language(language)) {
             self.current = language.into();
             true
         } else {
@@ -66,9 +71,26 @@ impl Localization {
         names
     }
 
-    /// The translation, from the current language and then the fallback.
+    /// The fallback chain for lookups: current, its base language, the fallback, its base.
+    fn chain(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![self.current.as_str()];
+        let base = base_language(&self.current);
+        if base != self.current {
+            out.push(base);
+        }
+        if !out.contains(&self.fallback.as_str()) {
+            out.push(self.fallback.as_str());
+        }
+        let fallback_base = base_language(&self.fallback);
+        if !out.contains(&fallback_base) {
+            out.push(fallback_base);
+        }
+        out
+    }
+
+    /// The translation, walking the [fallback chain](Self::chain).
     pub fn get(&self, key: &str) -> Option<&str> {
-        [&self.current, &self.fallback]
+        self.chain()
             .into_iter()
             .find_map(|lang| self.tables.get(lang)?.get(key))
             .map(String::as_str)
@@ -100,9 +122,17 @@ impl Localization {
     }
 }
 
+/// Language code without a region suffix: `en-US` -&gt; `en`, `ru` -&gt; `ru`.
+fn base_language(code: &str) -> &str {
+    match code.find('-') {
+        Some(at) => &code[..at],
+        None => code,
+    }
+}
+
 fn plural_category(language: &str, n: i64) -> &'static str {
     let n = n.abs();
-    match language {
+    match base_language(language) {
         "ru" | "uk" | "be" => match (n % 10, n % 100) {
             (1, r) if r != 11 => "one",
             (2..=4, r) if !(12..=14).contains(&r) => "few",
@@ -176,6 +206,33 @@ mod tests {
         assert_eq!(loc.plural("items", 1, &[]), "1 item");
         assert_eq!(loc.plural("items", 0, &[]), "0 items");
         assert_eq!(loc.plural("items", 7, &[]), "7 items");
+    }
+
+    #[test]
+    fn region_codes_resolve_through_the_base_language_chain() {
+        let mut loc = loc();
+        assert!(loc.set_language("en-US"), "base table en exists");
+        assert_eq!(loc.language(), "en-US");
+        assert_eq!(loc.format("menu.play", &[]), "Play");
+
+        assert!(loc.set_language("ru-RU"), "base table ru exists");
+        assert_eq!(loc.format("menu.play", &[]), "Играть");
+        assert_eq!(
+            loc.format("only.en", &[]),
+            "Only English",
+            "ru-RU -> ru -> en(fallback)"
+        );
+        assert_eq!(
+            loc.plural("items", 2, &[]),
+            "2 предмета",
+            "plural rules follow the base language"
+        );
+
+        assert!(
+            !loc.set_language("de-DE"),
+            "no de table and no de base table"
+        );
+        assert_eq!(loc.language(), "ru-RU", "unchanged on failure");
     }
 
     #[test]

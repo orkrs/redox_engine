@@ -42,6 +42,8 @@ jobs:
         run: python scripts/check_file_sizes.py
       - name: docs/CRATES.md up to date
         run: python scripts/gen_crates_doc.py --check
+      - name: localization dictionaries consistent
+        run: python scripts/check_localization.py
 
   # Linux build and test, added beside the Windows jobs. It does not replace them.
   # No Vulkan driver is installed, and VK_DRIVER_FILES names a missing ICD so
