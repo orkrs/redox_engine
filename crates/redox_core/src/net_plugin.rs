@@ -74,25 +74,46 @@ fn install(world: &mut World, mode: NetMode) {
     }
 }
 
+fn transport_secret() -> Option<[u8; 32]> {
+    std::env::var("REDOX_NET_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| redox_net::secret_from_password(&value))
+}
+
 fn start_server(world: &mut World, bind: SocketAddr) -> io::Result<()> {
-    let transport = UdpTransport::server(bind)?;
+    let transport = match transport_secret() {
+        Some(secret) => UdpTransport::server_with_secret(bind, secret)?,
+        None => UdpTransport::server(bind)?,
+    };
     log::info!("server listening on {}", transport.local_addr()?);
     world.insert_resource(NetServer::new(transport));
     Ok(())
 }
 
 fn start_client(world: &mut World, server: SocketAddr) -> io::Result<()> {
-    let transport = UdpTransport::client(server)?;
+    let transport = match transport_secret() {
+        Some(secret) => UdpTransport::client_with_secret(server, secret)?,
+        None => UdpTransport::client(server)?,
+    };
     world.insert_resource(NetClient::new(transport));
     Ok(())
 }
 
 fn start_listen_server(world: &mut World, bind: SocketAddr) -> io::Result<()> {
-    let transport = UdpTransport::server(bind)?;
+    let secret = transport_secret();
+    let transport = match secret {
+        Some(secret) => UdpTransport::server_with_secret(bind, secret)?,
+        None => UdpTransport::server(bind)?,
+    };
     let port = transport.local_addr()?.port();
     world.insert_resource(NetServer::new(transport));
     let local = SocketAddr::from(([127, 0, 0, 1], port));
-    world.insert_resource(NetClient::new(UdpTransport::client(local)?));
+    let client_transport = match secret {
+        Some(secret) => UdpTransport::client_with_secret(local, secret)?,
+        None => UdpTransport::client(local)?,
+    };
+    world.insert_resource(NetClient::new(client_transport));
     Ok(())
 }
 

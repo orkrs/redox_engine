@@ -469,36 +469,9 @@ impl PakReader {
             let hash = u64::from_le_bytes(take(&mut pos, 8)?.try_into().expect("8 bytes"));
             let raw_size = u64::from_le_bytes(take(&mut pos, 8)?.try_into().expect("8 bytes"));
             let codec = take(&mut pos, 1)?[0];
-            match codec {
-                CODEC_STORED if raw_size != size => return corrupt("stored entry size mismatch"),
-                CODEC_STORED => {}
-                CODEC_LZ4 if raw_size > size.saturating_mul(MAX_LZ4_RATIO) => {
-                    return corrupt("implausible uncompressed size");
-                }
-                CODEC_LZ4 => {}
-                CODEC_ZSTD if raw_size > size.saturating_mul(MAX_ZSTD_RATIO) => {
-                    return corrupt("implausible uncompressed size");
-                }
-                CODEC_ZSTD => {}
-                _ => return corrupt("unknown codec"),
-            }
-            if !is_valid_entry_name(&name) {
-                return Err(PakError::InvalidName(name));
-            }
-            let end = offset.checked_add(size);
-            if offset < HEADER_LEN || end.is_none_or(|e| e > index_offset) {
-                return corrupt("entry data out of range");
-            }
-            entries.insert(
-                name,
-                Entry {
-                    offset,
-                    size,
-                    hash,
-                    raw_size,
-                    codec,
-                },
-            );
+            let (name, entry) =
+                checked_entry(name, offset, size, hash, raw_size, codec, index_offset)?;
+            entries.insert(name, entry);
         }
         Ok(Self {
             file: Mutex::new(file),
