@@ -76,6 +76,8 @@ pub struct NodeCanvas {
     pub inertializer: Inertializer,
     /// Last entity whose StateTree was loaded into the canvas (avoids resetting node positions).
     pub synced_agent: Option<Entity>,
+    /// Whether the shown StateTree graph is the built-in demo, not a selected agent's tree.
+    pub demo_preview: bool,
 }
 
 impl Default for NodeCanvas {
@@ -92,6 +94,7 @@ impl Default for NodeCanvas {
             blend_weight: 0.35,
             inertializer: Inertializer::new(0.15),
             synced_agent: None,
+            demo_preview: false,
         };
         s.load_patrol_chase();
         s
@@ -105,12 +108,14 @@ impl NodeCanvas {
         self.graph_from_state_tree(&tree);
         self.active_id = Some(tree.active_id() as usize);
         self.mode = GraphMode::StateTree;
+        self.demo_preview = true;
     }
 
     /// Highlights the node of the state `agent` is in.
     pub fn sync_from_agent(&mut self, agent: &StateTreeComponent) {
         self.graph_from_state_tree(&agent.tree);
         self.active_id = Some(agent.tree.active_id() as usize);
+        self.demo_preview = false;
     }
 
     /// Rebuild graph topology when the source entity changes; otherwise only refresh active state.
@@ -404,7 +409,7 @@ impl NodeCanvas {
         &mut self,
         ui: &mut egui::Ui,
         agent_entity: Option<Entity>,
-        agent: Option<&mut StateTreeComponent>,
+        mut agent: Option<&mut StateTreeComponent>,
         attributes: Option<&AttributeSet>,
         skinned_time: Option<&mut f32>,
         dt: f32,
@@ -449,12 +454,14 @@ impl NodeCanvas {
                         if let Some(e) = agent_entity {
                             ui.label(format!("#{}", e.id()));
                         }
+                    } else if self.demo_preview {
+                        ui.label("(no agent selected — showing the built-in demo tree)");
                     } else {
-                        ui.label("(no agent — select entity with StateTree or spawn demo)");
+                        ui.label("(no agent selected)");
                     }
                 });
                 if do_tick {
-                    if let Some(a) = agent {
+                    if let Some(a) = agent.as_deref_mut() {
                         a.tick_with_distance(self.distance_preview, dt.max(1.0 / 60.0));
                         self.sync_from_agent(a);
                         self.synced_agent = agent_entity;
@@ -470,6 +477,9 @@ impl NodeCanvas {
                         attrs.stamina.current,
                         attrs.stamina.max
                     ));
+                }
+                if let Some(a) = agent.as_deref() {
+                    ui.label(blackboard_lines(&a.ctx).join("\n"));
                 }
             }
             GraphMode::AnimGraph => {
@@ -657,10 +667,29 @@ fn cond_label(c: &TransitionCondition) -> String {
         TransitionCondition::FlagClear(n) => format!("!{n}"),
         TransitionCondition::FloatAtLeast(n, v) => format!("{n}≥{v}"),
         TransitionCondition::FloatAtMost(n, v) => format!("{n}≤{v}"),
-        TransitionCondition::And(_, _) => "and".into(),
-        TransitionCondition::Or(_, _) => "or".into(),
-        TransitionCondition::Not(_) => "not".into(),
+        TransitionCondition::And(a, b) => format!("{} ∧ {}", cond_label(a), cond_label(b)),
+        TransitionCondition::Or(a, b) => format!("{} ∨ {}", cond_label(a), cond_label(b)),
+        TransitionCondition::Not(inner) => format!("¬{}", cond_label(inner)),
     }
+}
+
+/// One readout line per blackboard entry of an agent, sorted by name for stable display.
+fn blackboard_lines(ctx: &redox_gameplay::StateTreeContext) -> Vec<String> {
+    let mut lines = vec![
+        format!("distance_to_target = {:.2}", ctx.distance_to_target),
+        format!("elapsed_in_state = {:.2}s", ctx.elapsed_in_state),
+    ];
+    let mut flags: Vec<_> = ctx.flags.iter().collect();
+    flags.sort_by_key(|(name, _)| *name);
+    lines.extend(flags.iter().map(|(name, v)| format!("flag {name} = {v}")));
+    let mut floats: Vec<_> = ctx.floats.iter().collect();
+    floats.sort_by_key(|(name, _)| *name);
+    lines.extend(
+        floats
+            .iter()
+            .map(|(name, v)| format!("float {name} = {v:.2}")),
+    );
+    lines
 }
 
 #[cfg(test)]
@@ -745,6 +774,102 @@ mod tests {
         assert!(
             shapes_with_preview >= bones * 2,
             "only {shapes_with_preview} shapes drawn"
+        );
+    }
+
+    #[test]
+    fn cond_labels_nest_recursively() {
+        use TransitionCondition::*;
+        assert_eq!(
+            cond_label(&And(
+                Box::new(TargetCloserThan(5.0)),
+                Box::new(Not(Box::new(FlagSet("dead"))))
+            )),
+            "dist≤5 ∧ ¬flag:dead"
+        );
+        assert_eq!(
+            cond_label(&Or(
+                Box::new(FloatAtLeast("hp", 0.5)),
+                Box::new(FlagClear("x"))
+            )),
+            "hp≥0.5 ∨ !x"
+        );
+        assert_eq!(
+            cond_label(&Not(Box::new(And(
+                Box::new(Always),
+                Box::new(ElapsedGreaterThan(2.0))
+            )))),
+            "¬always ∧ t≥2"
+        );
+    }
+
+    #[test]
+    fn blackboard_lines_are_complete_and_sorted() {
+        let mut ctx = redox_gameplay::StateTreeContext::new();
+        ctx.distance_to_target = 3.25;
+        ctx.elapsed_in_state = 1.5;
+        ctx.set_flag("alert", true);
+        ctx.set_flag("dead", false);
+        ctx.set_float("hp", 0.75);
+        ctx.set_float("aggro", 2.0);
+        assert_eq!(
+            blackboard_lines(&ctx),
+            [
+                "distance_to_target = 3.25",
+                "elapsed_in_state = 1.50s",
+                "flag alert = true",
+                "flag dead = false",
+                "float aggro = 2.00",
+                "float hp = 0.75",
+            ]
+        );
+    }
+
+    #[test]
+    fn demo_preview_tracks_whether_the_graph_is_the_builtin_tree() {
+        let mut canvas = NodeCanvas::default();
+        assert!(canvas.demo_preview, "default canvas shows the demo tree");
+        assert_eq!(canvas.mode, GraphMode::StateTree);
+
+        let agent = StateTreeComponent::patrol_chase();
+        canvas.sync_from_agent(&agent);
+        assert!(!canvas.demo_preview, "a real agent's tree is not the demo");
+        assert_eq!(canvas.active_id, Some(agent.tree.active_id() as usize));
+
+        canvas.load_patrol_chase();
+        assert!(canvas.demo_preview);
+    }
+
+    /// The StateTree tab (no agent, then a real agent with blackboard entries) lays
+    /// out and draws headless without panicking.
+    #[test]
+    fn state_tree_ui_draws_headless_with_and_without_agent() {
+        let mut canvas = NodeCanvas::default();
+        let mut agent = StateTreeComponent::patrol_chase();
+        agent.ctx.set_flag("alert", true);
+        agent.ctx.set_float("hp", 0.5);
+        let mut world = redox_ecs::World::new();
+        let entity = world.spawn();
+        let ctx = egui::Context::default();
+        for with_agent in [false, true] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    canvas.show(
+                        ui,
+                        with_agent.then_some(entity),
+                        with_agent.then_some(&mut agent),
+                        None,
+                        None,
+                        1.0 / 60.0,
+                    );
+                });
+            });
+            assert!(!output.shapes.is_empty(), "with_agent={with_agent}");
+            output.textures_delta.clear();
+        }
+        assert!(
+            !canvas.demo_preview,
+            "syncing a real agent clears the demo flag"
         );
     }
 }
