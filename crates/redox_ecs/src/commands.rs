@@ -31,6 +31,11 @@ impl CommandQueue {
         self.ops.len()
     }
 
+    /// Capacity of the ops buffer in bytes (retention accounting, F12-06).
+    pub fn byte_capacity(&self) -> usize {
+        self.ops.capacity() * std::mem::size_of::<Command>()
+    }
+
     /// `true` when nothing is pending.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()

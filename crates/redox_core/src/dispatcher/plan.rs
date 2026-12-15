@@ -84,31 +84,65 @@ pub fn resolve_system_order(orders: &[SystemOrder]) -> Result<Vec<usize>, OrderC
 }
 
 /// Returns true when two parallel systems may run concurrently.
+/// Access lists are tiny (declared resource types), so plain slice scans
+/// beat building hash sets (F12-06).
 pub fn access_compatible(a: &SystemMeta, b: &SystemMeta) -> bool {
-    let a_writes: HashSet<TypeId> = a.writes.iter().copied().collect();
-    let b_writes: HashSet<TypeId> = b.writes.iter().copied().collect();
-    if !a_writes.is_disjoint(&b_writes) {
-        return false;
+    fn disjoint(x: &[TypeId], y: &[TypeId]) -> bool {
+        x.iter().all(|t| !y.contains(t))
     }
-    // Writer vs reader conflict.
-    let a_reads: HashSet<TypeId> = a.reads.iter().copied().collect();
-    let b_reads: HashSet<TypeId> = b.reads.iter().copied().collect();
-    a_writes.is_disjoint(&b_reads) && b_writes.is_disjoint(&a_reads)
+    disjoint(&a.writes, &b.writes) && disjoint(&a.writes, &b.reads) && disjoint(&b.writes, &a.reads)
 }
 
 /// Topological layers of parallel systems within one stage (each layer runs in parallel).
 pub fn parallel_layers(metas: &[SystemMeta]) -> Vec<Vec<usize>> {
-    let n = metas.len();
-    if n == 0 {
-        return Vec::new();
-    }
+    let mut out = Vec::new();
+    parallel_layers_into_with(
+        metas.len(),
+        |i| &metas[i],
+        &mut out,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut VecDeque::new(),
+    );
+    out
+}
 
-    let mut indegree = vec![0usize; n];
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+/// [`parallel_layers`] into caller-owned scratch buffers (F12-06): the outer
+/// and inner layer vecs, indegree/edges and the ready queue are all reused
+/// across calls, so steady-state flushes allocate nothing. `meta_at` maps a
+/// batch position to its metadata (borrowed, never cloned).
+pub fn parallel_layers_into_with<'m, F>(
+    n: usize,
+    meta_at: F,
+    out: &mut Vec<Vec<usize>>,
+    indegree: &mut Vec<usize>,
+    edges: &mut Vec<Vec<usize>>,
+    ready: &mut VecDeque<usize>,
+) where
+    F: Fn(usize) -> &'m SystemMeta,
+{
+    fn take_inner(pool: &mut Vec<Vec<usize>>) -> Vec<usize> {
+        pool.pop().map_or_else(Vec::new, |mut v| {
+            v.clear();
+            v
+        })
+    }
+    if n == 0 {
+        out.clear();
+        return;
+    }
+    let mut layer_pool = std::mem::take(out);
+    let mut edge_pool = std::mem::take(edges);
+    indegree.clear();
+    indegree.resize(n, 0);
+    edges.clear();
+    for _ in 0..n {
+        edges.push(take_inner(&mut edge_pool));
+    }
 
     for i in 0..n {
         for j in (i + 1)..n {
-            if !access_compatible(&metas[i], &metas[j]) {
+            if !access_compatible(meta_at(i), meta_at(j)) {
                 // i must finish before j when they conflict (stable registration order).
                 edges[i].push(j);
                 indegree[j] += 1;
@@ -116,12 +150,12 @@ pub fn parallel_layers(metas: &[SystemMeta]) -> Vec<Vec<usize>> {
         }
     }
 
-    let mut layers = Vec::new();
-    let mut ready: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    ready.clear();
+    ready.extend((0..n).filter(|&i| indegree[i] == 0));
     let mut processed = 0usize;
 
     while !ready.is_empty() {
-        let mut layer = Vec::new();
+        let mut layer = take_inner(&mut layer_pool);
         let batch_len = ready.len();
         for _ in 0..batch_len {
             let idx = ready.pop_front().expect("ready queue");
@@ -134,15 +168,20 @@ pub fn parallel_layers(metas: &[SystemMeta]) -> Vec<Vec<usize>> {
                 }
             }
         }
-        layers.push(layer);
+        out.push(layer);
     }
 
     if processed != n {
         // Cycle or unresolved conflict — fall back to sequential layers of size 1.
-        return (0..n).map(|i| vec![i]).collect();
+        out.clear();
+        for i in 0..n {
+            let mut single = take_inner(&mut layer_pool);
+            single.push(i);
+            out.push(single);
+        }
     }
-
-    layers
+    // Leftover pooled inner vecs drop here; `out` (and `edges`) carry the
+    // reusable capacity into the next call.
 }
 
 #[cfg(test)]

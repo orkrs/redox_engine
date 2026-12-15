@@ -14,6 +14,8 @@ mimalloc-global = ["dep:mimalloc"]
 shader-hot-reload = ["redox_render/shader-hot-reload"]
 # Tracy CPU+GPU zones via the redox_profile shim (ADR 0021).
 tracy = ["redox_profile/tracy", "redox_render/tracy"]
+# Counting global allocator + per-frame allocation report (F12-06).
+alloc-count = []
 
 [dependencies]
 mimalloc = { workspace = true, optional = true }

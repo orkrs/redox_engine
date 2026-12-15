@@ -37,6 +37,8 @@ pub mod prefab;
 pub mod query;
 /// Side-storage relations between entities (F4-08).
 pub mod relations;
+/// Scratch buffers for hot paths: stack-first spans and ceiling-bounded pools (F12-06).
+pub mod scratch;
 /// Sparse (out-of-archetype) component storage.
 pub mod sparse;
 /// The `World`: entities, components and resources.
@@ -53,6 +55,7 @@ pub use query::filter::{Added, Changed};
 pub use query::{NullFilter, With, Without};
 pub use query::{ParallelQuery, Query, QueryData, QueryFilter, ReadOnlyQueryData};
 pub use relations::{Relation, RelationDesc};
+pub use scratch::{POOL_RETURN_CEILING_BYTES, ScratchSpan, VecPool};
 pub use sparse::{Sparse, SparseSet, SparseStoreAny, SparseStores};
 pub use world::{Bundle, World};
 

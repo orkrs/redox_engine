@@ -5,7 +5,7 @@
 //! non-conflicting writers are batched and executed with `rayon`.
 
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,7 +17,9 @@ use crate::time::Time;
 /// Stage planning helpers ([`resolve_system_order`], [`parallel_layers`]).
 pub mod plan;
 
-pub use plan::{OrderCycle, access_compatible, parallel_layers, resolve_system_order};
+pub use plan::{
+    OrderCycle, access_compatible, parallel_layers, parallel_layers_into_with, resolve_system_order,
+};
 
 /// Maximum fixed steps executed per frame before the accumulator is reset.
 ///
@@ -194,6 +196,13 @@ pub struct Dispatcher<Context> {
     frame_system_timings: Vec<SystemTiming>,
     /// Per-system duration history (last 120 frames), fed only while timing is enabled.
     system_history: HashMap<(Stage, String), WindowStats>,
+    // Reused parallel-batch scratch (F12-06): capacities persist across
+    // frames so steady-state runs allocate nothing in stage scheduling.
+    batch_scratch: Vec<usize>,
+    layers_scratch: Vec<Vec<usize>>,
+    indegree_scratch: Vec<usize>,
+    edges_scratch: Vec<Vec<usize>>,
+    ready_scratch: VecDeque<usize>,
 }
 
 impl<Context> Dispatcher<Context>
@@ -214,6 +223,11 @@ where
             system_timing_enabled: false,
             frame_system_timings: Vec::new(),
             system_history: HashMap::new(),
+            batch_scratch: Vec::new(),
+            layers_scratch: Vec::new(),
+            indegree_scratch: Vec::new(),
+            edges_scratch: Vec::new(),
+            ready_scratch: VecDeque::new(),
         }
     }
 
@@ -393,6 +407,11 @@ where
         stage: Stage,
         orders: &[SystemOrder],
         timings: Option<&mut Vec<SystemTiming>>,
+        batch: &mut Vec<usize>,
+        layers: &mut Vec<Vec<usize>>,
+        indegree: &mut Vec<usize>,
+        edges: &mut Vec<Vec<usize>>,
+        ready: &mut VecDeque<usize>,
     ) {
         let mut timings = timings;
         let record = |idx: usize, start: Instant, timings: &mut Vec<SystemTiming>| {
@@ -402,14 +421,18 @@ where
                 duration_ns: start.elapsed().as_nanos() as u64,
             });
         };
-        let mut parallel_batch: Vec<(SystemMeta, usize)> = Vec::new();
+        batch.clear();
 
         for idx in 0..slots.len() {
             let is_sequential = matches!(slots[idx], SystemSlot::Sequential(_));
             if is_sequential {
-                if !parallel_batch.is_empty() {
+                if !batch.is_empty() {
                     Self::flush_parallel_batch(
-                        &mut parallel_batch,
+                        batch,
+                        layers,
+                        indegree,
+                        edges,
+                        ready,
                         slots,
                         world,
                         context,
@@ -437,13 +460,15 @@ where
                 SystemSlot::Parallel { meta, .. } if meta.parallel
             );
             if run_parallel {
-                if let SystemSlot::Parallel { meta, .. } = &slots[idx] {
-                    parallel_batch.push((meta.clone(), idx));
-                }
+                batch.push(idx);
             } else {
-                if !parallel_batch.is_empty() {
+                if !batch.is_empty() {
                     Self::flush_parallel_batch(
-                        &mut parallel_batch,
+                        batch,
+                        layers,
+                        indegree,
+                        edges,
+                        ready,
                         slots,
                         world,
                         context,
@@ -466,9 +491,13 @@ where
             }
         }
 
-        if !parallel_batch.is_empty() {
+        if !batch.is_empty() {
             Self::flush_parallel_batch(
-                &mut parallel_batch,
+                batch,
+                layers,
+                indegree,
+                edges,
+                ready,
                 slots,
                 world,
                 context,
@@ -480,7 +509,11 @@ where
     }
 
     fn flush_parallel_batch(
-        batch: &mut Vec<(SystemMeta, usize)>,
+        batch: &mut Vec<usize>,
+        layers: &mut Vec<Vec<usize>>,
+        indegree: &mut Vec<usize>,
+        edges: &mut Vec<Vec<usize>>,
+        ready: &mut VecDeque<usize>,
         slots: &[SystemSlot<Context>],
         world: &World,
         context: &Context,
@@ -489,13 +522,29 @@ where
         timings: Option<&mut Vec<SystemTiming>>,
     ) {
         let mut timings = timings;
-        let metas: Vec<SystemMeta> = batch.iter().map(|(m, _)| m.clone()).collect();
-        let indices: Vec<usize> = batch.iter().map(|(_, i)| *i).collect();
-        batch.clear();
+        // Metadata is borrowed straight from the slots — no clones (F12-06).
+        // Batch entries are parallel slots by construction; the fallback
+        // meta is never consulted for layering decisions.
+        static NO_META: SystemMeta = SystemMeta {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            parallel: false,
+        };
+        parallel_layers_into_with(
+            batch.len(),
+            |pos| match &slots[batch[pos]] {
+                SystemSlot::Parallel { meta, .. } => meta,
+                SystemSlot::Sequential(_) => &NO_META,
+            },
+            layers,
+            indegree,
+            edges,
+            ready,
+        );
 
-        for layer in parallel_layers(&metas) {
-            for &layer_pos in &layer {
-                let slot_idx = indices[layer_pos];
+        for layer in layers.iter() {
+            for &layer_pos in layer {
+                let slot_idx = batch[layer_pos];
                 let start = timings.is_some().then(Instant::now);
                 let func = match &slots[slot_idx] {
                     SystemSlot::Parallel { func, .. } => func,
@@ -515,6 +564,7 @@ where
                 }
             }
         }
+        batch.clear();
     }
 
     /// Runs all registered systems in order.
@@ -553,6 +603,11 @@ where
                             stage,
                             orders,
                             timings.as_mut().map(|slot| &mut **slot),
+                            &mut self.batch_scratch,
+                            &mut self.layers_scratch,
+                            &mut self.indegree_scratch,
+                            &mut self.edges_scratch,
+                            &mut self.ready_scratch,
                         );
                         crate::commands::flush_commands(world);
                         world
@@ -578,6 +633,11 @@ where
                         stage,
                         orders,
                         timings.as_mut().map(|slot| &mut **slot),
+                        &mut self.batch_scratch,
+                        &mut self.layers_scratch,
+                        &mut self.indegree_scratch,
+                        &mut self.edges_scratch,
+                        &mut self.ready_scratch,
                     );
                     crate::commands::flush_commands(world);
                 }

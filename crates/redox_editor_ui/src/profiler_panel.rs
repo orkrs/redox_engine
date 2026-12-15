@@ -24,6 +24,18 @@ impl ProfilerPanel {
             profiler.one_percent_low_fps(),
             profiler.point_low_fps()
         ));
+        // Per-frame allocation delta (F12-06): only meaningful with the
+        // counting allocator installed (redox_editor enables alloc-count).
+        if redox_core::alloc_count::is_enabled() {
+            let report = redox_core::alloc_count::take_frame_report();
+            ui.label(format!(
+                "alloc/frame {} · free/frame {} · +{:.1} KiB in · live {:.1} KiB",
+                report.allocs,
+                report.deallocs,
+                report.bytes_in as f64 / 1024.0,
+                report.live_bytes as f64 / 1024.0
+            ));
+        }
         if ui.button("Export frame JSON").clicked() {
             if let Ok(json) = export_profiler_frame_json(profiler, cpu, gpu) {
                 let _ = std::fs::write("profiler_frame.json", json);
