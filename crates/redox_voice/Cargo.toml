@@ -1,0 +1,17 @@
+[package]
+name = "redox_voice"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+redox_net = { path = "../redox_net" }
+serde = { workspace = true }
+thiserror = { workspace = true }

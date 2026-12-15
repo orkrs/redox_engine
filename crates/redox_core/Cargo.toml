@@ -50,6 +50,7 @@ image = { workspace = true }
 gltf = { workspace = true, features = ["KHR_texture_transform"] }
 # Для примеров: физика, UI, рандом, gameplay/VFX/scene
 redox_physics = { path = "../redox_physics" }
+redox_voice = { path = "../redox_voice" }
 redox_gameplay = { path = "../redox_gameplay" }
 redox_vfx = { path = "../redox_vfx" }
 rapier3d = { workspace = true }

@@ -4,6 +4,11 @@
 //! ten reliable messages, the server relays every message to all clients, and the run passes when
 //! every client has received all twenty. Exit code 0 means pass, 1 means fail.
 //!
+//! `net_chat --selftest-voice` (F10-04) runs a synthetic voice circle instead: client 0 encodes a
+//! sine tone to Opus frames, the server stamps the sender id and relays them (unreliable), and
+//! client 1 decodes through a jitter buffer; the run passes when the decoded audio correlates
+//! with the original. Live microphone capture is not wired yet.
+//!
 //! `net_chat --host <addr>` runs a server. `net_chat --connect <addr> [name]` runs a client. Type a
 //! line to send it; the server relays client messages to everyone, and lines typed on the server
 //! go out as `host`. Stop with Ctrl-C.
@@ -45,6 +50,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["--selftest"] => selftest(),
+        ["--selftest-voice"] => selftest_voice(),
         ["--host", addr] => parse_addr(addr).and_then(host),
         ["--connect", addr] => parse_addr(addr).and_then(|server| connect(server, "client")),
         ["--connect", addr, name] => {
@@ -62,7 +68,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: net_chat --selftest | --host <addr> | --connect <addr> [name]".to_string()
+    "usage: net_chat --selftest | --selftest-voice | --host <addr> | --connect <addr> [name]"
+        .to_string()
 }
 
 fn to_text(error: impl std::fmt::Display) -> String {
@@ -178,6 +185,135 @@ fn selftest() -> Result<(), String> {
         }
     }
     println!("selftest passed: {total} messages relayed to {CLIENT_COUNT} clients");
+    Ok(())
+}
+
+/// Stamps the sender id onto each voice frame and forwards it to everyone else.
+fn relay_voice(server: &mut NetServer<UdpTransport>) -> Result<(), String> {
+    use redox_voice::VoiceFrame;
+
+    for id in server.client_ids() {
+        while let Some(bytes) = server.recv(id, Channel::Unreliable) {
+            let Ok(mut frame) = decode::<VoiceFrame>(&bytes) else {
+                continue;
+            };
+            frame.sender = id.0;
+            let bytes = encode(&frame).map_err(to_text)?;
+            for other in server.client_ids() {
+                if other != id {
+                    server
+                        .send(other, Channel::Unreliable, &bytes)
+                        .map_err(to_text)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn selftest_voice() -> Result<(), String> {
+    use redox_voice::jitter::{JitterBuffer, Playout};
+    use redox_voice::{FRAME_SAMPLES, OpusDecoder, OpusEncoder, VoiceFrame};
+
+    let transport = UdpTransport::server(localhost_any_port()).map_err(to_text)?;
+    let addr = transport.local_addr().map_err(to_text)?;
+    let mut server = NetServer::new(transport);
+    let mut clients: Vec<NetClient<UdpTransport>> = (0..CLIENT_COUNT)
+        .map(|_| connect_client(addr))
+        .collect::<Result<_, _>>()?;
+    let mut last = Instant::now();
+    let deadline = Instant::now() + WAIT;
+    while server.client_ids().len() != CLIENT_COUNT
+        || clients
+            .iter()
+            .any(|client| client.state() != ConnectionState::Connected)
+    {
+        check_deadline(deadline, "the clients to connect")?;
+        step(&mut server, &mut clients, &mut last);
+    }
+
+    // Client 0 speaks: 50 synthetic sine frames through Opus, relayed by the server.
+    const FRAMES: usize = 50;
+    let mut encoder = OpusEncoder::new().map_err(to_text)?;
+    let mut original: Vec<i16> = Vec::new();
+    for seq in 0..FRAMES {
+        let mut pcm = vec![0i16; FRAME_SAMPLES];
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let t = (seq * FRAME_SAMPLES + i) as f32 / 48_000.0;
+            *sample = ((std::f32::consts::TAU * 440.0 * t).sin() * 16000.0) as i16;
+        }
+        original.extend_from_slice(&pcm);
+        let frame = VoiceFrame {
+            sender: 0,
+            seq: seq as u32,
+            opus: encoder.encode(&pcm).map_err(to_text)?,
+        };
+        clients[0]
+            .send(Channel::Unreliable, &encode(&frame).map_err(to_text)?)
+            .map_err(to_text)?;
+        for _ in 0..4 {
+            step(&mut server, &mut clients, &mut last);
+            relay_voice(&mut server)?;
+            step(&mut server, &mut clients, &mut last);
+        }
+    }
+
+    // Client 1 collects through its jitter buffer and decodes.
+    let mut jitter = JitterBuffer::new();
+    let mut decoder = OpusDecoder::new().map_err(to_text)?;
+    let mut decoded: Vec<i16> = Vec::new();
+    let mut packets = 0usize;
+    while decoded.len() < (FRAMES - 5) * FRAME_SAMPLES {
+        check_deadline(deadline, "voice packets at client 1")?;
+        step(&mut server, &mut clients, &mut last);
+        relay_voice(&mut server)?;
+        while let Some(bytes) = clients[1].recv(Channel::Unreliable) {
+            if let Ok(frame) = decode::<VoiceFrame>(&bytes) {
+                jitter.push(frame.seq, frame.opus);
+            }
+        }
+        while let Some(playout) = jitter.pop() {
+            match playout {
+                Playout::Packet(_, opus) => {
+                    decoded.extend(decoder.decode(&opus).map_err(to_text)?);
+                    packets += 1;
+                }
+                Playout::Plc(_) => {
+                    decoded.extend(decoder.decode_plc().map_err(to_text)?);
+                }
+            }
+        }
+    }
+
+    // Best-lag correlation against the original middle segment (codec priming shifts it).
+    let mid = FRAMES * FRAME_SAMPLES / 4;
+    let segment = &original[mid..mid + decoded.len().min(original.len() - mid)];
+    let mut best = 0.0f32;
+    for lag in -240i32..=240 {
+        let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (i, x) in segment.iter().enumerate() {
+            let j = i as i32 + lag;
+            if j < 0 || j as usize >= decoded.len() {
+                continue;
+            }
+            let y = f64::from(decoded[j as usize]);
+            dot += f64::from(*x) * y;
+            na += f64::from(*x) * f64::from(*x);
+            nb += y * y;
+        }
+        if na > 0.0 && nb > 0.0 {
+            best = best.max((dot / (na.sqrt() * nb.sqrt())).abs() as f32);
+        }
+    }
+    if packets < 40 {
+        return Err(format!("only {packets}/{FRAMES} voice packets decoded"));
+    }
+    if best <= 0.85 {
+        return Err(format!("decoded voice correlation {best:.3} too low"));
+    }
+    println!(
+        "selftest-voice passed: {packets}/{FRAMES} packets relayed and decoded, correlation {best:.3}"
+    );
     Ok(())
 }
 

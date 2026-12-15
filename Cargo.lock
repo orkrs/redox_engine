@@ -4601,6 +4601,7 @@ dependencies = [
  "redox_script",
  "redox_ui",
  "redox_vfx",
+ "redox_voice",
  "ron",
  "serde",
  "wat",
@@ -5050,6 +5051,15 @@ dependencies = [
  "log",
  "redox_ecs",
  "redox_math",
+]
+
+[[package]]
+name = "redox_voice"
+version = "0.1.0"
+dependencies = [
+ "redox_net",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
