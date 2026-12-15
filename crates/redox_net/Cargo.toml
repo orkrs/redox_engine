@@ -12,6 +12,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+redox_math = { path = "../redox_math" }
 # Message codec (same postcard setup as redox_scene; `world.bin` uses it too).
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { workspace = true }

@@ -47,6 +47,7 @@ pub mod net_plugin;
 pub mod plugin;
 pub mod ragdoll_system;
 pub mod reflection_probes;
+pub mod replication;
 pub mod script_world;
 pub mod state;
 pub mod time;
@@ -70,6 +71,10 @@ pub use plugin::{
 pub use reflection_probes::{
     ReflectionProbePlugin, SceneLightScene, mark_all_reflection_probes_dirty, probes_from_world,
     reflection_probe_apply_slice, reflection_probe_render_system,
+};
+pub use replication::{
+    Remote, Replicate, ReplicationClientState, ReplicationServerState, ReplicationTypes,
+    replication_interp_system, replication_receive_system, replication_send_system,
 };
 pub use state::{AppState, NextState, State, in_state};
 pub use time::Time;

@@ -78,6 +78,19 @@ impl<T: Transport> NetClient<T> {
         self.peer.pop(channel)
     }
 
+    /// Takes the next snapshot together with its server tick (F10-02 replication).
+    pub fn recv_snapshot(&mut self) -> Option<(u64, Vec<u8>)> {
+        self.peer.pop_snapshot()
+    }
+
+    /// Message id of the next reliable payload without consuming it, so replication can
+    /// peek for its own lifecycle messages without eating game messages.
+    pub fn peek_reliable_message_id(&self) -> Option<u16> {
+        self.peer
+            .peek_reliable()
+            .and_then(|bytes| crate::message::message_id(bytes).ok())
+    }
+
     /// Current connection state.
     pub fn state(&self) -> ConnectionState {
         self.state

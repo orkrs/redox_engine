@@ -105,6 +105,15 @@ impl<T: Transport> NetServer<T> {
         self.peers.get_mut(&client)?.pop(channel)
     }
 
+    /// Message id of `client`'s next reliable payload without consuming it (F10-02
+    /// replication peeks for ack ticks here so game messages are never eaten).
+    pub fn peek_reliable_message_id(&self, client: ClientId) -> Option<u16> {
+        self.peers
+            .get(&client)?
+            .peek_reliable()
+            .and_then(|bytes| crate::message::message_id(bytes).ok())
+    }
+
     /// Round-trip time to `client`, if connected.
     pub fn rtt(&self, client: ClientId) -> Option<Duration> {
         self.transport.rtt(client)

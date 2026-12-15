@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod bits;
 mod client;
 mod error;
 mod fragment;
@@ -15,6 +16,7 @@ mod loopback;
 mod message;
 mod peer;
 mod reliable;
+pub mod replicate;
 mod rng;
 mod sequence;
 mod server;
@@ -22,6 +24,7 @@ mod tick;
 mod transport;
 mod transport_udp;
 
+pub use bits::{BitReader, BitWriter, DecodeError};
 pub use client::{ConnectionState, NetClient};
 pub use error::NetError;
 pub use frame::{
@@ -30,6 +33,11 @@ pub use frame::{
 };
 pub use loopback::{LoopbackConditions, LoopbackTransport, LoopbackWire};
 pub use message::{Message, decode, encode, message_id};
+pub use replicate::{
+    ACK_TICK_MSG_ID, AckTickMsg, DESPAWN_MSG_ID, DespawnMsg, NetId, Replicated,
+    ReplicationRegistry, SPAWN_MSG_ID, SnapshotDelta, SpawnMsg, decode_snapshot_delta,
+    encode_snapshot_delta,
+};
 pub use rng::SplitMix64;
 pub use server::{CLIENT_TIMEOUT, MAX_PLAYERS, NetServer, RESEND_INTERVAL};
 pub use tick::{

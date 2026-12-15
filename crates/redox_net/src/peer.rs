@@ -33,7 +33,7 @@ struct SnapshotPartial {
 struct Inbox {
     unreliable: VecDeque<Vec<u8>>,
     reliable: VecDeque<Vec<u8>>,
-    snapshot: Option<Vec<u8>>,
+    snapshot: Option<(u64, Vec<u8>)>,
 }
 
 /// Connection state for one remote peer.
@@ -177,7 +177,7 @@ impl Peer {
             Frame::Snapshot { seq, tick, payload } => {
                 if self.snapshot_gate.accept(seq) {
                     self.snapshot_partial = None;
-                    self.inbox.snapshot = Some(payload);
+                    self.inbox.snapshot = Some((tick, payload));
                     Some(tick)
                 } else {
                     None
@@ -252,7 +252,7 @@ impl Peer {
         if message.len() as u32 != done.total_len {
             return None;
         }
-        self.inbox.snapshot = Some(message);
+        self.inbox.snapshot = Some((done.tick, message));
         Some(done.tick)
     }
 
@@ -261,8 +261,19 @@ impl Peer {
         match channel {
             Channel::Reliable => self.inbox.reliable.pop_front(),
             Channel::Unreliable => self.inbox.unreliable.pop_front(),
-            Channel::Snapshots => self.inbox.snapshot.take(),
+            Channel::Snapshots => self.inbox.snapshot.take().map(|(_, payload)| payload),
         }
+    }
+
+    /// Takes the next snapshot together with its server tick.
+    pub(crate) fn pop_snapshot(&mut self) -> Option<(u64, Vec<u8>)> {
+        self.inbox.snapshot.take()
+    }
+
+    /// Front reliable payload without consuming it (replication peeks message ids here so
+    /// game messages on the same channel are never eaten by the replication systems).
+    pub(crate) fn peek_reliable(&self) -> Option<&[u8]> {
+        self.inbox.reliable.front().map(Vec::as_slice)
     }
 
     /// True when nothing was received for longer than `timeout`.

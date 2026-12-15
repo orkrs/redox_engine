@@ -4887,6 +4887,7 @@ dependencies = [
  "hmac",
  "log",
  "postcard",
+ "redox_math",
  "serde",
  "sha2",
  "thiserror 2.0.21",
