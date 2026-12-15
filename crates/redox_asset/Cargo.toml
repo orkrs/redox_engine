@@ -19,6 +19,8 @@ basis = ["dep:basis-universal"]
 default = ["basis"]
 # Offline texture encoding (KTX2 from images); used by `redox_cook`.
 encode = ["basis"]
+# FlatBuffers pak index (F9-08 pilot; generated code committed in src/pak_index_generated.rs).
+pak-fb-index = ["dep:flatbuffers"]
 
 [dependencies]
 redox_ecs = { path = "../redox_ecs" }
@@ -38,6 +40,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 ktx2 = "0.5"
 ruzstd = "0.9"
 basis-universal = { version = "0.3", optional = true }
+flatbuffers = { version = "26", optional = true }
 
 [dev-dependencies]
 # Lets integration tests use the in-memory KTX2 builder.

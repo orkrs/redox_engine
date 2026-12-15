@@ -17,6 +17,8 @@ pub mod hot_reload;
 pub mod loader;
 pub mod manager;
 pub mod pak;
+#[cfg(feature = "pak-fb-index")]
+mod pak_index_generated;
 pub mod queue;
 pub mod storage;
 pub mod stream;

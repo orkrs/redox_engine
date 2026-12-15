@@ -29,6 +29,9 @@ use crate::guid::content_hash;
 
 const MAGIC: &[u8; 8] = b"RDXPAK1\0";
 const VERSION: u32 = 2;
+/// Version 3 stores the index as a FlatBuffers buffer (`schemas/pak_index.fbs`, F9-08
+/// pilot behind the `pak-fb-index` feature); older readers reject it as unsupported.
+const VERSION_FB_INDEX: u32 = 3;
 const CODEC_STORED: u8 = 0;
 const CODEC_LZ4: u8 = 1;
 const CODEC_ZSTD: u8 = 2;
@@ -96,6 +99,9 @@ pub struct PakWriter {
     /// Entries that must never be compressed (already compressed, or read in pieces).
     raw: std::collections::BTreeSet<String>,
     compression: PakCompression,
+    /// Write the index as FlatBuffers (version 3) instead of the manual layout (F9-08).
+    /// Silently falls back to the manual index when the build lacks `pak-fb-index`.
+    fb_index: bool,
 }
 
 impl PakWriter {
@@ -116,6 +122,13 @@ impl PakWriter {
     /// Selects the per-entry compression codec (F9-07).
     pub fn set_compression_mode(&mut self, compression: PakCompression) {
         self.compression = compression;
+    }
+
+    /// Writes the index as FlatBuffers (format version 3) instead of the manual layout
+    /// (F9-08 pilot). Without the `pak-fb-index` feature this is a no-op fallback to the
+    /// manual index.
+    pub fn set_fb_index(&mut self, enabled: bool) {
+        self.fb_index = enabled;
     }
 
     /// Adds an entry that is stored as is even when compression is on (for data that is
@@ -176,7 +189,8 @@ impl PakWriter {
     /// Serializes the archive to bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut data = Vec::new();
-        let mut index = Vec::new();
+        // (name, offset, stored_size, hash, raw_size, codec)
+        let mut metas: Vec<(String, u64, u64, u64, u64, u8)> = Vec::new();
         for (name, bytes) in &self.entries {
             let offset = HEADER_LEN + data.len() as u64;
             let compressible = !self.raw.contains(name);
@@ -201,18 +215,28 @@ impl PakWriter {
             };
             let stored: &[u8] = stored_vec.as_deref().unwrap_or(bytes);
             data.extend_from_slice(stored);
-            index.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            index.extend_from_slice(name.as_bytes());
-            index.extend_from_slice(&offset.to_le_bytes());
-            index.extend_from_slice(&(stored.len() as u64).to_le_bytes());
-            index.extend_from_slice(&content_hash(bytes).to_le_bytes());
-            index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            index.push(codec);
+            metas.push((
+                name.clone(),
+                offset,
+                stored.len() as u64,
+                content_hash(bytes),
+                bytes.len() as u64,
+                codec,
+            ));
         }
         let index_offset = HEADER_LEN + data.len() as u64;
+        let fb = if self.fb_index {
+            build_fb_index(&metas)
+        } else {
+            None
+        };
+        let (index, version) = match fb {
+            Some(bytes) => (bytes, VERSION_FB_INDEX),
+            None => (manual_index(&metas), VERSION),
+        };
         let mut out = Vec::with_capacity(HEADER_LEN as usize + data.len() + index.len());
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         out.extend_from_slice(&index_offset.to_le_bytes());
         out.extend_from_slice(&data);
@@ -250,6 +274,145 @@ fn corrupt<T>(msg: &str) -> Result<T, PakError> {
     Err(PakError::Corrupt(msg.to_owned()))
 }
 
+/// Serializes the manual (version 2) index from collected entry metadata.
+fn manual_index(metas: &[(String, u64, u64, u64, u64, u8)]) -> Vec<u8> {
+    let mut index = Vec::new();
+    for (name, offset, stored_size, hash, raw_size, codec) in metas {
+        index.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        index.extend_from_slice(name.as_bytes());
+        index.extend_from_slice(&offset.to_le_bytes());
+        index.extend_from_slice(&stored_size.to_le_bytes());
+        index.extend_from_slice(&hash.to_le_bytes());
+        index.extend_from_slice(&raw_size.to_le_bytes());
+        index.push(*codec);
+    }
+    index
+}
+
+/// Serializes the FlatBuffers (version 3) index; `None` without the `pak-fb-index` feature.
+#[cfg(feature = "pak-fb-index")]
+fn build_fb_index(metas: &[(String, u64, u64, u64, u64, u8)]) -> Option<Vec<u8>> {
+    use crate::pak_index_generated::{PakEntry, PakEntryArgs, PakIndex, PakIndexArgs};
+
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let mut entries = Vec::with_capacity(metas.len());
+    for (name, offset, stored_size, hash, raw_size, codec) in metas {
+        let name_offset = builder.create_string(name);
+        entries.push(PakEntry::create(
+            &mut builder,
+            &PakEntryArgs {
+                name: Some(name_offset),
+                offset: *offset,
+                stored_size: *stored_size,
+                hash: *hash,
+                raw_size: *raw_size,
+                codec: *codec,
+            },
+        ));
+    }
+    let entries_vector = builder.create_vector(&entries);
+    let root = PakIndex::create(
+        &mut builder,
+        &PakIndexArgs {
+            entries: Some(entries_vector),
+        },
+    );
+    builder.finish(root, None);
+    Some(builder.finished_data().to_vec())
+}
+
+#[cfg(not(feature = "pak-fb-index"))]
+fn build_fb_index(_metas: &[(String, u64, u64, u64, u64, u8)]) -> Option<Vec<u8>> {
+    None
+}
+
+/// Shared index-entry validation for both index formats.
+fn checked_entry(
+    name: String,
+    offset: u64,
+    size: u64,
+    hash: u64,
+    raw_size: u64,
+    codec: u8,
+    index_offset: u64,
+) -> Result<(String, Entry), PakError> {
+    match codec {
+        CODEC_STORED if raw_size != size => return corrupt("stored entry size mismatch"),
+        CODEC_STORED => {}
+        CODEC_LZ4 if raw_size > size.saturating_mul(MAX_LZ4_RATIO) => {
+            return corrupt("implausible uncompressed size");
+        }
+        CODEC_LZ4 => {}
+        CODEC_ZSTD if raw_size > size.saturating_mul(MAX_ZSTD_RATIO) => {
+            return corrupt("implausible uncompressed size");
+        }
+        CODEC_ZSTD => {}
+        _ => return corrupt("unknown codec"),
+    }
+    if !is_valid_entry_name(&name) {
+        return Err(PakError::InvalidName(name));
+    }
+    let end = offset.checked_add(size);
+    if offset < HEADER_LEN || end.is_none_or(|e| e > index_offset) {
+        return corrupt("entry data out of range");
+    }
+    Ok((
+        name,
+        Entry {
+            offset,
+            size,
+            hash,
+            raw_size,
+            codec,
+        },
+    ))
+}
+
+/// Parses and verifies a FlatBuffers index (version 3).
+#[cfg(feature = "pak-fb-index")]
+fn parse_fb_index(
+    index: &[u8],
+    count: u32,
+    index_offset: u64,
+) -> Result<BTreeMap<String, Entry>, PakError> {
+    use crate::pak_index_generated::root_as_pak_index;
+
+    let root = root_as_pak_index(index)
+        .map_err(|e| PakError::Corrupt(format!("flatbuffer index invalid: {e}")))?;
+    let mut entries = BTreeMap::new();
+    if let Some(list) = root.entries() {
+        for entry in list {
+            let name = entry
+                .name()
+                .ok_or_else(|| PakError::Corrupt("fb index entry without a name".into()))?
+                .to_owned();
+            let (name, checked) = checked_entry(
+                name,
+                entry.offset(),
+                entry.stored_size(),
+                entry.hash(),
+                entry.raw_size(),
+                entry.codec(),
+                index_offset,
+            )?;
+            entries.insert(name, checked);
+        }
+    }
+    if entries.len() as u32 != count {
+        return corrupt("fb index entry count does not match the header");
+    }
+    Ok(entries)
+}
+
+#[cfg(not(feature = "pak-fb-index"))]
+fn parse_fb_index(
+    _index: &[u8],
+    _count: u32,
+    _index_offset: u64,
+) -> Result<BTreeMap<String, Entry>, PakError> {
+    corrupt("unsupported version")
+}
+
 impl PakReader {
     /// Opens an archive and validates its header and index (not the file contents; those are
     /// verified on read).
@@ -265,9 +428,6 @@ impl PakReader {
             return corrupt("bad magic");
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
-        if version != VERSION {
-            return corrupt("unsupported version");
-        }
         let count = u32::from_le_bytes(header[12..16].try_into().expect("4 bytes"));
         let index_offset = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
         if index_offset < HEADER_LEN || index_offset > total {
@@ -277,6 +437,16 @@ impl PakReader {
         let mut index = Vec::new();
         file.read_to_end(&mut index)?;
 
+        if version == VERSION_FB_INDEX {
+            let entries = parse_fb_index(&index, count, index_offset)?;
+            return Ok(Self {
+                file: Mutex::new(file),
+                entries,
+            });
+        }
+        if version != VERSION {
+            return corrupt("unsupported version");
+        }
         let mut entries = BTreeMap::new();
         let mut pos = 0usize;
         for _ in 0..count {

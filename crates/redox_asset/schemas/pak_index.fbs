@@ -1,0 +1,18 @@
+// Pak index schema (F9-08 pilot). Regenerate with:
+//   flatc --rust -o crates/redox_asset/src crates/redox_asset/schemas/pak_index.fbs
+// (flatc v26.12.11; generated code is committed, CI never runs flatc.)
+
+table PakEntry {
+  name: string;
+  offset: ulong;
+  stored_size: ulong;
+  hash: ulong;
+  raw_size: ulong;
+  codec: ubyte;
+}
+
+table PakIndex {
+  entries: [PakEntry];
+}
+
+root_type PakIndex;
