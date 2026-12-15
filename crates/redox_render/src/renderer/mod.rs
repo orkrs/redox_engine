@@ -644,6 +644,29 @@ pub struct Renderer {
         VGAssetId,
     )>,
 
+    // ── F12-06 scratch pools (capacities persist across frames) ──
+    /// Object-list buffers for WPO widening / draw-order grouping.
+    object_pool: redox_ecs::VecPool<RenderObject>,
+    /// Index buffers for draw-order permutations.
+    index_pool: redox_ecs::VecPool<usize>,
+    /// Visibility-flag buffers for grouping.
+    bool_pool: redox_ecs::VecPool<bool>,
+    /// Point-shadow atlas job list (taken out per frame, put back after).
+    atlas_jobs_scratch: Vec<crate::renderer::contexts::AtlasCasterJob>,
+    /// Caster ordering / tile bases / GPU light mirror for the atlas pass.
+    caster_order_scratch: Vec<(usize, f32)>,
+    tile_bases_scratch: Vec<(usize, u32)>,
+    gpu_lights_scratch: Vec<crate::light::PointLightGpu>,
+    /// Recycled per-face visibility vecs for atlas jobs.
+    face_vis_pool: Vec<Vec<bool>>,
+    /// VSM dirty-page upload buffers.
+    pageinfo_scratch: Vec<u8>,
+    page_vps_scratch: Vec<Mat4>,
+    /// VG spawn write-backs awaiting handle assignment.
+    vg_new_handles_scratch: Vec<(redox_ecs::Entity, crate::virtual_geometry::VGInstanceHandle)>,
+    /// Back-to-front transparent order.
+    transparent_order_scratch: Vec<(usize, f32)>,
+
     /// Per-frame aligned upload ring (model / cluster / VSM / uniforms).
     pub staging_ring: crate::resource::StagingRing,
 

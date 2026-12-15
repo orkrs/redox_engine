@@ -87,22 +87,31 @@ impl Renderer {
         &mut self,
         objects: &[RenderObject],
         cam_eye: Vec3,
-    ) -> Vec<AtlasCasterJob> {
+        atlas_jobs: &mut Vec<AtlasCasterJob>,
+    ) {
         use crate::shadow::atlas_allocator::{NO_TILE, ShadowAtlasAllocator};
 
-        // Sort casters by distance to the camera (closest first).
-        let mut caster_order: Vec<(usize, f32)> = self
-            .current_point_lights
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.cast_shadows)
-            .map(|(i, l)| (i, (l.position - cam_eye).length_squared()))
-            .collect();
-        caster_order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort casters by distance to the camera (closest first), reusing
+        // the scratch buffers so steady-state frames allocate nothing here
+        // (F12-06). Previous jobs' face-vec storage returns to the pool.
+        let mut face_pool = std::mem::take(&mut self.face_vis_pool);
+        for job in atlas_jobs.drain(..) {
+            face_pool.extend(job.face_vis);
+        }
+        self.caster_order_scratch.clear();
+        self.caster_order_scratch.extend(
+            self.current_point_lights
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.cast_shadows)
+                .map(|(i, l)| (i, (l.position - cam_eye).length_squared())),
+        );
+        self.caster_order_scratch
+            .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut allocator = ShadowAtlasAllocator::new();
         allocator.begin_frame();
-        let mut tile_bases: Vec<(usize, u32)> = Vec::new();
+        self.tile_bases_scratch.clear();
 
         let mut local_shadow_matrices = [Mat4::IDENTITY; 6];
         let face_forward_up: [(Vec3, Vec3); 6] = [
@@ -114,8 +123,7 @@ impl Renderer {
             (Vec3::NEG_Z, Vec3::Y), // NegZ
         ];
 
-        let mut atlas_jobs: Vec<AtlasCasterJob> = Vec::new();
-        for (caster_ord, &(light_idx, _)) in caster_order.iter().enumerate() {
+        for (caster_ord, &(light_idx, _)) in self.caster_order_scratch.iter().enumerate() {
             let tile_base = allocator.allocate(light_idx as u64);
             if tile_base == NO_TILE {
                 continue;
@@ -123,7 +131,7 @@ impl Renderer {
             if caster_ord >= crate::shadow::atlas_allocator::MAX_CASTERS as usize {
                 break;
             }
-            tile_bases.push((light_idx, tile_base));
+            self.tile_bases_scratch.push((light_idx, tile_base));
 
             let light = &self.current_point_lights[light_idx];
             let light_pos = light.position;
@@ -145,14 +153,15 @@ impl Renderer {
                 );
             }
 
-            let face_vis: [Vec<bool>; 6] = std::array::from_fn(|face_i| {
+            // Per-face visibility from pooled vecs (recycled across frames).
+            let mut face_vis: [Vec<bool>; 6] =
+                std::array::from_fn(|_| face_pool.pop().unwrap_or_default());
+            for (face_i, fv) in face_vis.iter_mut().enumerate() {
                 let frustum =
                     redox_math::Frustum::from_view_projection(local_shadow_matrices[face_i]);
-                objects
-                    .iter()
-                    .map(|o| frustum.intersects_aabb(&o.bounds))
-                    .collect()
-            });
+                fv.clear();
+                fv.extend(objects.iter().map(|o| frustum.intersects_aabb(&o.bounds)));
+            }
             atlas_jobs.push(AtlasCasterJob {
                 face_base,
                 tile_base,
@@ -161,15 +170,16 @@ impl Renderer {
         }
         // Patch every caster's GPU entry with its face matrices + tile base,
         // then refresh the clustered lights storage buffer.
-        if !tile_bases.is_empty() {
+        if !self.tile_bases_scratch.is_empty() {
             use crate::light::PointLightGpu;
-            let mut gpu_lights: Vec<PointLightGpu> = self
-                .current_point_lights
-                .iter()
-                .map(PointLightGpu::from_point_light)
-                .collect();
+            self.gpu_lights_scratch.clear();
+            self.gpu_lights_scratch.extend(
+                self.current_point_lights
+                    .iter()
+                    .map(PointLightGpu::from_point_light),
+            );
 
-            for &(light_idx, tile_base) in &tile_bases {
+            for &(light_idx, tile_base) in &self.tile_bases_scratch {
                 // Recompute this light's matrices (local_shadow_matrices holds
                 // only the LAST caster's values at this point).
                 let light = &self.current_point_lights[light_idx];
@@ -178,16 +188,17 @@ impl Renderer {
                 let proj = redox_math::perspective(std::f32::consts::FRAC_PI_2, 1.0, near, far);
                 for (fi, (fwd, up)) in face_forward_up.iter().enumerate() {
                     let view = redox_math::look_at(light.position, light.position + *fwd, *up);
-                    gpu_lights[light_idx].shadow_matrices[fi] = (proj * view).to_cols_array_2d();
+                    self.gpu_lights_scratch[light_idx].shadow_matrices[fi] =
+                        (proj * view).to_cols_array_2d();
                 }
-                gpu_lights[light_idx].shadow_tile_base = tile_base;
+                self.gpu_lights_scratch[light_idx].shadow_tile_base = tile_base;
             }
 
-            let lights_bytes = bytemuck::cast_slice::<PointLightGpu, u8>(&gpu_lights);
+            let lights_bytes = bytemuck::cast_slice::<PointLightGpu, u8>(&self.gpu_lights_scratch);
             self.queue
                 .write_buffer(&self.cluster_manager.point_lights_buffer, 0, lights_bytes);
         }
 
-        atlas_jobs
+        self.face_vis_pool = face_pool;
     }
 }

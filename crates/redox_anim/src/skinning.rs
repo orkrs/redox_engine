@@ -171,8 +171,45 @@ impl SkinnedGeometry {
         }
     }
 
+    /// Whether any morph target has a usable (finite, nonzero) weight.
+    fn any_morph_active(&self, weights: &[f32]) -> bool {
+        self.morph_targets
+            .iter()
+            .enumerate()
+            .any(|(t, _)| sanitize_weight(weights.get(t).copied().unwrap_or(0.0)) != 0.0)
+    }
+
+    /// Bind pose plus weighted morph offsets at vertex `v`, computed on the
+    /// fly (F12-06: no full-vertex temp arrays). `renormalize` mirrors
+    /// `morph_into`: active morphs renormalize normals in bind space.
+    fn morphed_vertex(&self, weights: &[f32], v: usize, renormalize: bool) -> ([f32; 3], [f32; 3]) {
+        let mut p = self.positions[v];
+        let mut n = self.normals[v];
+        for (t, target) in self.morph_targets.iter().enumerate() {
+            let w = sanitize_weight(weights.get(t).copied().unwrap_or(0.0));
+            if w == 0.0 {
+                continue;
+            }
+            if let Some(offset) = target.positions.get(v) {
+                p[0] += w * offset[0];
+                p[1] += w * offset[1];
+                p[2] += w * offset[2];
+            }
+            if let Some(offset) = target.normals.get(v) {
+                n[0] += w * offset[0];
+                n[1] += w * offset[1];
+                n[2] += w * offset[2];
+            }
+        }
+        if renormalize {
+            n = Vec3::from(n).normalize_or_zero().to_array();
+        }
+        (p, n)
+    }
+
     /// Skinning on top of morphing: `deform_into`, but the bind pose is first morphed with `weights`.
-    /// Without morph targets this is exactly `deform_into`.
+    /// Without morph targets this is exactly `deform_into`. Morph offsets are
+    /// applied per-vertex on the fly — no full-geometry temp arrays (F12-06).
     pub fn deform_morphed_into(
         &self,
         skin: &[Mat4],
@@ -184,9 +221,20 @@ impl SkinnedGeometry {
             self.deform_into(skin, out_positions, out_normals);
             return;
         }
-        let (mut positions, mut normals) = (Vec::new(), Vec::new());
-        self.morph_into(weights, &mut positions, &mut normals);
-        self.blend_into(skin, &positions, &normals, out_positions, out_normals);
+        let any_active = self.any_morph_active(weights);
+        out_positions.clear();
+        out_normals.clear();
+        for v in 0..self.vertex_count() {
+            let blended = blend_matrix(skin, &self.joints[v], &self.weights[v]);
+            let (p, n) = self.morphed_vertex(weights, v, any_active);
+            out_positions.push(blended.transform_point3(Vec3::from(p)).to_array());
+            out_normals.push(
+                blended
+                    .transform_vector3(Vec3::from(n))
+                    .normalize_or_zero()
+                    .to_array(),
+            );
+        }
     }
 
     /// Like [`Self::morph_into`] but also morphs the tangents (F7-02):
@@ -237,10 +285,39 @@ impl SkinnedGeometry {
             self.deform_tangents_into(skin, out_tangents);
             return;
         }
-        let (mut positions, mut normals, mut tangents) = (Vec::new(), Vec::new(), Vec::new());
-        self.morph_all_into(weights, &mut positions, &mut normals, &mut tangents);
-        self.blend_into(skin, &positions, &normals, out_positions, out_normals);
-        self.blend_tangents_into(skin, &tangents, out_tangents);
+        // Temp-free (F12-06): morph offsets applied per-vertex on the fly,
+        // for tangents exactly as in morph_all_into (add, renormalize when
+        // any target is active, then blend).
+        self.deform_morphed_into(skin, weights, out_positions, out_normals);
+        out_tangents.clear();
+        if !self.has_tangents() {
+            return;
+        }
+        let any_active = self.any_morph_active(weights);
+        for v in 0..self.vertex_count() {
+            let mut tangent = self.tangents[v];
+            for (t, target) in self.morph_targets.iter().enumerate() {
+                let w = sanitize_weight(weights.get(t).copied().unwrap_or(0.0));
+                if w == 0.0 {
+                    continue;
+                }
+                if let Some(offset) = target.tangents.get(v) {
+                    tangent[0] += w * offset[0];
+                    tangent[1] += w * offset[1];
+                    tangent[2] += w * offset[2];
+                }
+            }
+            if any_active {
+                tangent = Vec3::from(tangent).normalize_or_zero().to_array();
+            }
+            let blended = blend_matrix(skin, &self.joints[v], &self.weights[v]);
+            out_tangents.push(
+                blended
+                    .transform_vector3(Vec3::from(tangent))
+                    .normalize_or_zero()
+                    .to_array(),
+            );
+        }
     }
 
     /// Shared skinning loop: blends the bone matrices per vertex and transforms the given

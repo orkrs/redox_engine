@@ -25,14 +25,12 @@ impl Renderer {
         crate::pipeline_cache::install(&device, &adapter.get_info());
         // Pipelines cached by earlier devices of this process are not valid for this one.
         crate::resource::texture::clear_blit_cache();
-
         let staging_ring =
             crate::resource::StagingRing::new(&device, crate::resource::DEFAULT_RING_CAPACITY);
 
         if let Some(ref surface) = surface {
             surface.configure(&device, &config);
         }
-
         let surface_format = config.format;
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
 
@@ -1083,6 +1081,18 @@ impl Renderer {
             model_uniform_scratch: Vec::new(),
             main_vis_scratch: Vec::new(),
             vg_sync_scratch: Vec::new(),
+            object_pool: redox_ecs::VecPool::new(),
+            index_pool: redox_ecs::VecPool::new(),
+            bool_pool: redox_ecs::VecPool::new(),
+            atlas_jobs_scratch: Vec::new(),
+            caster_order_scratch: Vec::new(),
+            tile_bases_scratch: Vec::new(),
+            gpu_lights_scratch: Vec::new(),
+            face_vis_pool: Vec::new(),
+            pageinfo_scratch: Vec::new(),
+            page_vps_scratch: Vec::new(),
+            vg_new_handles_scratch: Vec::new(),
+            transparent_order_scratch: Vec::new(),
             staging_ring,
             memory_reject_warned: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             transient_pool: crate::transient_pool::TransientPool::new(),

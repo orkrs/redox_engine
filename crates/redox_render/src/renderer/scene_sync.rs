@@ -10,9 +10,13 @@ fn with_w(v: [f32; 4], w: f32) -> [f32; 4] {
 impl Renderer {
     /// Writes the current camera uniform to the GPU.
     pub fn update_camera_buffer(&mut self) {
-        let bytes = bytemuck::bytes_of(&self.camera_uniform).to_vec();
-        self.staging_ring
-            .write_immediate(&self.queue, &self.camera_buffer, 0, &bytes, false);
+        self.staging_ring.write_immediate(
+            &self.queue,
+            &self.camera_buffer,
+            0,
+            bytemuck::bytes_of(&self.camera_uniform),
+            false,
+        );
     }
 
     /// Returns the current light uniform.
@@ -30,9 +34,13 @@ impl Renderer {
             light.soft_shadows = 2;
         }
         self.light_uniform = light;
-        let bytes = bytemuck::bytes_of(&light).to_vec();
-        self.staging_ring
-            .write_immediate(&self.queue, &self.light_buffer, 0, &bytes, false);
+        self.staging_ring.write_immediate(
+            &self.queue,
+            &self.light_buffer,
+            0,
+            bytemuck::bytes_of(&light),
+            false,
+        );
     }
 
     /// Writes the shader debug uniform (debug_viz_mode) to the GPU.
@@ -44,9 +52,13 @@ impl Renderer {
         u.gtao_enabled = u32::from(self.ssao_enabled);
         u.lightmap_enabled = 1;
         u.lod_bias = crate::post::tsr::texture_lod_bias(self.render_scale);
-        let bytes = bytemuck::bytes_of(&u).to_vec();
-        self.staging_ring
-            .write_immediate(&self.queue, &self.shader_debug_buffer, 0, &bytes, false);
+        self.staging_ring.write_immediate(
+            &self.queue,
+            &self.shader_debug_buffer,
+            0,
+            bytemuck::bytes_of(&u),
+            false,
+        );
     }
 
     /// Grows the model/prev-model buffers (doubling, up to `MAX_OBJECTS_HARD`) when a frame
@@ -180,9 +192,14 @@ impl Renderer {
                 bounds_extent: with_w(bounds_extent, metallic),
             });
         }
-        let bytes = bytemuck::cast_slice(&self.model_uniform_scratch).to_vec();
-        self.staging_ring
-            .write_immediate(&self.queue, &self.model_buffer, 0, &bytes, false);
+        // Scratch slice goes straight to the ring — no full-buffer copy (F12-06).
+        self.staging_ring.write_immediate(
+            &self.queue,
+            &self.model_buffer,
+            0,
+            bytemuck::cast_slice(&self.model_uniform_scratch),
+            false,
+        );
         if self.forward_gpu_cull {
             let max_slot = objects.iter().map(|o| o.mesh_index).max().unwrap_or(0);
             let index_counts: Vec<u32> = (0..=max_slot)
@@ -197,7 +214,8 @@ impl Renderer {
     /// Must be called **after** `update_camera_buffer()` so that `camera_uniform.camera_pos`
     /// already holds the correct world-space camera position for this frame.
     pub fn update_cluster_lights(&mut self, lights: &[crate::light::PointLight], camera: &Camera) {
-        self.current_point_lights = lights.to_vec();
+        self.current_point_lights.clear();
+        self.current_point_lights.extend_from_slice(lights);
         let cp = self.camera_uniform.camera_pos;
         let cam_pos = redox_math::Vec3::new(cp[0], cp[1], cp[2]);
         self.cluster_manager.update_clusters(
@@ -287,16 +305,17 @@ impl Renderer {
         }
 
         // Phase 2: apply updates and spawn new instances, then write back handles
-        let mut new_handles: Vec<(Entity, crate::virtual_geometry::VGInstanceHandle)> = Vec::new();
+        self.vg_new_handles_scratch.clear();
         for (entity, mat, handle_opt, asset_id) in &self.vg_sync_scratch {
             if let Some(handle) = *handle_opt {
                 vg.update_instance_transform(handle, *mat);
             } else if let Some(handle) = vg.spawn_instance(*asset_id, *mat) {
-                new_handles.push((*entity, handle));
+                self.vg_new_handles_scratch.push((*entity, handle));
             }
         }
-        // Phase 3: write back newly assigned instance handles
-        for (entity, handle) in new_handles {
+        // Phase 3: write back newly assigned instance handles (drained so
+        // the scratch buffer keeps its capacity for the next frame).
+        for (entity, handle) in self.vg_new_handles_scratch.drain(..) {
             if let Some(vm_mut) = world.get_component_mut::<VirtualMesh>(entity) {
                 vm_mut.instance_handle = Some(handle);
             }

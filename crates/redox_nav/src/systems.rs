@@ -70,22 +70,23 @@ pub fn nav_path_system(world: &mut World) {
 
 /// Queues a request for every agent whose target has no path yet.
 fn submit_requests(world: &World, queue: &mut PathQueue) {
-    let agents: Vec<(Entity, NavAgent, Vec3, Vec3)> = world
+    // Inline iteration (F12-06): the world is only read here, so no
+    // per-frame collect of the agent list is needed.
+    for (entity, agent, target, transform) in world
         .query::<(Entity, &NavAgent, &NavTarget, &Transform)>()
         .iter(world)
-        .map(|(entity, agent, target, transform)| (entity, *agent, target.0, transform.translation))
-        .collect();
-    for (entity, agent, goal, position) in agents {
+    {
         if world.get_component::<Inactive>(entity).is_some() {
             continue;
         }
+        let goal = target.0;
         let has_path = world
             .get_component::<NavPath>(entity)
             .is_some_and(|path| path.goal == goal);
         if has_path || queue.is_pending(entity) {
             continue;
         }
-        queue.submit(entity, position, goal, agent.class);
+        queue.submit(entity, transform.translation, goal, agent.class);
     }
 }
 
@@ -194,6 +195,21 @@ fn advance(
     }
 }
 
+/// Reused per-frame buffers for the avoidance/move systems (F12-06).
+/// Lives on [`NavWorld`] so capacities survive across frames; taken out
+/// for the duration of a system call and put back before reinsertion.
+#[derive(Default)]
+pub(crate) struct NavSystemScratch {
+    pub(crate) entries: Vec<(Entity, NavAgentId, (Vec3, Vec3))>,
+    pub(crate) poses: Vec<(NavAgentId, Vec3, Vec3)>,
+    pub(crate) desired: Vec<(NavAgentId, Vec3)>,
+    pub(crate) reached: Vec<Entity>,
+    pub(crate) failed: Vec<Entity>,
+    pub(crate) new_agents: Vec<(Entity, NavAgent, Vec3)>,
+    pub(crate) orphans: Vec<(Entity, NavHandle)>,
+    pub(crate) plan: Vec<Move>,
+}
+
 /// Local avoidance for every agent: adds new agents to the [`NavWorld`], sends their targets as
 /// goals, asks the backend for desired velocities ([`NavDesiredVelocity`]) and reports arrivals.
 ///
@@ -207,52 +223,70 @@ pub fn nav_avoid_system(world: &mut World, dt: f32) {
     let Some(mut nav) = world.remove_resource::<NavWorld>() else {
         return;
     };
-    add_missing_agents(world, &mut nav);
-    remove_orphan_agents(world, &mut nav);
-    let entries = avoidance_entries(world);
-    for (entity, id, _) in &entries {
+    // Scratch is taken out for the call so backend methods can borrow the
+    // world freely; capacities go back in before reinsertion (F12-06).
+    let mut scratch = std::mem::take(&mut nav.scratch);
+    add_missing_agents(world, &mut nav, &mut scratch.new_agents);
+    remove_orphan_agents(world, &mut nav, &mut scratch.orphans);
+    avoidance_entries(world, &mut scratch.entries);
+    for (entity, id, _) in &scratch.entries {
         let goal = world
             .get_component::<NavTarget>(*entity)
             .map(|target| target.0);
         nav.set_goal(*id, goal);
     }
-    let poses: Vec<(NavAgentId, Vec3, Vec3)> = entries
-        .iter()
-        .map(|(_, id, (position, velocity))| (*id, *position, *velocity))
-        .collect();
-    let desired: HashMap<NavAgentId, Vec3> = nav.update_agents(dt, &poses).into_iter().collect();
-    let mut failed = Vec::new();
-    let mut reached = Vec::new();
-    for (entity, id, _) in &entries {
-        if let Some(velocity) = desired.get(id) {
-            store_desired(world, *entity, *velocity);
+    scratch.poses.clear();
+    scratch.poses.extend(
+        scratch
+            .entries
+            .iter()
+            .map(|(_, id, (position, velocity))| (*id, *position, *velocity)),
+    );
+    nav.update_agents_into(dt, &scratch.poses, &mut scratch.desired);
+    scratch.reached.clear();
+    scratch.failed.clear();
+    for (entity, id, _) in &scratch.entries {
+        // Desired velocities come back in pose order, but lookup by id keeps
+        // this correct regardless of backend ordering (F12-06: was a HashMap
+        // built per frame; the list is agent-count sized).
+        if let Some(&(_, velocity)) = scratch.desired.iter().find(|(d, _)| d == id) {
+            store_desired(world, *entity, velocity);
         }
         if world.get_component::<NavTarget>(*entity).is_none() {
             continue;
         }
         match nav.agent_status(*id) {
-            Some(AgentStatus::Reached) => reached.push(*entity),
-            Some(AgentStatus::NoPath | AgentStatus::OffMesh) => failed.push(*entity),
+            Some(AgentStatus::Reached) => scratch.reached.push(*entity),
+            Some(AgentStatus::NoPath | AgentStatus::OffMesh) => scratch.failed.push(*entity),
             _ => {}
         }
     }
-    for entity in reached.iter().chain(failed.iter()) {
+    for entity in scratch.reached.iter().chain(scratch.failed.iter()) {
         world.remove_component::<NavTarget>(*entity);
     }
+    let reached = std::mem::take(&mut scratch.reached);
+    let failed = std::mem::take(&mut scratch.failed);
+    nav.scratch = scratch;
     world.insert_resource(nav);
     send_events::<PathReached>(world, reached, |entity| PathReached { entity });
     send_events::<PathFailed>(world, failed, |entity| PathFailed { entity });
 }
 
 /// Creates an avoidance agent for every entity with [`NavAgent`] and a transform, but no handle.
-fn add_missing_agents(world: &mut World, nav: &mut NavWorld) {
-    let new_agents: Vec<(Entity, NavAgent, Vec3)> = world
-        .query::<(Entity, &NavAgent, &Transform)>()
-        .iter(world)
-        .filter(|(entity, _, _)| world.get_component::<NavHandle>(*entity).is_none())
-        .map(|(entity, agent, transform)| (entity, *agent, transform.translation))
-        .collect();
-    for (entity, agent, position) in new_agents {
+fn add_missing_agents(
+    world: &mut World,
+    nav: &mut NavWorld,
+    new_agents: &mut Vec<(Entity, NavAgent, Vec3)>,
+) {
+    new_agents.clear();
+    new_agents.extend(
+        world
+            .query::<(Entity, &NavAgent, &Transform)>()
+            .iter(world)
+            .filter(|(entity, _, _)| world.get_component::<NavHandle>(*entity).is_none())
+            .map(|(entity, agent, transform)| (entity, *agent, transform.translation)),
+    );
+    for (entity, agent, position) in new_agents.drain(..) {
         match nav.add_agent(
             position,
             agent.radius,
@@ -266,33 +300,43 @@ fn add_missing_agents(world: &mut World, nav: &mut NavWorld) {
 }
 
 /// Removes the avoidance agent of every entity whose [`NavAgent`] was removed.
-fn remove_orphan_agents(world: &mut World, nav: &mut NavWorld) {
-    let orphans: Vec<(Entity, NavHandle)> = world
-        .query::<(Entity, &NavHandle)>()
-        .iter(world)
-        .filter(|(entity, _)| world.get_component::<NavAgent>(*entity).is_none())
-        .map(|(entity, handle)| (entity, *handle))
-        .collect();
-    for (entity, handle) in orphans {
+fn remove_orphan_agents(
+    world: &mut World,
+    nav: &mut NavWorld,
+    orphans: &mut Vec<(Entity, NavHandle)>,
+) {
+    orphans.clear();
+    orphans.extend(
+        world
+            .query::<(Entity, &NavHandle)>()
+            .iter(world)
+            .filter(|(entity, _)| world.get_component::<NavAgent>(*entity).is_none())
+            .map(|(entity, handle)| (entity, *handle)),
+    );
+    for (entity, handle) in orphans.drain(..) {
         nav.remove_agent(handle.0);
         world.remove_component::<NavHandle>(entity);
     }
 }
 
 /// Entity, avoidance id and (position, velocity) of every agent with a handle.
-fn avoidance_entries(world: &World) -> Vec<(Entity, NavAgentId, (Vec3, Vec3))> {
-    world
-        .query::<(Entity, &NavHandle, &Transform)>()
-        .iter(world)
-        .filter(|(entity, _, _)| world.get_component::<Inactive>(*entity).is_none())
-        .map(|(entity, handle, transform)| {
-            let velocity = world
-                .get_component::<NavVelocity>(entity)
-                .map(|v| v.0)
-                .unwrap_or(Vec3::ZERO);
-            (entity, handle.0, (transform.translation, velocity))
-        })
-        .collect()
+fn avoidance_entries(world: &World, out: &mut Vec<(Entity, NavAgentId, (Vec3, Vec3))>) {
+    out.clear();
+    out.extend(
+        world
+            .query::<(Entity, &NavHandle, &Transform)>()
+            .iter(world)
+            .filter_map(|(entity, handle, transform)| {
+                if world.get_component::<Inactive>(entity).is_some() {
+                    return None;
+                }
+                let velocity = world
+                    .get_component::<NavVelocity>(entity)
+                    .map(|v| v.0)
+                    .unwrap_or(Vec3::ZERO);
+                Some((entity, handle.0, (transform.translation, velocity)))
+            }),
+    );
 }
 
 /// Moves agents by their [`NavDesiredVelocity`].
@@ -302,7 +346,22 @@ fn avoidance_entries(world: &World) -> Vec<(Entity, NavAgentId, (Vec3, Vec3))> {
 /// without one moves directly, only to a point that is still on the mesh, and its height is
 /// pulled towards the mesh.
 pub fn nav_move_system(world: &mut World, dt: f32) {
-    for step in plan_moves(world, dt) {
+    // Take the NavWorld (and its scratch plan) out for planning, then put
+    // both back before executing moves — the world sees the resource
+    // throughout execution, as before (F12-06).
+    let mut nav = world.remove_resource::<NavWorld>();
+    let mut scratch = match nav.as_mut() {
+        Some(n) => std::mem::take(&mut n.scratch),
+        None => NavSystemScratch::default(),
+    };
+    plan_moves(world, dt, nav.as_ref(), &mut scratch.plan);
+    if let Some(mut n) = nav.take() {
+        n.scratch = scratch;
+        world.insert_resource(n);
+        scratch = NavSystemScratch::default();
+    }
+    let plan = std::mem::take(&mut scratch.plan);
+    for step in plan {
         match step {
             Move::Controlled {
                 entity,
@@ -339,7 +398,8 @@ pub fn nav_move_system(world: &mut World, dt: f32) {
 }
 
 /// One agent's movement for this frame.
-enum Move {
+#[derive(Clone, Copy)]
+pub(crate) enum Move {
     Controlled {
         entity: Entity,
         step: Vec3,
@@ -352,16 +412,12 @@ enum Move {
     },
 }
 
-/// Works out every agent's movement while only reading the world.
-fn plan_moves(world: &World, dt: f32) -> Vec<Move> {
-    let nav = world.get_resource::<NavWorld>();
-    let desired: Vec<(Entity, Vec3)> = world
-        .query::<(Entity, &NavDesiredVelocity)>()
-        .iter(world)
-        .map(|(entity, desired)| (entity, desired.0))
-        .collect();
-    let mut plan = Vec::new();
-    for (entity, velocity) in desired {
+/// Works out every agent's movement while only reading the world,
+/// appending into the caller's reused `out` buffer (F12-06).
+fn plan_moves(world: &World, dt: f32, nav: Option<&NavWorld>, out: &mut Vec<Move>) {
+    out.clear();
+    for (entity, desired) in world.query::<(Entity, &NavDesiredVelocity)>().iter(world) {
+        let velocity = desired.0;
         if world.get_component::<Inactive>(entity).is_some() {
             continue;
         }
@@ -373,7 +429,7 @@ fn plan_moves(world: &World, dt: f32) -> Vec<Move> {
         };
         let step = velocity * dt;
         if world.get_component::<CharacterController>(entity).is_some() {
-            plan.push(Move::Controlled {
+            out.push(Move::Controlled {
                 entity,
                 step,
                 translation,
@@ -389,13 +445,12 @@ fn plan_moves(world: &World, dt: f32) -> Vec<Move> {
             continue;
         };
         let height = next.y + (ground.y - next.y) * GROUND_SNAP_RATE;
-        plan.push(Move::Direct {
+        out.push(Move::Direct {
             entity,
             translation: Vec3::new(next.x, height, next.z),
             velocity,
         });
     }
-    plan
 }
 
 fn store_desired(world: &mut World, entity: Entity, velocity: Vec3) {

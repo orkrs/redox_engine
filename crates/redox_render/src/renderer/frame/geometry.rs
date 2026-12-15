@@ -363,16 +363,13 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-            self.record_draw_transparent(
-                &mut transparent_render_pass,
-                objects,
-                &self.main_vis_scratch,
-            );
-            self.record_draw_additive(
-                &mut transparent_render_pass,
-                objects,
-                &self.main_vis_scratch,
-            );
+            // Taken into a local so the &mut-transparent call does not fight
+            // the &self field borrow in the argument (F12-06 scratch pass).
+            let visibility = std::mem::take(&mut self.main_vis_scratch);
+            self.record_draw_transparent(&mut transparent_render_pass, objects, &visibility);
+            self.record_draw_additive(&mut transparent_render_pass, objects, &visibility);
+            drop(transparent_render_pass);
+            self.main_vis_scratch = visibility;
         }
     }
 

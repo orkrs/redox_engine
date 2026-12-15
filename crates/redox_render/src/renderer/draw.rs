@@ -249,9 +249,9 @@ impl Renderer {
     /// (farthest drawn first) so alpha compositing order is correct.
     /// Instance indices stay GLOBAL — they index the model storage buffer,
     /// which holds all objects, not just the transparent ones.
-    pub fn record_draw_transparent<'a>(
-        &'a self,
-        render_pass: &mut wgpu::RenderPass<'a>,
+    pub fn record_draw_transparent(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'_>,
         objects: &[RenderObject],
         visibility: &[bool],
     ) {
@@ -261,24 +261,28 @@ impl Renderer {
             self.camera_uniform.camera_pos[2],
         );
 
-        // Collect visible alpha-blended object indices with their distance.
-        let mut order: Vec<(usize, f32)> = objects
-            .iter()
-            .enumerate()
-            .filter(|(i, obj)| {
-                (visibility.is_empty() || visibility[*i])
-                    && self
-                        .material_blend_flags
-                        .get(obj.material_index)
-                        .copied()
-                        .unwrap_or(BlendMode::Opaque)
-                        == BlendMode::Alpha
-            })
-            .map(|(i, obj)| {
-                let c = obj.bounds.center();
-                (i, (c - cam_pos).length_squared())
-            })
-            .collect();
+        // Collect visible alpha-blended object indices with their distance
+        // into the reused scratch buffer (F12-06).
+        self.transparent_order_scratch.clear();
+        self.transparent_order_scratch.extend(
+            objects
+                .iter()
+                .enumerate()
+                .filter(|(i, obj)| {
+                    (visibility.is_empty() || visibility[*i])
+                        && self
+                            .material_blend_flags
+                            .get(obj.material_index)
+                            .copied()
+                            .unwrap_or(BlendMode::Opaque)
+                            == BlendMode::Alpha
+                })
+                .map(|(i, obj)| {
+                    let c = obj.bounds.center();
+                    (i, (c - cam_pos).length_squared())
+                }),
+        );
+        let order = &mut self.transparent_order_scratch;
 
         // Farthest first (descending distance).
         order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -293,7 +297,7 @@ impl Renderer {
         render_pass.set_bind_group(3, &self.model_bind_group, &[]);
 
         let mut on_graph = false;
-        for (i, _) in order {
+        for (i, _) in order.iter().copied() {
             let obj = &objects[i];
             // Graph-driven alpha material (MAT-02): its variant pipeline and parameter block.
             match self

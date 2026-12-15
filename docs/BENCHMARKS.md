@@ -42,6 +42,25 @@ bench −8.4%, median peak RSS +58% — **rejected as default** by the pre-set
 gate; full numbers and decision in `docs/adr/0023-mimalloc-gate-rejected.md`.
 The feature stays as measurement scaffolding for a future re-test.
 
+## F12-06: hot-path allocation audit (2026-12-15)
+
+Scratch/pool discipline (`redox_ecs::scratch`: inline-span + 4 KiB-ceiling
+VecPool) applied to the measured hot paths: dispatcher parallel scheduling
+(metadata borrowed from slots instead of cloned per frame, hash-set-free
+access checks, reused layer buffers), Commands queue capacity retained
+across flushes, nav systems + backend `update_agents_into` over scratch on
+`NavWorld`, temp-free morph deform (per-vertex offsets, no 50k temp arrays),
+render grouping/upload/shadow/VSM buffers reused via pools and fields.
+
+Counting allocator (`redox_core` feature `alloc-count`, editor enables it)
+feeds the profiler's per-frame allocation line; steady-state proof:
+`warm_dispatcher_run_allocates_nothing` in `redox_core::alloc_count` tests.
+
+Baseline comparisons after the changes (criterion `--baseline nightly`,
+sample-size 30): `deform_morphed_all_into_50k_vertices` −9.3% (p<0.05),
+`nav_systems/avoid_move_200` −9.6% (p<0.05), dispatcher parallel not worse
+(−1.9%, n.s.). Nightly trend tracks the rest.
+
 | Benchmark | Time |
 |---|---|
 | `spawn_bundle_100k` (two components per entity) | ~17.5 ms |

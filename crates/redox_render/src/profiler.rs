@@ -58,6 +58,7 @@ pub struct GpuProfiler {
 
 impl GpuProfiler {
     /// Creates the profiler, enabled only when the device supports it.
+    #[allow(unused_variables)] // `backend` only feeds Tracy zones (feature-gated below)
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, backend: wgpu::Backend) -> Self {
         let enabled = device.features().contains(PROFILER_FEATURES);
         let buffers = enabled.then(|| {

@@ -503,12 +503,22 @@ impl Pose {
     }
 
     /// Skinning matrices (`model_space * inv_bind`) that move bind-pose vertices to this pose.
+    /// Skin matrices into a caller-owned buffer (cleared first), so per-frame
+    /// callers reuse one allocation (F12-06).
+    pub fn skin_matrices_into(&self, skeleton: &Skeleton, out: &mut Vec<Mat4>) {
+        out.clear();
+        out.extend(
+            self.bone_transforms
+                .iter()
+                .zip(&skeleton.bones)
+                .map(|(global, bone)| *global * bone.inv_bind),
+        );
+    }
+
     pub fn skin_matrices(&self, skeleton: &Skeleton) -> Vec<Mat4> {
-        self.bone_transforms
-            .iter()
-            .zip(&skeleton.bones)
-            .map(|(global, bone)| *global * bone.inv_bind)
-            .collect()
+        let mut out = Vec::new();
+        self.skin_matrices_into(skeleton, &mut out);
+        out
     }
 }
 

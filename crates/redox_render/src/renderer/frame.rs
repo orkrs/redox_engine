@@ -112,31 +112,35 @@ impl Renderer {
         self.matgraphs
             .set_time(&self.queue, frame_seconds, prev_seconds);
         // Vertex offsets (WPO) move geometry past its bounds: culling uses the widened bounds.
-        let widened: Vec<RenderObject>;
+        // Buffers come from the renderer's pools and go back after the frame
+        // is finished (F12-06: no per-frame Vec allocation here).
+        let mut widened = self.object_pool.take();
         let objects = if self.matgraphs.any_wpo() {
-            widened = objects
-                .iter()
-                .map(|o| widen_bounds(o, self.matgraphs.wpo_max(o.material_index)))
-                .collect();
+            widened.clear();
+            widened.extend(
+                objects
+                    .iter()
+                    .map(|o| widen_bounds(o, self.matgraphs.wpo_max(o.material_index))),
+            );
             &widened[..]
         } else {
             objects
         };
         // Group objects with the same mesh and material so the draw loops can instance them.
-        let mut visible = Vec::new();
+        let mut visible = self.bool_pool.take();
         compute_main_visibility(&self.camera_uniform.view_proj, objects, &mut visible);
-        let grouped: Vec<RenderObject>;
-        let objects = match batching::draw_order(objects, &visible) {
-            Some(order) => {
-                grouped = batching::permute(objects, &order);
-                if let Some(ids) = self.frame_object_ids.as_mut()
-                    && ids.len() == order.len()
-                {
-                    *ids = batching::permute(ids, &order);
-                }
-                &grouped[..]
+        let mut grouped = self.object_pool.take();
+        let mut order = self.index_pool.take();
+        let objects = if batching::draw_order_into(objects, &visible, &mut order) {
+            batching::permute_into(objects, &order, &mut grouped);
+            if let Some(ids) = self.frame_object_ids.as_mut()
+                && ids.len() == order.len()
+            {
+                *ids = batching::permute(ids, &order);
             }
-            None => objects,
+            &grouped[..]
+        } else {
+            objects
         };
         let t1 = std::time::Instant::now();
         let mut frame = self.begin_frame_state(objects, surface_view);
@@ -154,6 +158,11 @@ impl Renderer {
             self.frame_usage_mismatches = frame.usage.mismatches();
         }
         let t2 = self.finish_frame(frame);
+        // Return grouping buffers to their pools (frame consumed, borrows ended).
+        self.object_pool.put(widened);
+        self.object_pool.put(grouped);
+        self.index_pool.put(order);
+        self.bool_pool.put(visible);
         let t3 = std::time::Instant::now();
         self.last_cpu_timings = FrameCpuTimings {
             prepare_ms: ms_between(t0, t1),
@@ -290,9 +299,13 @@ impl Renderer {
         // to set DirectionalLight::vsm.
         if self.vsm_enabled && self.light_uniform.soft_shadows != 2 {
             self.light_uniform.soft_shadows = 2;
-            let bytes = bytemuck::bytes_of(&self.light_uniform).to_vec();
-            self.staging_ring
-                .write_immediate(&self.queue, &self.light_buffer, 0, &bytes, false);
+            self.staging_ring.write_immediate(
+                &self.queue,
+                &self.light_buffer,
+                0,
+                bytemuck::bytes_of(&self.light_uniform),
+                false,
+            );
         }
 
         // ── TAA jitter injection ────────────────────────────────────────────
@@ -396,7 +409,8 @@ impl Renderer {
         f.touch("vsm_pool");
         let objects = f.objects;
         let cam_eye = f.cam_eye;
-        let atlas_jobs = self.prepare_point_atlas_jobs(objects, cam_eye);
+        let mut atlas_jobs = std::mem::take(&mut self.atlas_jobs_scratch);
+        self.prepare_point_atlas_jobs(objects, cam_eye, &mut atlas_jobs);
 
         let atlas_ctx = AtlasContext {
             device: &self.device,
@@ -428,19 +442,21 @@ impl Renderer {
 
             // Per-page PageDrawInfo packed into the dynamic-offset uniform
             // (256-byte stride, one entry per dirty page).
-            let mut pageinfo_scratch: Vec<u8> = Vec::with_capacity(dirty.len() * 256);
-            let mut page_vps: Vec<Mat4> = Vec::with_capacity(dirty.len());
+            self.pageinfo_scratch.clear();
+            self.pageinfo_scratch.reserve(dirty.len() * 256);
+            self.page_vps_scratch.clear();
+            self.page_vps_scratch.reserve(dirty.len());
             for &(level, px, py, _phys) in &dirty {
                 let vp = self.vsm_clipmap.page_view_proj(level as usize, px, py);
-                page_vps.push(vp);
+                self.page_vps_scratch.push(vp);
                 let mut page_info = [0u8; 80];
                 page_info[..64].copy_from_slice(bytemuck::bytes_of(&vp.to_cols_array_2d()));
-                pageinfo_scratch.extend_from_slice(&page_info);
-                pageinfo_scratch.extend_from_slice(&[0u8; 176]);
+                self.pageinfo_scratch.extend_from_slice(&page_info);
+                self.pageinfo_scratch.extend_from_slice(&[0u8; 176]);
             }
-            if !pageinfo_scratch.is_empty() {
+            if !self.pageinfo_scratch.is_empty() {
                 self.queue
-                    .write_buffer(&self.vsm_pageinfo_buffer, 0, &pageinfo_scratch);
+                    .write_buffer(&self.vsm_pageinfo_buffer, 0, &self.pageinfo_scratch);
             }
 
             let vsm_ctx = VsmContext {
@@ -463,7 +479,7 @@ impl Renderer {
                             self.vg_system.as_ref(),
                         )
                     },
-                    || record_vsm_pages(&vsm_ctx, &dirty, &page_vps, objects),
+                    || record_vsm_pages(&vsm_ctx, &dirty, &self.page_vps_scratch, objects),
                 );
                 f.mt_cmd_buffers.push(atlas_cmd);
                 f.mt_cmd_buffers.push(vsm_cmd);
@@ -474,8 +490,12 @@ impl Renderer {
                     objects,
                     self.vg_system.as_ref(),
                 ));
-                f.mt_cmd_buffers
-                    .push(record_vsm_pages(&vsm_ctx, &dirty, &page_vps, objects));
+                f.mt_cmd_buffers.push(record_vsm_pages(
+                    &vsm_ctx,
+                    &dirty,
+                    &self.page_vps_scratch,
+                    objects,
+                ));
             }
             self.vsm_clipmap.mark_pages_cached(&dirty);
         } else {
@@ -486,6 +506,7 @@ impl Renderer {
                 self.vg_system.as_ref(),
             ));
         }
+        self.atlas_jobs_scratch = atlas_jobs;
     }
 
     fn pass_frame_tail(&mut self, f: &mut FrameState<'_>) {

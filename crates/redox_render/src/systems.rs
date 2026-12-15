@@ -423,6 +423,9 @@ struct CachedEntry {
 #[derive(Default)]
 pub struct RenderExtractCache {
     entries: HashMap<Entity, CachedEntry>,
+    /// Reused "yielded this extract" set (F12-06): cleared per call,
+    /// capacity persists across frames.
+    yielded_scratch: HashSet<Entity>,
     rebuilds: u64,
     reuses: u64,
 }
@@ -460,7 +463,8 @@ impl RenderExtractCache {
     /// unresolvable) are pruned.
     pub fn extract(&mut self, world: &World, renderer: &mut Renderer, out: &mut Vec<RenderObject>) {
         out.clear();
-        let mut yielded: HashSet<Entity> = HashSet::new();
+        self.yielded_scratch.clear();
+        let yielded = &mut self.yielded_scratch;
 
         for (entity, transform, mesh, material) in world
             .query::<(Entity, &Transform, &MeshHandle, &MaterialHandle)>()

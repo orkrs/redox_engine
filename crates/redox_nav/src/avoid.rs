@@ -183,6 +183,20 @@ impl NavWorld {
         dt: f32,
         poses: &[(NavAgentId, Vec3, Vec3)],
     ) -> Vec<(NavAgentId, Vec3)> {
+        let mut out = Vec::new();
+        self.update_agents_into(dt, poses, &mut out);
+        out
+    }
+
+    /// [`update_agents`](Self::update_agents) into a caller-owned buffer
+    /// (cleared first), so per-frame callers reuse one allocation (F12-06).
+    pub fn update_agents_into(
+        &mut self,
+        dt: f32,
+        poses: &[(NavAgentId, Vec3, Vec3)],
+        out: &mut Vec<(NavAgentId, Vec3)>,
+    ) {
+        out.clear();
         for &(id, position, velocity) in poses {
             if let Some(agent) = self.archipelago.get_agent_mut(id.0) {
                 agent.position = backend::to_lm(position);
@@ -195,10 +209,12 @@ impl NavWorld {
             .iter()
             .all(|&(id, _, _)| self.cached_desired.contains_key(&id));
         if self.avoid_acc < interval && cache_complete {
-            return poses
-                .iter()
-                .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v)))
-                .collect();
+            out.extend(
+                poses
+                    .iter()
+                    .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v))),
+            );
+            return;
         }
         let step_dt = self.avoid_acc.min(0.25);
         self.avoid_acc = 0.0;
@@ -208,14 +224,15 @@ impl NavWorld {
                     self.cached_desired.insert(id, Vec3::ZERO);
                 }
             }
-            return poses
-                .iter()
-                .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v)))
-                .collect();
+            out.extend(
+                poses
+                    .iter()
+                    .filter_map(|&(id, _, _)| self.cached_desired.get(&id).map(|v| (id, *v))),
+            );
+            return;
         }
         self.archipelago.update(step_dt);
         self.avoid_ticks += 1;
-        let mut out = Vec::with_capacity(poses.len());
         for &(id, _, _) in poses {
             if let Some(agent) = self.archipelago.get_agent(id.0) {
                 let velocity = backend::from_lm(*agent.get_desired_velocity());
@@ -223,12 +240,11 @@ impl NavWorld {
                 out.push((id, velocity));
             }
         }
-        out
     }
 
     /// True when every listed agent is goal-less and no two agents of the world (listed or
     /// not) stand within `neighbour_distance` of a listed one: nobody can move or be pushed.
-    fn agents_asleep(&self, poses: &[(NavAgentId, Vec3, Vec3)]) -> bool {
+    fn agents_asleep(&mut self, poses: &[(NavAgentId, Vec3, Vec3)]) -> bool {
         if poses.is_empty() {
             return true;
         }
@@ -238,26 +254,35 @@ impl NavWorld {
         if !goal_less {
             return false;
         }
-        let mut grid = crate::grid::UniformGrid::new(2.0)
-            .unwrap_or_else(|| crate::grid::UniformGrid::new(1.0).expect("positive cell size"));
-        let mut slot_of: std::collections::HashMap<AgentHandle, usize> =
-            std::collections::HashMap::new();
+        // Reused grid/slot scratch (F12-06): capacities persist across calls
+        // instead of a fresh grid + hash map per due tick.
+        let grid = self.asleep_grid.get_or_insert_with(|| {
+            crate::grid::UniformGrid::new(2.0)
+                .unwrap_or_else(|| crate::grid::UniformGrid::new(1.0).expect("positive cell size"))
+        });
+        grid.clear();
+        self.asleep_slots.clear();
         for (slot, handle) in self.archipelago.get_agent_ids().enumerate() {
             let Some(agent) = self.archipelago.get_agent(handle) else {
                 continue;
             };
             let position = backend::from_lm(agent.position);
             grid.insert(slot, position.x, position.z);
-            slot_of.insert(handle, slot);
+            self.asleep_slots.insert(handle, slot);
         }
-        let mut near: Vec<usize> = Vec::new();
+        self.asleep_near.clear();
         for &(id, position, _) in poses {
-            let Some(&slot) = slot_of.get(&id.0) else {
+            let Some(&slot) = self.asleep_slots.get(&id.0) else {
                 continue;
             };
-            near.clear();
-            grid.query(position.x, position.z, self.neighbour_distance, &mut near);
-            if near.iter().any(|&other| other != slot) {
+            self.asleep_near.clear();
+            grid.query(
+                position.x,
+                position.z,
+                self.neighbour_distance,
+                &mut self.asleep_near,
+            );
+            if self.asleep_near.iter().any(|&other| other != slot) {
                 return false;
             }
         }

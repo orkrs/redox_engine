@@ -15,24 +15,44 @@ use crate::systems::RenderObject;
 /// Visible objects come first, sorted by (mesh, material); culled objects go last so they cannot
 /// split a group. The sort is stable, so objects with equal keys keep their relative order.
 pub(crate) fn draw_order(objects: &[RenderObject], visible: &[bool]) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    draw_order_into(objects, visible, &mut out).then_some(out)
+}
+
+/// [`draw_order`] into a caller-owned buffer (F12-06 scratch reuse):
+/// returns `false` (and clears `out`) when the list is already grouped.
+pub(crate) fn draw_order_into(
+    objects: &[RenderObject],
+    visible: &[bool],
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
     if objects.len() < 2 || visible.len() != objects.len() {
-        return None;
+        return false;
     }
     let key = |i: usize| {
         let o = &objects[i];
         (!visible[i], o.mesh_index, o.material_index)
     };
     if (1..objects.len()).all(|i| key(i - 1) <= key(i)) {
-        return None;
+        return false;
     }
-    let mut order: Vec<usize> = (0..objects.len()).collect();
-    order.sort_by_key(|&i| key(i));
-    Some(order)
+    out.extend(0..objects.len());
+    out.sort_by_key(|&i| key(i));
+    true
 }
 
 /// Reorders `items` so that `items[k]` becomes the old `items[order[k]]`.
 pub(crate) fn permute<T: Clone>(items: &[T], order: &[usize]) -> Vec<T> {
-    order.iter().map(|&i| items[i].clone()).collect()
+    let mut out = Vec::new();
+    permute_into(items, order, &mut out);
+    out
+}
+
+/// [`permute`] into a caller-owned buffer (elements cloned, buffer reused).
+pub(crate) fn permute_into<T: Clone>(items: &[T], order: &[usize], out: &mut Vec<T>) {
+    out.clear();
+    out.extend(order.iter().map(|&i| items[i].clone()));
 }
 
 /// Iterator over runs of consecutive included indices whose neighbours belong to the same group.

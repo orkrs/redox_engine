@@ -43,6 +43,13 @@ pub struct NavWorld {
     pub(crate) pending_tiles: VecDeque<(i32, i32)>,
     pub(crate) pending_set: HashSet<(i32, i32)>,
     pub(crate) tile_budget: Option<usize>,
+    /// Reused per-frame system buffers (F12-06); taken out by the systems
+    /// for the duration of a call, capacities persist across frames.
+    pub(crate) scratch: crate::systems::NavSystemScratch,
+    /// Reused sleep-check grid/state (F12-06).
+    pub(crate) asleep_grid: Option<crate::grid::UniformGrid>,
+    pub(crate) asleep_slots: HashMap<crate::backend::AgentHandle, usize>,
+    pub(crate) asleep_near: Vec<usize>,
 }
 
 impl NavWorld {
@@ -73,6 +80,10 @@ impl NavWorld {
             pending_tiles: VecDeque::new(),
             pending_set: HashSet::new(),
             tile_budget: None,
+            scratch: crate::systems::NavSystemScratch::default(),
+            asleep_grid: None,
+            asleep_slots: HashMap::new(),
+            asleep_near: Vec::new(),
         };
         for tile in &data.tiles {
             world.tiles.insert(tile.coord, tile.clone());
