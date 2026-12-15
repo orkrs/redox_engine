@@ -28,3 +28,7 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 [[bench]]
 name = "avoidance"
 harness = false
+
+[[bench]]
+name = "nav_systems"
+harness = false

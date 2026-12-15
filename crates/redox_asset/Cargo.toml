@@ -51,3 +51,7 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 [[bench]]
 name = "ktx2"
 harness = false
+
+[[bench]]
+name = "load"
+harness = false

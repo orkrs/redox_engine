@@ -35,7 +35,7 @@ fn grid(n: u32) -> Mesh {
 fn bench_build(c: &mut Criterion) {
     let config = LodChainConfig::default();
     let mut group = c.benchmark_group("build_vg_asset");
-    group.sample_size(10);
+    group.sample_size(50);
     for n in [64u32, 128] {
         let mesh = grid(n);
         group.bench_function(

@@ -5,6 +5,7 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use redox_anim::SkinnedGeometry;
 use redox_anim::skeleton::{AnimationClip, ClipSampler, Keyframe, LocalPose, Pose, Skeleton};
+use redox_anim::skinning::MorphTarget;
 use redox_math::{Mat4, Quat, Vec3};
 
 const BONES: usize = 64;
@@ -117,6 +118,35 @@ fn bench_deform(c: &mut Criterion) {
         b.iter(|| {
             geometry.deform_into(black_box(&skin), &mut positions, &mut normals);
             black_box(positions.len())
+        })
+    });
+
+    // F12-05: morph path — two targets over the same 50k vertices. The
+    // current implementation allocates full temp arrays per call; this bench
+    // is the regression anchor for the F12-06 temp-free blend.
+    let mut morphed = geometry.clone();
+    for t in 0..2 {
+        morphed.morph_targets.push(MorphTarget {
+            name: format!("morph{t}"),
+            positions: (0..VERTICES)
+                .map(|v| [0.001 * t as f32, (v % 7) as f32 * 0.0001, 0.0])
+                .collect(),
+            normals: (0..VERTICES).map(|_| [0.0, 0.0, 0.01 * t as f32]).collect(),
+            tangents: Vec::new(),
+        });
+    }
+    let weights = [0.5, 0.25];
+    let (mut mpos, mut mnorm, mut mtan) = (Vec::new(), Vec::new(), Vec::new());
+    c.bench_function("deform_morphed_all_into_50k_vertices", |b| {
+        b.iter(|| {
+            morphed.deform_morphed_all_into(
+                black_box(&skin),
+                black_box(&weights),
+                &mut mpos,
+                &mut mnorm,
+                &mut mtan,
+            );
+            black_box(mpos.len())
         })
     });
 }

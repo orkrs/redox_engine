@@ -3,6 +3,37 @@
 Run: `cargo bench -p redox_ecs --bench world`. Numbers are from the developer machine
 (Windows 11, release profile, 2026-10-17) and are a baseline for regressions, not a promise.
 
+## Curated criterion suite + nightly trend (F12-05)
+
+The maintained set (54 benches) runs nightly in `.github/workflows/bench-nightly.yml`
+(`--sample-size 50 --warm-up-time 2 --measurement-time 3`, `--save-baseline nightly`).
+Committed baselines live in `benches/baselines/` (seeded 2026-12-15 on the Linux dev
+machine, i5-12400F; refresh via `python3 scripts/bench_baselines.py save` after a
+reviewed green run). `scripts/bench_trend.py` appends each run's means to
+`docs/benchmarks/trend.jsonl` and redraws `docs/benchmarks/trend.svg`; a >10% worsening
+of the last-7 median vs the previous-7 median is flagged as a warning (non-blocking —
+hosted-runner noise). Publishing is maintainer-refresh: workflow artifacts carry the
+raw criterion output; committed trend files update on review.
+
+| Area | Command |
+|---|---|
+| ECS spawn/query + despawn | `cargo bench -p redox_ecs --bench world` |
+| ECS Commands record/apply | `cargo bench -p redox_ecs --bench commands` |
+| Dispatcher run (seq/parallel/conflict/run_if/timing) | `cargo bench -p redox_core --bench dispatcher` |
+| Asset load (pak open/read, glTF, PNG decode, hash) | `cargo bench -p redox_asset --bench load` |
+| KTX2 decode | `cargo bench -p redox_asset --bench ktx2` |
+| Nav avoidance backend (+ radius sweep) | `cargo bench -p redox_nav --bench avoidance` |
+| Nav ECS systems (avoid+move) | `cargo bench -p redox_nav --bench nav_systems` |
+| Skinning CPU (+ morph deform) | `cargo bench -p redox_anim --bench skinning` |
+| VG/meshlet build | `cargo bench -p redox_render --bench meshlets` |
+
+Manual-only measurements (need a GPU adapter or the editor harness; listed in the
+nightly summary as SKIPPED so they never silently vanish): `redox_render` GPU suites
+(`gpu_skinning` thresholds, `object_count_bench`, `gi_bench`, `gi_cards_bench`,
+`velocity_cost`, `tsr`, `motion_blur_spread`, `vg_dag_frame`, `wave7_gpu`, `sss_gpu`,
+`fog_shafts_gpu`), editor scene-io/asset-scan numbers (`redox_editor` bench tests),
+outliner 50k build (`redox_editor_scene`).
+
 | Benchmark | Time |
 |---|---|
 | `spawn_bundle_100k` (two components per entity) | ~17.5 ms |

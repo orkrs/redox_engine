@@ -4583,6 +4583,7 @@ name = "redox_core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "criterion",
  "egui",
  "egui-wgpu",
  "env_logger",

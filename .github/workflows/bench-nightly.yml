@@ -1,0 +1,65 @@
+# Curated criterion suite (F12-05): nightly trend, not a PR gate.
+#
+# Baselines committed under benches/baselines/ are materialized into
+# target/criterion before the run so criterion's own --baseline nightly
+# comparison has a reference; scripts/bench_trend.py then appends today's
+# means to docs/benchmarks/trend.jsonl and redraws trend.svg. Publishing is
+# maintainer-refresh for now (read-only token): review the artifact, run
+# `python3 scripts/bench_baselines.py save`, commit seeds + trend files.
+# GPU-only ignored measurements cannot run here (no Vulkan adapter on hosted
+# runners) and are listed as SKIPPED by bench_trend.py so they stay visible.
+
+name: bench-nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: criterion nightly trend
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC: gcc
+      CXX: g++
+      VK_DRIVER_FILES: /does-not-exist-redox-ci
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libdbus-1-dev libudev-dev spirv-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: materialize committed baselines
+        run: python3 scripts/bench_baselines.py materialize
+      - name: run curated criterion suite
+        run: |
+          set -e
+          flags="--save-baseline nightly --sample-size 50 --warm-up-time 2 --measurement-time 3"
+          cargo bench -p redox_ecs    --bench world        -- $flags
+          cargo bench -p redox_ecs    --bench commands     -- $flags
+          cargo bench -p redox_core   --bench dispatcher   -- $flags
+          cargo bench -p redox_asset  --bench ktx2         -- $flags
+          cargo bench -p redox_asset  --bench load         -- $flags
+          cargo bench -p redox_nav    --bench avoidance    -- $flags
+          cargo bench -p redox_nav    --bench nav_systems  -- $flags
+          cargo bench -p redox_anim   --bench skinning     -- $flags
+          cargo bench -p redox_render --bench meshlets     -- $flags
+      - name: trend + regression report (non-blocking)
+        run: python3 scripts/bench_trend.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: criterion-nightly
+          path: |
+            target/criterion
+            docs/benchmarks
+          retention-days: 30

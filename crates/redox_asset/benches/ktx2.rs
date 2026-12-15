@@ -33,7 +33,7 @@ fn texture(size: u32) -> Ktx2Texture {
 
 fn bench_load(c: &mut Criterion) {
     let mut group = c.benchmark_group("ktx2_load_bc7");
-    group.sample_size(10);
+    group.sample_size(50);
     for size in [1024u32, 4096] {
         let tex = texture(size);
         let plain = tex.to_ktx2_bytes(false);

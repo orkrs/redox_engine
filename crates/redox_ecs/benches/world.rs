@@ -67,6 +67,29 @@ fn bench_migration(c: &mut Criterion) {
     });
 }
 
+fn bench_despawn(c: &mut Criterion) {
+    c.bench_function("despawn_10k", |b| {
+        b.iter_batched(
+            || {
+                let mut world = World::new();
+                let entities: Vec<_> = (0..10_000)
+                    .map(|i| {
+                        world.spawn_bundle((Position(i as f32, 0.0, 0.0), Velocity(1.0, 0.0, 0.0)))
+                    })
+                    .collect();
+                (world, entities)
+            },
+            |(mut world, entities)| {
+                for e in entities {
+                    world.despawn(e);
+                }
+                black_box(world)
+            },
+            BatchSize::LargeInput,
+        )
+    });
+}
+
 fn bench_sparse(c: &mut Criterion) {
     c.bench_function("sparse_insert_10k", |b| {
         b.iter_batched(
@@ -113,6 +136,7 @@ criterion_group!(
     bench_spawn,
     bench_iterate,
     bench_migration,
-    bench_sparse
+    bench_sparse,
+    bench_despawn
 );
 criterion_main!(benches);

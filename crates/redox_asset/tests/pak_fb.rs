@@ -86,29 +86,3 @@ fn fb_index_corruption_never_panics() {
         let _ = PakReader::open(&truncated);
     }
 }
-
-#[test]
-#[ignore = "release measurement: cargo test -p redox_asset --features pak-fb-index --release --test pak_fb fb_index_sizes_and_open_times -- --ignored --nocapture"]
-fn fb_index_sizes_and_open_times() {
-    let dir = TempDir::new("bench");
-    for entries in [100usize, 1_000, 10_000, 50_000] {
-        let manual = build_pak(&dir, false, entries);
-        let fb = build_pak(&dir, true, entries);
-        let manual_len = std::fs::metadata(&manual).unwrap().len();
-        let fb_len = std::fs::metadata(&fb).unwrap().len();
-        let timed_open = |path: &PathBuf| {
-            let reps = 30;
-            let start = std::time::Instant::now();
-            for _ in 0..reps {
-                let reader = PakReader::open(path).unwrap();
-                assert_eq!(reader.names().count(), entries);
-            }
-            start.elapsed().as_secs_f64() * 1e3 / reps as f64
-        };
-        eprintln!(
-            "{entries} entries: manual {manual_len} B open {:.3} ms | fb {fb_len} B open {:.3} ms",
-            timed_open(&manual),
-            timed_open(&fb)
-        );
-    }
-}

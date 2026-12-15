@@ -51,12 +51,17 @@ fn floor() -> NavWorld {
     NavWorld::from_data(&data).expect("floor tile is valid")
 }
 
-fn crowd(world: &mut NavWorld, count: u16, goal: bool) -> Vec<(NavAgentId, Vec3, Vec3)> {
+fn crowd(
+    world: &mut NavWorld,
+    count: u16,
+    goal: bool,
+    params: AvoidanceParams,
+) -> Vec<(NavAgentId, Vec3, Vec3)> {
     let mut agents = Vec::new();
     for i in 0..count {
         let start = p(1.5 + f32::from(i % 20) * 0.8, 1.0 + f32::from(i / 20) * 0.8);
         let id = world
-            .add_agent(start, 0.3, 2.0, AvoidanceParams::default())
+            .add_agent(start, 0.3, 2.0, params)
             .expect("agent params are valid");
         world.set_goal(id, goal.then(|| p(27.0, 6.0)));
         agents.push((id, start, Vec3::ZERO));
@@ -78,7 +83,7 @@ fn bench_avoidance(c: &mut Criterion) {
     for count in [50_u16, 100, 200, 400] {
         // Amortised cost per frame call with the default 20 Hz throttle.
         let mut world = floor();
-        let mut agents = crowd(&mut world, count, true);
+        let mut agents = crowd(&mut world, count, true, AvoidanceParams::default());
         group.bench_function(format!("{count}_throttled_call"), |b| {
             b.iter(|| {
                 let desired = world.update_agents(black_box(1.0 / 60.0), black_box(&agents));
@@ -92,7 +97,7 @@ fn bench_avoidance(c: &mut Criterion) {
             avoid_hz: 0.0,
             path_hz: 4.0,
         });
-        let mut agents = crowd(&mut world, count, true);
+        let mut agents = crowd(&mut world, count, true, AvoidanceParams::default());
         group.bench_function(format!("{count}_due_tick"), |b| {
             b.iter(|| {
                 let desired = world.update_agents(black_box(1.0 / 60.0), black_box(&agents));
@@ -102,7 +107,7 @@ fn bench_avoidance(c: &mut Criterion) {
         });
         // No goals: agents sleep, the backend never ticks.
         let mut world = floor();
-        let mut agents = crowd(&mut world, count, false);
+        let mut agents = crowd(&mut world, count, false, AvoidanceParams::default());
         group.bench_function(format!("{count}_no_goal"), |b| {
             b.iter(|| {
                 let desired = world.update_agents(black_box(1.0 / 60.0), black_box(&agents));
@@ -114,5 +119,32 @@ fn bench_avoidance(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_avoidance);
+/// Neighbourhood-radius sweep at 200 agents, every call a backend tick
+/// (folded in from the former ignored `profile_update_agents` test): how the
+/// due-tick cost scales with the ORCA neighbourhood each agent considers.
+fn bench_radius(c: &mut Criterion) {
+    let mut group = c.benchmark_group("avoidance_radius");
+    for radius in [0.1_f32, 1.0, 2.0, 5.0] {
+        let mut world = floor();
+        world.set_avoidance_settings(AvoidanceSettings {
+            avoid_hz: 0.0,
+            path_hz: 4.0,
+        });
+        let params = AvoidanceParams {
+            neighbour_distance: radius,
+            ..AvoidanceParams::default()
+        };
+        let mut agents = crowd(&mut world, 200, true, params);
+        group.bench_function(format!("200_due_tick_r{radius}"), |b| {
+            b.iter(|| {
+                let desired = world.update_agents(black_box(1.0 / 60.0), black_box(&agents));
+                integrate(&mut agents, &desired);
+                black_box(desired.len())
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_avoidance, bench_radius);
 criterion_main!(benches);

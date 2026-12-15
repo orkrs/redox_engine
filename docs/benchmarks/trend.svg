@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="420" viewBox="0 0 1100 420" font-family="monospace" font-size="11">
+<rect width="100%" height="100%" fill="#11131a"/>
+<text x="70" y="18" fill="#ccc">bench trend (normalized, first point = 100%; band 80%-125%)</text>
+<line x1="70" y1="380.0" x2="1080" y2="380.0" stroke="#333" stroke-dasharray="3 3"/><text x="64" y="384.0" fill="#888" text-anchor="end">80%</text>
+<line x1="70" y1="302.2" x2="1080" y2="302.2" stroke="#333" stroke-dasharray="3 3"/><text x="64" y="306.2" fill="#888" text-anchor="end">90%</text>
+<line x1="70" y1="224.4" x2="1080" y2="224.4" stroke="#333" stroke-dasharray="3 3"/><text x="64" y="228.4" fill="#888" text-anchor="end">100%</text>
+<line x1="70" y1="146.7" x2="1080" y2="146.7" stroke="#333" stroke-dasharray="3 3"/><text x="64" y="150.7" fill="#888" text-anchor="end">110%</text>
+<line x1="70" y1="30.0" x2="1080" y2="30.0" stroke="#333" stroke-dasharray="3 3"/><text x="64" y="34.0" fill="#888" text-anchor="end">125%</text>
+<polyline fill="none" stroke="#4da3ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="398" fill="#4da3ff">add_component_10k</text>
+<polyline fill="none" stroke="#ff9f43" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="398" fill="#ff9f43">asset_load/pak_open_1000</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="398" fill="#2ed573">asset_load/pak_read_entry</text>
+<polyline fill="none" stroke="#ff6b81" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="398" fill="#ff6b81">avoidance/100_due_tick</text>
+<polyline fill="none" stroke="#eccc68" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="384" fill="#eccc68">avoidance/100_no_goal</text>
+<polyline fill="none" stroke="#7bed9f" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="384" fill="#7bed9f">avoidance/100_throttled_call</text>
+<polyline fill="none" stroke="#70a1ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="384" fill="#70a1ff">avoidance/200_due_tick</text>
+<polyline fill="none" stroke="#ffa502" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="384" fill="#ffa502">avoidance/200_no_goal</text>
+<polyline fill="none" stroke="#ff6348" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="370" fill="#ff6348">avoidance/200_throttled_call</text>
+<polyline fill="none" stroke="#5352ed" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="370" fill="#5352ed">avoidance/400_due_tick</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="370" fill="#2ed573">avoidance/400_no_goal</text>
+<polyline fill="none" stroke="#e84118" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="370" fill="#e84118">avoidance/400_throttled_call</text>
+<polyline fill="none" stroke="#4da3ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="356" fill="#4da3ff">avoidance/50_due_tick</text>
+<polyline fill="none" stroke="#ff9f43" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="356" fill="#ff9f43">avoidance/50_no_goal</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="356" fill="#2ed573">avoidance/50_throttled_call</text>
+<polyline fill="none" stroke="#ff6b81" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="356" fill="#ff6b81">avoidance_radius/200_due_tick_r0.1</text>
+<polyline fill="none" stroke="#eccc68" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="342" fill="#eccc68">avoidance_radius/200_due_tick_r1</text>
+<polyline fill="none" stroke="#7bed9f" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="342" fill="#7bed9f">avoidance_radius/200_due_tick_r2</text>
+<polyline fill="none" stroke="#70a1ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="342" fill="#70a1ff">avoidance_radius/200_due_tick_r5</text>
+<polyline fill="none" stroke="#ffa502" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="342" fill="#ffa502">build_vg_asset/32k_triangles</text>
+<polyline fill="none" stroke="#ff6348" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="328" fill="#ff6348">build_vg_asset/8k_triangles</text>
+<polyline fill="none" stroke="#5352ed" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="328" fill="#5352ed">clip_sample_128_bones</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="328" fill="#2ed573">clip_sample_64_bones</text>
+<polyline fill="none" stroke="#e84118" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="328" fill="#e84118">clip_sampler_into_128_bones</text>
+<polyline fill="none" stroke="#4da3ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="314" fill="#4da3ff">commands/record_apply_despawn_1000</text>
+<polyline fill="none" stroke="#ff9f43" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="314" fill="#ff9f43">commands/record_apply_spawn_1000</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="314" fill="#2ed573">commands/record_despawn_1000</text>
+<polyline fill="none" stroke="#ff6b81" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="314" fill="#ff6b81">commands/record_insert_1000</text>
+<polyline fill="none" stroke="#eccc68" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="300" fill="#eccc68">commands/record_spawn_1000</text>
+<polyline fill="none" stroke="#7bed9f" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="300" fill="#7bed9f">content_hash_1mib</text>
+<polyline fill="none" stroke="#70a1ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="300" fill="#70a1ff">deform_into_50k_vertices</text>
+<polyline fill="none" stroke="#ffa502" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="300" fill="#ffa502">deform_morphed_all_into_50k_vertices</text>
+<polyline fill="none" stroke="#ff6348" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="286" fill="#ff6348">despawn_10k</text>
+<polyline fill="none" stroke="#5352ed" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="286" fill="#5352ed">dispatcher/parallel_10_run</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="286" fill="#2ed573">dispatcher/parallel_conflict_10_run</text>
+<polyline fill="none" stroke="#e84118" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="286" fill="#e84118">dispatcher/seq_10_run</text>
+<polyline fill="none" stroke="#4da3ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="272" fill="#4da3ff">dispatcher/seq_10_timing_on</text>
+<polyline fill="none" stroke="#ff9f43" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="272" fill="#ff9f43">dispatcher/seq_1_run</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="272" fill="#2ed573">dispatcher/seq_50_run</text>
+<polyline fill="none" stroke="#ff6b81" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="272" fill="#ff6b81">gltf_load_empty_scene</text>
+<polyline fill="none" stroke="#eccc68" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="258" fill="#eccc68">image_decode_512_png</text>
+<polyline fill="none" stroke="#7bed9f" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="258" fill="#7bed9f">iter_100k</text>
+<polyline fill="none" stroke="#70a1ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="258" fill="#70a1ff">ktx2_load_bc7/1024px_stored</text>
+<polyline fill="none" stroke="#ffa502" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="258" fill="#ffa502">ktx2_load_bc7/1024px_zstd_25pct</text>
+<polyline fill="none" stroke="#ff6348" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="244" fill="#ff6348">ktx2_load_bc7/4096px_stored</text>
+<polyline fill="none" stroke="#5352ed" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="244" fill="#5352ed">ktx2_load_bc7/4096px_zstd_26pct</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="244" fill="#2ed573">nav_systems/avoid_move_200</text>
+<polyline fill="none" stroke="#e84118" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="244" fill="#e84118">nav_systems/avoid_move_50</text>
+<polyline fill="none" stroke="#4da3ff" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="230" fill="#4da3ff">par_iter_100k</text>
+<polyline fill="none" stroke="#ff9f43" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="230" fill="#ff9f43">pose_skin_matrices_64_bones</text>
+<polyline fill="none" stroke="#2ed573" stroke-width="1.6" points="70.0,224.4"/>
+<text x="590" y="230" fill="#2ed573">run_if_false_10</text>
+<polyline fill="none" stroke="#ff6b81" stroke-width="1.6" points="70.0,224.4"/>
+<text x="850" y="230" fill="#ff6b81">sparse_insert_10k</text>
+<polyline fill="none" stroke="#eccc68" stroke-width="1.6" points="70.0,224.4"/>
+<text x="70" y="216" fill="#eccc68">sparse_query_10k</text>
+<polyline fill="none" stroke="#7bed9f" stroke-width="1.6" points="70.0,224.4"/>
+<text x="330" y="216" fill="#7bed9f">spawn_bundle_100k</text>
+</svg>

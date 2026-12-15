@@ -67,6 +67,11 @@ rand = "0.10"
 kira = { workspace = true }
 # Для benchmark: замер памяти (RSS)
 memory-stats = "1.1"
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 # RenderDoc capture loader shared by windowed examples (F12-02).
 renderdoc-sys = "1.1"
 libloading = "0.8"
+
+[[bench]]
+name = "dispatcher"
+harness = false
