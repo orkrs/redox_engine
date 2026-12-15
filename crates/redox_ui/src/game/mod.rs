@@ -9,6 +9,7 @@
 //! * [`focus`]: [`Focus`] moves a selection between buttons with the d-pad or arrow keys.
 //! * [`screens`]: [`ScreenStack`] for menus, pause and dialogs; only the top screen gets input.
 //! * [`paint`]: draws a laid-out tree with egui's painter (fonts come from egui).
+//! * [`text_edit`]: caller-held editing state for text fields (snapshot-only widget side).
 //!
 //! ```
 //! use redox_ui::game::*;
@@ -22,6 +23,7 @@ pub mod layout;
 pub mod loc;
 pub mod paint;
 pub mod screens;
+pub mod text_edit;
 
 pub use focus::{Direction, Focus};
 pub use layout::{
@@ -30,3 +32,4 @@ pub use layout::{
 };
 pub use loc::Localization;
 pub use screens::{Screen, ScreenStack};
+pub use text_edit::{TextEditDisplay, TextEditState};

@@ -1,4 +1,4 @@
-//! What the game remembers between runs: the best time and the chosen language.
+//! What the game remembers between runs: the best time, the chosen language and the player name.
 //!
 //! Stored through the engine's `SaveManager` (versioned envelope, backup of the previous file);
 //! the payload is a few `key=value` lines that ignore anything they do not understand.
@@ -20,6 +20,8 @@ pub struct Progress {
     pub best_seconds: Option<f32>,
     /// Language code chosen in the menu.
     pub language: Option<String>,
+    /// Player name typed into the main-menu text field.
+    pub player_name: Option<String>,
 }
 
 impl Progress {
@@ -44,6 +46,12 @@ impl Progress {
                         progress.language = Some(code.to_string());
                     }
                 }
+                "name" => {
+                    let name = value.trim();
+                    if !name.is_empty() && name.chars().count() <= 32 {
+                        progress.player_name = Some(name.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -58,6 +66,9 @@ impl Progress {
         }
         if let Some(language) = &self.language {
             text.push_str(&format!("language={language}\n"));
+        }
+        if let Some(name) = &self.player_name {
+            text.push_str(&format!("name={name}\n"));
         }
         text
     }
@@ -117,6 +128,7 @@ mod tests {
         let progress = Progress {
             best_seconds: Some(41.25),
             language: Some("ru".into()),
+            player_name: Some("Фокс".into()),
         };
         assert_eq!(Progress::parse(&progress.to_payload()), progress);
         assert_eq!(Progress::parse(""), Progress::default());
@@ -126,14 +138,16 @@ mod tests {
     #[test]
     fn garbage_is_ignored() {
         let text = "nonsense\nbest_seconds=abc\nbest_seconds=-3\nbest_seconds=NaN\nlanguage=\n\
-                    future_key=1\nlanguage=toolonglanguagecode\n";
+                    future_key=1\nlanguage=toolonglanguagecode\nname=\n\
+                    name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         assert_eq!(Progress::parse(text), Progress::default());
         let mixed = "best_seconds = 12.5 \nlanguage = en\nfuture_key=1";
         assert_eq!(
             Progress::parse(mixed),
             Progress {
                 best_seconds: Some(12.5),
-                language: Some("en".into())
+                language: Some("en".into()),
+                player_name: None,
             }
         );
     }
@@ -162,6 +176,7 @@ mod tests {
         let progress = Progress {
             best_seconds: Some(18.5),
             language: Some("ru".into()),
+            player_name: Some("Courier".into()),
         };
         progress.save(&saves);
         assert_eq!(Progress::load(&saves), progress);

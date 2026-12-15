@@ -5,6 +5,7 @@
 //! flat, paint-ordered list of rectangles ([`LaidUi`]).
 
 use super::loc::Localization;
+use super::text_edit::{TextEditDisplay, TextEditState};
 
 /// An axis-aligned rectangle (x right, y down).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -155,6 +156,13 @@ pub enum Kind {
         /// Caption.
         label: Text,
     },
+    /// An editable text field; the caller owns the editing state and passes a snapshot.
+    TextInput {
+        /// Identifier of the field (reported by [`LaidUi::text_input_at`] and focus).
+        id: String,
+        /// The composed display snapshot (value + IME preedit + caret/selection ranges).
+        display: TextEditDisplay,
+    },
     /// A horizontal progress bar (0..1).
     Bar {
         /// Fill amount.
@@ -258,6 +266,20 @@ impl Node {
                 args: Vec::new(),
             },
         };
+        node
+    }
+
+    /// An editable text field showing a snapshot of the caller's editing state.
+    pub fn text_input(id: &str, state: &TextEditState) -> Self {
+        let mut node = Self::new(
+            Kind::TextInput {
+                id: id.into(),
+                display: state.display(),
+            },
+            Dim::Fit,
+            Dim::Fit,
+        );
+        node.padding = 12.0;
         node
     }
 
@@ -365,6 +387,13 @@ pub enum Laid {
         /// Caption.
         label: String,
     },
+    /// An editable text field with its composed display snapshot.
+    TextInput {
+        /// Identifier of the field.
+        id: String,
+        /// Value with the IME composition spliced in, plus caret/selection ranges.
+        display: TextEditDisplay,
+    },
     /// A progress bar.
     Bar(f32),
 }
@@ -388,10 +417,12 @@ pub struct LaidUi {
 }
 
 impl LaidUi {
-    /// Rectangle of the button with this id.
+    /// Rectangle of the button or text field with this id.
     pub fn rect_of(&self, id: &str) -> Option<Rect> {
         self.items.iter().find_map(|item| match &item.kind {
-            Laid::Button { id: b, .. } if b == id => Some(item.rect),
+            Laid::Button { id: b, .. } | Laid::TextInput { id: b, .. } if b == id => {
+                Some(item.rect)
+            }
             _ => None,
         })
     }
@@ -413,6 +444,38 @@ impl LaidUi {
             Laid::Button { id, .. } if item.rect.contains(x, y) => Some(id.clone()),
             _ => None,
         })
+    }
+
+    /// `(id, rect)` of every text field, in tree order.
+    pub fn text_inputs(&self) -> Vec<(String, Rect)> {
+        self.items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                Laid::TextInput { id, .. } => Some((id.clone(), item.rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Id of the text field under a point, if any (topmost wins).
+    pub fn text_input_at(&self, x: f32, y: f32) -> Option<String> {
+        self.items.iter().rev().find_map(|item| match &item.kind {
+            Laid::TextInput { id, .. } if item.rect.contains(x, y) => Some(id.clone()),
+            _ => None,
+        })
+    }
+
+    /// `(id, rect)` of everything focus can land on — buttons and text fields, in tree order.
+    pub fn focusables(&self) -> Vec<(String, Rect)> {
+        self.items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                Laid::Button { id, .. } | Laid::TextInput { id, .. } => {
+                    Some((id.clone(), item.rect))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -508,6 +571,7 @@ fn run(
 fn own_text(node: &Node, ctx: &Ctx) -> Option<String> {
     match &node.kind {
         Kind::Label(t) | Kind::Button { label: t, .. } => Some(t.resolve(ctx.loc)),
+        Kind::TextInput { display, .. } => Some(display.text.clone()),
         _ => None,
     }
 }
@@ -520,6 +584,11 @@ fn natural(node: &Node, ctx: &Ctx) -> (f32, f32) {
             let text = own_text(node, ctx).unwrap_or_default();
             let (w, h) = (ctx.measure)(&text, node.style.font_size);
             (w + pad, h + pad)
+        }
+        Kind::TextInput { .. } => {
+            let text = own_text(node, ctx).unwrap_or_default();
+            let (w, h) = (ctx.measure)(&text, node.style.font_size);
+            ((w + pad).max(80.0), h + pad)
         }
         Kind::Bar { .. } => (240.0 + pad, 18.0 + pad),
         Kind::Spacer => (0.0, 0.0),
@@ -615,6 +684,14 @@ fn place(node: &Node, rect: Rect, ctx: &mut Ctx) {
                 style: node.style,
             });
         }
+        Kind::TextInput { id, display } => ctx.out.push(LaidItem {
+            rect,
+            kind: Laid::TextInput {
+                id: id.clone(),
+                display: display.clone(),
+            },
+            style: node.style,
+        }),
         Kind::Bar { value } => ctx.out.push(LaidItem {
             rect,
             kind: Laid::Bar(*value),

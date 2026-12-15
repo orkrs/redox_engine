@@ -80,6 +80,81 @@ pub fn paint(ui: &LaidUi, painter: &egui::Painter, scale: UiScale, focused: Opti
                     color32(style.color),
                 );
             }
+            Laid::TextInput { id, display } => {
+                let is_focused = focused == Some(id.as_str());
+                let fill = style.background.map_or(
+                    egui::Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        if is_focused { 48 } else { 22 },
+                    ),
+                    color32,
+                );
+                painter.rect_filled(rect, radius, fill);
+                if is_focused {
+                    painter.rect_stroke(
+                        rect,
+                        radius,
+                        egui::Stroke::new(3.0 * scale.scale, color32(style.focus_color)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let font = egui::FontId::proportional(style.font_size * scale.scale);
+                let x_at = |byte_index: usize| -> f32 {
+                    let prefix = &display.text[..byte_index.min(display.text.len())];
+                    let galley = painter.layout_no_wrap(
+                        prefix.to_string(),
+                        font.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    galley.size().x
+                };
+                let inset = 10.0 * scale.scale;
+                let text_x = rect.left() + inset;
+                let center_y = rect.center().y;
+                let band_h = style.font_size * scale.scale * 1.15;
+                if let Some((start, end)) = display.selection {
+                    let highlight = egui::Rect::from_min_size(
+                        egui::pos2(text_x + x_at(start), center_y - band_h * 0.5),
+                        egui::vec2(x_at(end) - x_at(start), band_h),
+                    );
+                    let fc = style.focus_color;
+                    painter.rect_filled(
+                        highlight,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::from_rgba_unmultiplied(fc.0, fc.1, fc.2, 90),
+                    );
+                }
+                painter.text(
+                    egui::pos2(text_x, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    &display.text,
+                    font.clone(),
+                    color32(style.color),
+                );
+                if let Some((start, end)) = display.preedit {
+                    let y = center_y + style.font_size * scale.scale * 0.55;
+                    painter.line_segment(
+                        [
+                            egui::pos2(text_x + x_at(start), y),
+                            egui::pos2(text_x + x_at(end), y),
+                        ],
+                        egui::Stroke::new(1.5 * scale.scale, color32(style.focus_color)),
+                    );
+                }
+                if is_focused {
+                    let x = text_x + x_at(display.cursor.min(display.text.len()));
+                    let half = style.font_size * scale.scale * 0.45;
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, center_y - half),
+                            egui::pos2(x, center_y + half),
+                        ],
+                        egui::Stroke::new(2.0 * scale.scale, color32(style.color)),
+                    );
+                }
+            }
             Laid::Bar(value) => {
                 painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(140));
                 let mut filled = rect;

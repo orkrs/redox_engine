@@ -112,3 +112,48 @@ fn button_hit_testing_returns_the_topmost_button() {
     assert_eq!(ui.button_at(13.0, 3.0).as_deref(), Some("b"));
     assert_eq!(ui.button_at(50.0, 50.0), None);
 }
+
+#[test]
+fn a_text_input_lays_out_its_snapshot_and_joins_the_focus_ring() {
+    let mut state = crate::game::TextEditState::new("abc");
+    state.set_preedit("に", None);
+    let tree = Node::column(0.0)
+        .child(Node::button("ok", "OK").font_size(10.0).padding(0.0))
+        .child(
+            Node::text_input("name", &state)
+                .font_size(10.0)
+                .padding(0.0),
+        );
+    let ui = lay(&tree, 400.0, 200.0);
+
+    let field = ui.rect_of("name").expect("field rect");
+    assert!(
+        field.w >= 80.0,
+        "empty-ish fields keep a minimum width: {field:?}"
+    );
+    assert_eq!(ui.text_inputs().len(), 1);
+    assert_eq!(
+        ui.text_input_at(field.x + 1.0, field.y + 1.0).as_deref(),
+        Some("name")
+    );
+    assert_eq!(ui.button_at(field.x + 1.0, field.y + 1.0), None);
+
+    let focusables = ui.focusables();
+    let ids: Vec<&str> = focusables.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["ok", "name"], "tree order, field included");
+
+    let display = ui
+        .items
+        .iter()
+        .find_map(|i| match &i.kind {
+            Laid::TextInput { display, .. } => Some(display.clone()),
+            _ => None,
+        })
+        .expect("laid text input");
+    assert_eq!(
+        display.text, "abcに",
+        "preedit is spliced into the display text"
+    );
+    assert_eq!(display.preedit, Some((3, 6)));
+    assert_eq!(display.cursor, 6);
+}

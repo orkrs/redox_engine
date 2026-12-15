@@ -7,7 +7,8 @@
 //!   graph (idle/walk/run blend tree, the stick sets the speed). `--procedural-rig` plays the old
 //!   procedural humanoid instead, with an arm-only wave layer and root motion;
 //! * UI: main menu, HUD, pause and win screens with the game UI toolkit, English and Russian
-//!   (with plural forms), keyboard and mouse navigation.
+//!   (with plural forms), keyboard and mouse navigation, plus a player-name text field with
+//!   IME support in the main menu (F11-01).
 //!
 //! Keys: WASD / arrows move, Q/E turn the camera, Space waves, Esc pauses, Enter selects.
 //! Gamepad: left stick moves, right stick turns the camera, A waves and confirms, D-pad moves the
@@ -60,7 +61,7 @@ use redox_render::resource::texture_stream::{StreamConfig, TextureStreamer};
 use redox_render::{RenderObject, Renderer, SkinnedMeshBinding, SkinningMode};
 use redox_ui::UiContext;
 use redox_ui::game::paint::{egui_measure, paint};
-use redox_ui::game::{Direction, Focus, ScreenStack, UiScale, layout_localized};
+use redox_ui::game::{Direction, Focus, ScreenStack, TextEditState, UiScale, layout_localized};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -490,6 +491,11 @@ fn main() {
     let mut screens = ScreenStack::default();
     screens.reset("menu", true);
     let mut focus = Focus::default();
+    focus.set("play");
+    // Player-name field (F11-01): editing state lives here; the widget tree only sees snapshots.
+    let mut name_edit = TextEditState::new(progress.player_name.as_deref().unwrap_or_default());
+    let mut name_was_editing = false;
+    let mut ime_allowed = false;
     let mut input = InputState::new();
     let (mut cursor, mut click, mut wave_pressed) = ((0.0f32, 0.0f32), false, false);
     let mut activate = false;
@@ -524,6 +530,36 @@ fn main() {
                     {
                         if let PhysicalKey::Code(code) = key.physical_key {
                             match code {
+                                // While the name field is editing it owns the keys: Enter/Esc
+                                // blur, editing keys move the caret, everything else is ignored
+                                // (typed text arrives separately through InputState.text).
+                                _ if name_edit.is_editing() => {
+                                    let shift = input.keyboard.is_pressed(KeyCode::ShiftLeft)
+                                        || input.keyboard.is_pressed(KeyCode::ShiftRight);
+                                    match code {
+                                        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape => {
+                                            let typed = input.text.take_typed();
+                                            if !typed.is_empty() {
+                                                name_edit.insert_text(&typed);
+                                            }
+                                            name_edit.set_editing(false);
+                                        }
+                                        KeyCode::Backspace => name_edit.backspace(),
+                                        KeyCode::Delete => name_edit.delete(),
+                                        KeyCode::ArrowLeft => name_edit.move_left(shift),
+                                        KeyCode::ArrowRight => name_edit.move_right(shift),
+                                        KeyCode::Home => name_edit.move_home(shift),
+                                        KeyCode::End => name_edit.move_end(shift),
+                                        KeyCode::KeyA
+                                            if input.keyboard.is_pressed(KeyCode::ControlLeft)
+                                                || input.keyboard.is_pressed(KeyCode::ControlRight) =>
+                                        {
+                                            input.text.take_typed();
+                                            name_edit.select_all();
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 KeyCode::Escape => escape = true,
                                 KeyCode::Enter | KeyCode::NumpadEnter => activate = true,
                                 KeyCode::Space => {
@@ -591,18 +627,50 @@ fn main() {
                         let time = start.elapsed().as_secs_f32();
                         let top = screens.top().map(|s| s.name.clone()).unwrap_or_default();
 
-                        // Escape: pause / resume / back.
+                        // Name field: mirror the committed text and the IME composition into
+                        // the editing state (the composition stays display-only until commit).
+                        if name_edit.is_editing() {
+                            let typed = input.text.take_typed();
+                            if !typed.is_empty() {
+                                name_edit.insert_text(&typed);
+                            }
+                            match input.text.preedit() {
+                                Some(pre) => name_edit.set_preedit(&pre.text, pre.cursor),
+                                None => name_edit.clear_preedit(),
+                            }
+                        }
+
+                        // Escape: leave the text field first, then pause / resume / back.
                         if std::mem::take(&mut escape) {
-                            match top.as_str() {
-                                "hud" => screens.push("pause", false),
-                                "pause" | "settings" => {
-                                    screens.pop();
+                            if name_edit.is_editing() {
+                                name_edit.set_editing(false);
+                            } else {
+                                match top.as_str() {
+                                    "hud" => screens.push("pause", false),
+                                    "pause" | "settings" => {
+                                        screens.pop();
+                                    }
+                                    "win" => screens.reset("menu", true),
+                                    _ => {}
                                 }
-                                "win" => screens.reset("menu", true),
-                                _ => {}
                             }
                         }
                         let top = screens.top().map(|s| s.name.clone()).unwrap_or_default();
+
+                        // Keep the platform IME and the text-input feed in step with editing.
+                        if input.text.wants_text() != name_edit.is_editing() {
+                            input.text.set_wants_text(name_edit.is_editing());
+                        }
+                        if ime_allowed != name_edit.is_editing() {
+                            ime_allowed = name_edit.is_editing();
+                            window.set_ime_allowed(ime_allowed);
+                        }
+                        if name_was_editing && !name_edit.is_editing() {
+                            progress.player_name = (!name_edit.value().is_empty())
+                                .then(|| name_edit.value().to_owned());
+                            progress.save(&saves);
+                        }
+                        name_was_editing = name_edit.is_editing();
 
                         // Simulation: only while playing; the menu shows the idle hero and a slow orbit.
                         let playing = top == "hud";
@@ -732,7 +800,7 @@ fn main() {
                             screens.visible().iter().map(|s| s.name.clone()).collect();
                         for name in visible {
                             let tree = match name.as_str() {
-                                "menu" => ui::main_menu(progress.best_seconds),
+                                "menu" => ui::main_menu(progress.best_seconds, &name_edit),
                                 "settings" => ui::settings_menu(
                                     &settings_menu,
                                     &settings,
@@ -792,10 +860,26 @@ fn main() {
                                 }
                                 focus.set(&ui::row_button_id(settings_menu.selected()));
                             } else if is_top && name != "hud" {
-                                let buttons = laid.buttons();
+                                let buttons = laid.focusables();
                                 focus.ensure(&buttons);
                                 if let Some(direction) = nav.take() {
-                                    focus.navigate(direction, &buttons);
+                                    if name_edit.is_editing() && name == "menu" {
+                                        let shift = input.keyboard.is_pressed(KeyCode::ShiftLeft)
+                                            || input.keyboard.is_pressed(KeyCode::ShiftRight);
+                                        match direction {
+                                            Direction::Left => name_edit.move_left(shift),
+                                            Direction::Right => name_edit.move_right(shift),
+                                            Direction::Up
+                                            | Direction::Down
+                                            | Direction::Next
+                                            | Direction::Previous => {
+                                                name_edit.set_editing(false);
+                                                focus.navigate(direction, &buttons);
+                                            }
+                                        }
+                                    } else {
+                                        focus.navigate(direction, &buttons);
+                                    }
                                     audio.play_cue(&cues, &mut selector, "select", time);
                                 }
                                 let (vx, vy) = scale.to_virtual(
@@ -806,7 +890,25 @@ fn main() {
                                 if let Some(id) = &hovered {
                                     focus.set(id);
                                 }
-                                let chosen = if std::mem::take(&mut click) {
+                                let field = if name == "menu" {
+                                    laid.text_input_at(vx, vy)
+                                } else {
+                                    None
+                                };
+                                if let Some(id) = &field {
+                                    focus.set(id);
+                                }
+                                // Clicking the field starts editing; clicking away ends it.
+                                let mut field_clicked = false;
+                                if field.is_some() && std::mem::take(&mut click) {
+                                    name_edit.set_editing(true);
+                                    field_clicked = true;
+                                } else if name_edit.is_editing() && click {
+                                    name_edit.set_editing(false);
+                                }
+                                let chosen = if field_clicked {
+                                    None
+                                } else if std::mem::take(&mut click) {
                                     hovered
                                 } else {
                                     None
@@ -817,22 +919,27 @@ fn main() {
                                         .flatten()
                                 });
                                 if let Some(button) = chosen {
-                                    audio.play_cue(&cues, &mut selector, "select", time);
-                                    let mut restart = false;
-                                    quit |= act(&button, &mut screens, &mut loc, &mut restart);
-                                    if button == "language" {
-                                        progress.language = Some(loc.language().to_string());
-                                        progress.save(&saves);
-                                    }
-                                    if button == "settings" {
-                                        settings_menu = SettingsMenu::new();
-                                    }
-                                    if restart {
-                                        world = World::new(
-                                            level.clone(),
-                                            &model.skeleton,
-                                            character.graph.clone(),
-                                        );
+                                    if button == ui::NAME_FIELD {
+                                        // Confirming the focused field starts editing it.
+                                        name_edit.set_editing(true);
+                                    } else {
+                                        audio.play_cue(&cues, &mut selector, "select", time);
+                                        let mut restart = false;
+                                        quit |= act(&button, &mut screens, &mut loc, &mut restart);
+                                        if button == "language" {
+                                            progress.language = Some(loc.language().to_string());
+                                            progress.save(&saves);
+                                        }
+                                        if button == "settings" {
+                                            settings_menu = SettingsMenu::new();
+                                        }
+                                        if restart {
+                                            world = World::new(
+                                                level.clone(),
+                                                &model.skeleton,
+                                                character.graph.clone(),
+                                            );
+                                        }
                                     }
                                 }
                             }

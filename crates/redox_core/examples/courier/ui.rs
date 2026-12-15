@@ -1,6 +1,6 @@
 //! Screens of the game built with the game UI toolkit, and the localisation tables.
 
-use redox_ui::game::{Align, Color, Dim, Localization, Node};
+use redox_ui::game::{Align, Color, Dim, Localization, Node, TextEditState};
 
 use crate::settings::Settings;
 use crate::settings_menu::{ROWS, SettingsMenu, caption};
@@ -8,6 +8,7 @@ use crate::settings_menu::{ROWS, SettingsMenu, caption};
 pub const EN: &str = "\
 title = COURIER
 menu.play = Play
+menu.name = Name
 menu.language = Language: English
 menu.settings = Settings
 menu.quit = Quit
@@ -33,6 +34,7 @@ menu.best = Best time: {t} s
 pub const RU: &str = "\
 title = КУРЬЕР
 menu.play = Играть
+menu.name = Имя
 menu.language = Язык: русский
 menu.settings = Настройки
 menu.quit = Выход
@@ -83,13 +85,19 @@ fn wide(button: Node) -> Node {
     button.width(Dim::Fixed(420.0)).font_size(34.0)
 }
 
-pub fn main_menu(best: Option<f32>) -> Node {
+/// Id of the player-name text field in the main menu.
+pub const NAME_FIELD: &str = "name";
+
+pub fn main_menu(best: Option<f32>, name: &TextEditState) -> Node {
     let mut column = menu_column("title");
     if let Some(seconds) = best {
         column = column.child(Node::label_key("menu.best").arg("t", &format!("{seconds:.1}")));
     }
     centered(
         column
+            .child(Node::label_key("menu.name").font_size(24.0))
+            .child(wide(Node::text_input(NAME_FIELD, name)))
+            .child(Node::spacer(0.0, 6.0))
             .child(wide(Node::button_key("play", "menu.play")))
             .child(wide(Node::button_key("language", "menu.language")))
             .child(wide(Node::button_key("settings", "menu.settings")))
@@ -235,7 +243,12 @@ mod tests {
         for language in ["en", "ru"] {
             loc.set_language(language);
             for (w, h) in SIZES {
-                let main = fits(&main_menu(Some(12.3)), &loc, w, h);
+                let main = fits(
+                    &main_menu(Some(12.3), &TextEditState::new("Fox")),
+                    &loc,
+                    w,
+                    h,
+                );
                 assert_eq!(main.buttons().len(), 4);
                 let pause = fits(&pause_menu(), &loc, w, h);
                 assert_eq!(pause.buttons().len(), 2);
@@ -269,7 +282,12 @@ mod tests {
     #[test]
     fn menu_buttons_do_not_overlap() {
         let loc = localization();
-        assert_no_overlap(&fits(&main_menu(None), &loc, 1920.0, 1080.0));
+        assert_no_overlap(&fits(
+            &main_menu(None, &TextEditState::new("")),
+            &loc,
+            1920.0,
+            1080.0,
+        ));
     }
 
     #[test]
@@ -320,13 +338,23 @@ mod tests {
     #[test]
     fn the_best_time_and_the_record_are_shown() {
         let mut loc = localization();
-        let menu = fits(&main_menu(Some(31.25)), &loc, 1920.0, 1080.0);
+        let menu = fits(
+            &main_menu(Some(31.25), &TextEditState::new("")),
+            &loc,
+            1920.0,
+            1080.0,
+        );
         assert!(
             labels(&menu)
                 .iter()
                 .any(|t| t == "Best time: 31.2 s" || t == "Best time: 31.3 s")
         );
-        let none = fits(&main_menu(None), &loc, 1920.0, 1080.0);
+        let none = fits(
+            &main_menu(None, &TextEditState::new("")),
+            &loc,
+            1920.0,
+            1080.0,
+        );
         assert!(!labels(&none).iter().any(|t| t.starts_with("Best time")));
 
         let record = fits(&win_screen(20.0, Some(20.0), true), &loc, 1920.0, 1080.0);
@@ -364,5 +392,43 @@ mod tests {
             assert!(text.iter().any(|t| t.contains("Время 12.3")), "{text:?}");
             let _ = Rect::default();
         }
+    }
+
+    #[test]
+    fn the_main_menu_name_field_shows_the_value_with_the_preedit_spliced_in() {
+        let loc = localization();
+        let mut name = TextEditState::new("Фокс");
+        name.set_editing(true);
+        name.set_preedit("に", None);
+        let ui = fits(&main_menu(None, &name), &loc, 1920.0, 1080.0);
+
+        let fields = ui.text_inputs();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, NAME_FIELD);
+        assert_eq!(
+            name.value(),
+            "Фокс",
+            "the composition never enters the value"
+        );
+
+        let display = ui
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                redox_ui::game::Laid::TextInput { display, .. } => Some(display.clone()),
+                _ => None,
+            })
+            .expect("laid name field");
+        assert_eq!(display.text, "Фоксに");
+        assert_eq!(display.preedit, Some(("Фокс".len(), "Фоксに".len())));
+        assert!(
+            ui.focusables().iter().any(|(id, _)| id == NAME_FIELD),
+            "the field is reachable by keyboard focus"
+        );
+
+        // Committing the IME text inserts it exactly once and drops the composition.
+        name.clear_preedit();
+        name.insert_text("に");
+        assert_eq!(name.value(), "Фоксに");
     }
 }
