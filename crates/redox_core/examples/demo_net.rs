@@ -174,6 +174,8 @@ fn selftest_voice() -> bool {
     }
     let mut jitter = JitterBuffer::new();
     let mut sent = 0u32;
+    let mut received: Vec<i16> = Vec::new();
+    let mut packets = 0u32;
     for frame in pcm_all.chunks_exact(960) {
         let Ok(bytes) = encoder.encode(frame) else {
             continue;
@@ -189,6 +191,20 @@ fn selftest_voice() -> bool {
             let seq = u32::from_le_bytes(msg[..4].try_into().unwrap());
             jitter.push(seq, msg[4..].to_vec());
         }
+        // Playout interleaved like a real receiver (one frame per pop):
+        // pushing everything first would overflow the jitter cap and evict
+        // the oldest packets before they can play.
+        if let Some(playout) = jitter.pop() {
+            match playout {
+                Playout::Packet(_, bytes) => {
+                    packets += 1;
+                    received.extend_from_slice(&decoder.decode(&bytes).unwrap_or_default());
+                }
+                Playout::Plc(_) => {
+                    received.extend_from_slice(&decoder.decode_plc().unwrap_or_default())
+                }
+            }
+        }
     }
     for _ in 0..120 {
         pump(&mut server, &mut client);
@@ -197,8 +213,6 @@ fn selftest_voice() -> bool {
             jitter.push(seq, msg[4..].to_vec());
         }
     }
-    let mut received: Vec<i16> = Vec::new();
-    let mut packets = 0u32;
     while let Some(playout) = jitter.pop() {
         let pcm = match playout {
             Playout::Packet(_, bytes) => {

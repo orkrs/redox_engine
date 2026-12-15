@@ -1,10 +1,10 @@
 # RedOx Engine
 
-RedOx is a Rust workspace of 33 crates (lockstep version `0.2.0+wgpu`, ADR 0024) for experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer with virtual geometry, an egui editor, physics (rapier), audio (kira), animation, navigation, WASM scripting, a small UDP stack with prediction/replication, and game UI with localization. It is not a Unity or Unreal replacement, and it is not published to crates.io — the workspace is git-distributed (leaf crates are publish-ready bottom-up).
+RedOx is a Rust workspace of 34 crates (lockstep version `0.2.0+wgpu`, ADR 0024) for experiments with a data-oriented game runtime: a custom archetype ECS, a wgpu 30 forward renderer with virtual geometry, an egui editor, physics (rapier), audio (kira), animation, navigation, WASM scripting, a small UDP stack with prediction/replication, and game UI with localization. It is not a Unity or Unreal replacement, and it is not published to crates.io — the workspace is git-distributed (leaf crates are publish-ready bottom-up).
 
 Checked 2026-12-15 on Linux x86_64, Rust 1.96.0 (MSRV 1.95), NVIDIA RTX 4060 Ti, with lavapipe as a software fallback. Windows coverage is a whole-workspace `x86_64-pc-windows-gnu` cross-check (green); macOS is not verified (owner decision, see `docs/KNOWN_LIMITS.md`).
 
-<!-- tests-count: 2464 -->
+<!-- tests-count: 2470 -->
 
 ## Build and run
 

@@ -5234,6 +5234,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
+name = "rollout_game"
+version = "0.2.0+wgpu"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "env_logger",
+ "image",
+ "libloading",
+ "log",
+ "pollster 1.0.1",
+ "redox_core",
+ "redox_ecs",
+ "redox_input",
+ "redox_math",
+ "redox_profile",
+ "redox_render",
+ "redox_ui",
+ "renderdoc-sys",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "ron"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
