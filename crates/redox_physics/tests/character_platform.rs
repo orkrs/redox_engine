@@ -215,9 +215,17 @@ fn the_character_stays_at_the_same_point_of_the_platform_in_its_local_frame() {
         }
     }
     let drift = (local_point(&world, platform, player) - start).length();
-    // PHY-06: the carry is applied outside the controller's collision response (Rapier's controller
-    // clipped it against the platform's own collider on some ticks, ~5 % of the turn). The spec asks for 5 cm.
-    assert!(drift <= 0.05, "drifted {drift} in the platform frame");
+    let radius = (start.x * start.x + start.z * start.z).sqrt();
+    let arc = radius * angle;
+    let drift_pct = 100.0 * drift / arc;
+    eprintln!("PHY-06 drift: {drift:.6} m over {arc:.3} m arc = {drift_pct:.4}%");
+    // PHY-06 (F8-01 acceptance: drift <= 0.1% of the arc on the circular platform).
+    // The carry is applied outside the controller's collision response (Rapier's
+    // controller clipped it against the platform's own collider on some ticks).
+    assert!(
+        drift_pct <= 0.1,
+        "drift {drift} m = {drift_pct}% of arc {arc} m (limit 0.1%)"
+    );
     assert!(
         drift - drift_at_half <= 0.02,
         "the drift grows faster than measured: {drift_at_half} after 1.5 s, {drift} after 3 s"
