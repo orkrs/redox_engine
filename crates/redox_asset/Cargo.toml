@@ -32,6 +32,9 @@ flume = { workspace = true }
 ron = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 lz4_flex = "0.14"
+# F9-07: optional pak codec 2 (zstd, BSD) and XXH64 content hashing (ADR 0015).
+zstd = "0.14"
+xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 ktx2 = "0.5"
 ruzstd = "0.9"
 basis-universal = { version = "0.3", optional = true }
@@ -39,7 +42,7 @@ basis-universal = { version = "0.3", optional = true }
 [dev-dependencies]
 # Lets integration tests use the in-memory KTX2 builder.
 redox_asset = { path = ".", features = ["testing"] }
-zstd = "0.14"
+xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

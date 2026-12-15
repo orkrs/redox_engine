@@ -3,7 +3,7 @@
 //! Avoids re-running meshopt simplify/cluster on every boot for the same mesh.
 
 use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,27 +16,26 @@ use crate::mesh::{Mesh, Vertex};
 const MAGIC: &[u8; 8] = b"RMESH1\0\0";
 const VERSION: u32 = 1;
 
-/// Cache key from source mesh + LOD chain + material index.
+/// Cache key from source mesh + LOD chain + material index (XXH3 over the raw field bytes,
+/// F9-07).
 pub fn cache_key(mesh: &Mesh, lod: &LodChainConfig, material_index: u32) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    material_index.hash(&mut h);
-    lod.levels.len().hash(&mut h);
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.write_u32(material_index);
+    h.write_usize(lod.levels.len());
     for level in &lod.levels {
-        level.max_triangles.hash(&mut h);
-        level.triangle_fraction.to_bits().hash(&mut h);
-        level.max_relative_error.to_bits().hash(&mut h);
+        h.write_usize(level.max_triangles);
+        h.write_u32(level.triangle_fraction.to_bits());
+        h.write_u32(level.max_relative_error.to_bits());
     }
-    mesh.indices.len().hash(&mut h);
-    mesh.vertices.len().hash(&mut h);
-    for i in &mesh.indices {
-        i.hash(&mut h);
-    }
+    h.write_usize(mesh.indices.len());
+    h.write_usize(mesh.vertices.len());
+    h.write(bytemuck::cast_slice::<u32, u8>(&mesh.indices));
     for v in &mesh.vertices {
-        v.position[0].to_bits().hash(&mut h);
-        v.position[1].to_bits().hash(&mut h);
-        v.position[2].to_bits().hash(&mut h);
-        v.uv[0].to_bits().hash(&mut h);
-        v.uv[1].to_bits().hash(&mut h);
+        h.write_u32(v.position[0].to_bits());
+        h.write_u32(v.position[1].to_bits());
+        h.write_u32(v.position[2].to_bits());
+        h.write_u32(v.uv[0].to_bits());
+        h.write_u32(v.uv[1].to_bits());
     }
     h.finish()
 }
@@ -143,11 +142,11 @@ const DAG_CLUSTER_BYTES: usize = 72;
 /// Cache key of a DAG asset: the mesh key combined with the build parameters.
 pub fn dag_cache_key(mesh: &Mesh, params: &DagParams, material_index: u32) -> u64 {
     let base = cache_key(mesh, &LodChainConfig::default(), material_index);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    base.hash(&mut h);
-    params.group_size.hash(&mut h);
-    params.target_ratio.to_bits().hash(&mut h);
-    params.max_levels.hash(&mut h);
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.write_u64(base);
+    h.write_usize(params.group_size);
+    h.write_u32(params.target_ratio.to_bits());
+    h.write_u32(params.max_levels);
     h.finish()
 }
 

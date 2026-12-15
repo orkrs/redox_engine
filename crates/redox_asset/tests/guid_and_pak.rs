@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use redox_asset::{
-    AssetGuid, AssetRegistry, AssetSource, DirSource, PakError, PakReader, PakSource, PakWriter,
+    AssetGuid, AssetRegistry, AssetSource, DirSource, PakCompression, PakError, PakReader,
+    PakSource, PakWriter, content_hash,
 };
 
 struct TempDir(PathBuf);
@@ -228,4 +229,101 @@ fn corruption_is_detected() {
     std::fs::write(&path, &bad).unwrap();
     assert!(PakReader::open(&path).is_err());
     assert!(PakReader::open(&dir.0.join("missing.pak")).is_err());
+}
+
+#[test]
+fn content_hash_matches_xxh64_test_vectors() {
+    // XXH64 with seed 0 (F9-07 regression pins; ADR 0015).
+    assert_eq!(content_hash(b""), 0xEF46_DB37_51D8_E999);
+    assert_eq!(content_hash(b"abc"), 0x44BC_2CF5_AD77_0999);
+    assert_ne!(content_hash(b"abc"), content_hash(b"abd"));
+}
+
+#[test]
+fn zstd_entries_round_trip_and_shrink() {
+    let dir = TempDir::new("zstdpak");
+    let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let path = dir.0.join("z.pak");
+
+    let mut writer = PakWriter::new();
+    writer.set_compression_mode(PakCompression::Zstd(3));
+    writer.add("big.bin", payload.clone()).unwrap();
+    writer.add_uncompressed("raw.bin", payload.clone()).unwrap();
+    writer.write_to(&path).unwrap();
+
+    let reader = PakReader::open(&path).unwrap();
+    assert_eq!(reader.read("big.bin").unwrap(), payload);
+    assert_eq!(reader.read("raw.bin").unwrap(), payload);
+    assert_eq!(
+        reader.read_range("big.bin", 10, 5).unwrap(),
+        payload[10..15]
+    );
+    let on_disk = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        on_disk < payload.len() as u64 * 2,
+        "zstd entry should shrink the archive well below raw x2, got {on_disk}"
+    );
+}
+
+#[test]
+#[ignore = "release measurement: cargo test -p redox_asset --release --test guid_and_pak codec_sizes -- --ignored --nocapture"]
+fn codec_sizes_and_hash_speeds() {
+    // Release-only measurement behind --ignored: prints numbers for ADR 0015.
+    let mut corpus = Vec::new();
+    for i in 0..1024 * 1024u32 {
+        corpus.push(((i * 31 + i / 251) % 256) as u8);
+    }
+    let fnv = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    let timed = |label: &str, f: &dyn Fn(&[u8]) -> u64| {
+        let start = std::time::Instant::now();
+        let reps = 20;
+        let mut acc = 0u64;
+        for _ in 0..reps {
+            // black_box defeats CSE of the identical pure calls.
+            acc = acc.wrapping_add(f(std::hint::black_box(&corpus)));
+        }
+        let secs = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{label}: {:.1} MB/s (acc {acc:#x})",
+            (corpus.len() as f64 * reps as f64 / 1e6) / secs
+        );
+    };
+    timed("FNV-1a 1MiB", &|bytes| fnv(bytes));
+    timed("XXH64 1MiB", &|bytes| content_hash(bytes));
+    timed("XXH3 1MiB", &|bytes| xxhash_rust::xxh3::xxh3_64(bytes));
+
+    for (label, mode) in [
+        ("stored", PakCompression::Stored),
+        ("lz4", PakCompression::Lz4),
+        ("zstd1", PakCompression::Zstd(1)),
+        ("zstd3", PakCompression::Zstd(3)),
+        ("zstd5", PakCompression::Zstd(5)),
+    ] {
+        let mut writer = PakWriter::new();
+        writer.set_compression_mode(mode);
+        writer.add("big.bin", corpus.clone()).unwrap();
+        let started = std::time::Instant::now();
+        let bytes = writer.to_bytes();
+        let pack_secs = started.elapsed().as_secs_f64();
+        let dir = TempDir::new("codecbench");
+        let path = dir.0.join("b.pak");
+        std::fs::write(&path, &bytes).unwrap();
+        let started = std::time::Instant::now();
+        let reps = 20;
+        for _ in 0..reps {
+            let reader = PakReader::open(&path).unwrap();
+            assert_eq!(reader.read("big.bin").unwrap().len(), corpus.len());
+        }
+        let read_secs = started.elapsed().as_secs_f64() / reps as f64;
+        eprintln!(
+            "{label}: pak {} bytes, pack {:.3}s, open+read {:.3} ms",
+            bytes.len(),
+            pack_secs,
+            read_secs * 1e3
+        );
+    }
 }

@@ -7,13 +7,15 @@
 //! ... file data (possibly compressed), back to back ...
 //! index at index_offset, per entry:
 //!     name_len u16 | name (UTF-8) | offset u64 | stored_size u64 | hash u64
-//!     | raw_size u64 | codec u8 (0 = stored, 1 = LZ4 block)
+//!     | raw_size u64 | codec u8 (0 = stored, 1 = LZ4 block, 2 = zstd frame)
 //! ```
 //!
 //! Entries are written sorted by name, so packing the same input twice produces
 //! byte-identical archives. Each entry carries a hash of its *uncompressed* content that is verified on read.
-//! [`PakWriter::set_compression`] enables LZ4; an entry is stored compressed only when that
-//! makes it smaller.
+//! [`PakWriter::set_compression`] enables LZ4; [`PakWriter::set_compression_mode`] selects
+//! stored/LZ4/zstd (F9-07). An entry is stored compressed only when that makes it smaller.
+//! The format version stays 2: codec 2 is additive, and older readers reject it cleanly as
+//! an unknown codec.
 //! Names are relative, `/`-separated and must not contain `..`, empty parts, `\` or a
 //! drive prefix, which makes path traversal through an archive impossible.
 
@@ -29,9 +31,12 @@ const MAGIC: &[u8; 8] = b"RDXPAK1\0";
 const VERSION: u32 = 2;
 const CODEC_STORED: u8 = 0;
 const CODEC_LZ4: u8 = 1;
+const CODEC_ZSTD: u8 = 2;
 /// LZ4 cannot expand more than about 255x; larger claimed sizes are corrupt (and would
 /// otherwise allow huge allocations from a tiny file).
 const MAX_LZ4_RATIO: u64 = 256;
+/// Bound on the claimed zstd expansion, checked before any decompression allocates.
+const MAX_ZSTD_RATIO: u64 = 2048;
 const HEADER_LEN: u64 = 8 + 4 + 4 + 8;
 
 /// Errors from reading or writing archives.
@@ -63,13 +68,34 @@ pub fn is_valid_entry_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+/// Per-entry compression of a [`PakWriter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PakCompression {
+    /// Store entries raw.
+    #[default]
+    Stored,
+    /// LZ4 block compression (codec 1).
+    Lz4,
+    /// One independent zstd frame per entry (codec 2), level clamped to 1..=19.
+    Zstd(u32),
+}
+
+impl PakCompression {
+    fn zstd_level(self) -> Option<u32> {
+        match self {
+            PakCompression::Zstd(level) => Some(level.clamp(1, 19)),
+            _ => None,
+        }
+    }
+}
+
 /// Collects files and writes an archive.
 #[derive(Debug, Default)]
 pub struct PakWriter {
     entries: BTreeMap<String, Vec<u8>>,
     /// Entries that must never be compressed (already compressed, or read in pieces).
     raw: std::collections::BTreeSet<String>,
-    compress: bool,
+    compression: PakCompression,
 }
 
 impl PakWriter {
@@ -80,7 +106,16 @@ impl PakWriter {
 
     /// Enables or disables LZ4 compression of entries (off by default).
     pub fn set_compression(&mut self, enabled: bool) {
-        self.compress = enabled;
+        self.compression = if enabled {
+            PakCompression::Lz4
+        } else {
+            PakCompression::Stored
+        };
+    }
+
+    /// Selects the per-entry compression codec (F9-07).
+    pub fn set_compression_mode(&mut self, compression: PakCompression) {
+        self.compression = compression;
     }
 
     /// Adds an entry that is stored as is even when compression is on (for data that is
@@ -144,13 +179,27 @@ impl PakWriter {
         let mut index = Vec::new();
         for (name, bytes) in &self.entries {
             let offset = HEADER_LEN + data.len() as u64;
-            let packed = (self.compress && !self.raw.contains(name))
-                .then(|| lz4_flex::block::compress(bytes))
-                .filter(|c| c.len() < bytes.len());
-            let (stored, codec) = match &packed {
-                Some(c) => (c.as_slice(), CODEC_LZ4),
-                None => (bytes.as_slice(), CODEC_STORED),
+            let compressible = !self.raw.contains(name);
+            let (stored_vec, codec) = match self.compression {
+                PakCompression::Stored => (None, CODEC_STORED),
+                PakCompression::Lz4 if compressible => {
+                    let c = lz4_flex::block::compress(bytes);
+                    if c.len() < bytes.len() {
+                        (Some(c), CODEC_LZ4)
+                    } else {
+                        (None, CODEC_STORED)
+                    }
+                }
+                PakCompression::Zstd(_) if compressible => {
+                    let level = self.compression.zstd_level().unwrap_or(3) as i32;
+                    match zstd::encode_all(bytes.as_slice(), level) {
+                        Ok(c) if c.len() < bytes.len() => (Some(c), CODEC_ZSTD),
+                        _ => (None, CODEC_STORED),
+                    }
+                }
+                _ => (None, CODEC_STORED),
             };
+            let stored: &[u8] = stored_vec.as_deref().unwrap_or(bytes);
             data.extend_from_slice(stored);
             index.extend_from_slice(&(name.len() as u16).to_le_bytes());
             index.extend_from_slice(name.as_bytes());
@@ -257,6 +306,10 @@ impl PakReader {
                     return corrupt("implausible uncompressed size");
                 }
                 CODEC_LZ4 => {}
+                CODEC_ZSTD if raw_size > size.saturating_mul(MAX_ZSTD_RATIO) => {
+                    return corrupt("implausible uncompressed size");
+                }
+                CODEC_ZSTD => {}
                 _ => return corrupt("unknown codec"),
             }
             if !is_valid_entry_name(&name) {
@@ -311,6 +364,18 @@ impl PakReader {
         if entry.codec == CODEC_LZ4 {
             buf = lz4_flex::block::decompress(&buf, entry.raw_size as usize)
                 .map_err(|e| PakError::Corrupt(format!("lz4: {e}")))?;
+        } else if entry.codec == CODEC_ZSTD {
+            // Cap the expansion at the claimed size + 1 before decoding, so a corrupt frame
+            // cannot allocate unboundedly; the length check below verifies the exact size.
+            let mut decoder = zstd::stream::read::Decoder::new(&buf[..])
+                .map_err(|e| PakError::Corrupt(format!("zstd: {e}")))?;
+            let mut out = Vec::with_capacity((entry.raw_size.min(1 << 20)) as usize);
+            decoder
+                .by_ref()
+                .take(entry.raw_size + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| PakError::Corrupt(format!("zstd: {e}")))?;
+            buf = out;
         }
         if buf.len() as u64 != entry.raw_size || content_hash(&buf) != entry.hash {
             return corrupt("entry content does not match its hash");

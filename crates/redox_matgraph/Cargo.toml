@@ -15,4 +15,5 @@ path = "src/lib.rs"
 serde = { workspace = true }
 ron = { workspace = true }
 thiserror = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 naga = { version = "30", features = ["wgsl-in"] }

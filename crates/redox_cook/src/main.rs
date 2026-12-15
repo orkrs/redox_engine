@@ -51,9 +51,9 @@ mod texture;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use redox_asset::{AssetRegistry, PakReader, PakWriter};
+use redox_asset::{AssetRegistry, PakCompression, PakReader, PakWriter};
 
-const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
+const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress|--codec stored|lz4|zstd] [--zstd-level N] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
   redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]\n  redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]";
 
 /// A parsed command line.
@@ -65,7 +65,7 @@ enum Command {
     Pack {
         dir: PathBuf,
         out: PathBuf,
-        compress: bool,
+        compression: PakCompression,
         incremental: bool,
         textures: bool,
     },
@@ -130,31 +130,53 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }))
         }
         ["pack", dir, out, flags @ ..] => {
-            let mut command = Command::Pack {
-                dir: dir.into(),
-                out: out.into(),
-                compress: false,
-                incremental: false,
-                textures: false,
-            };
-            for flag in flags {
-                let Command::Pack {
-                    compress,
-                    incremental,
-                    textures,
-                    ..
-                } = &mut command
-                else {
-                    unreachable!("constructed as Pack above");
-                };
-                match *flag {
-                    "--compress" => *compress = true,
-                    "--incremental" => *incremental = true,
-                    "--textures" => *textures = true,
+            let mut compress = false;
+            let mut codec: Option<&str> = None;
+            let mut zstd_level: u32 = 3;
+            let mut incremental = false;
+            let mut textures = false;
+            let mut i = 0;
+            while i < flags.len() {
+                let flag: &str = &flags[i];
+                match flag {
+                    "--compress" => compress = true,
+                    "--codec" => {
+                        i += 1;
+                        let value: &str = flags
+                            .get(i)
+                            .ok_or_else(|| "--codec needs a value".to_string())?;
+                        codec = Some(value);
+                    }
+                    "--zstd-level" => {
+                        i += 1;
+                        let value: &str = flags
+                            .get(i)
+                            .ok_or_else(|| "--zstd-level needs a value".to_string())?;
+                        zstd_level = value
+                            .parse()
+                            .map_err(|_| format!("bad --zstd-level value: {value}"))?;
+                    }
+                    "--incremental" => incremental = true,
+                    "--textures" => textures = true,
                     other => return Err(format!("unknown option: {other}")),
                 }
+                i += 1;
             }
-            Ok(command)
+            let compression = match codec {
+                Some("stored" | "none") => PakCompression::Stored,
+                Some("lz4") => PakCompression::Lz4,
+                Some("zstd") => PakCompression::Zstd(zstd_level),
+                Some(other) => return Err(format!("unknown codec: {other}")),
+                None if compress => PakCompression::Lz4,
+                None => PakCompression::Stored,
+            };
+            Ok(Command::Pack {
+                dir: dir.into(),
+                out: out.into(),
+                compression,
+                incremental,
+                textures,
+            })
         }
         ["list", pak] => Ok(Command::List(pak.into())),
         ["texture", args @ ..] => texture::parse_texture(args).map(Command::Texture),
@@ -260,13 +282,13 @@ fn run(command: Command) -> Result<u8, String> {
         Command::Pack {
             dir,
             out,
-            compress,
+            compression,
             incremental,
             textures,
         } => {
             let stamp_path = PathBuf::from(format!("{}.stamp", out.display()));
             let stamp = if incremental {
-                Some(input_stamp(&dir, compress, textures)?)
+                Some(input_stamp(&dir, compression, textures)?)
             } else {
                 None
             };
@@ -278,7 +300,7 @@ fn run(command: Command) -> Result<u8, String> {
                 return Ok(0);
             }
             let mut writer = PakWriter::new();
-            writer.set_compression(compress);
+            writer.set_compression_mode(compression);
             add_cooked(&mut writer, &dir, textures)?;
             writer.write_to(&out).map_err(|e| e.to_string())?;
             if let Some(stamp) = stamp {
@@ -479,8 +501,8 @@ fn cooked_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Fingerprint of the inputs: path, size and modification time of each file plus the options.
-fn input_stamp(dir: &Path, compress: bool, textures: bool) -> Result<String, String> {
-    let mut stamp = format!("compress={compress} textures={textures}\n");
+fn input_stamp(dir: &Path, compression: PakCompression, textures: bool) -> Result<String, String> {
+    let mut stamp = format!("codec={compression:?} textures={textures}\n");
     for file in cooked_files(dir)? {
         let meta = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let modified = meta
@@ -565,7 +587,7 @@ mod tests {
             Ok(Command::Pack {
                 dir: "a".into(),
                 out: "o.pak".into(),
-                compress: false,
+                compression: PakCompression::Stored,
                 incremental: false,
                 textures: false,
             })
@@ -581,7 +603,7 @@ mod tests {
             Ok(Command::Pack {
                 dir: "a".into(),
                 out: "o.pak".into(),
-                compress: true,
+                compression: PakCompression::Lz4,
                 incremental: true,
                 textures: false,
             })
@@ -654,7 +676,7 @@ mod tests {
         run(Command::Pack {
             dir: dir.join("assets"),
             out: pak.clone(),
-            compress: false,
+            compression: PakCompression::Stored,
             incremental: false,
             textures: false,
         })
@@ -672,19 +694,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("assets/a.txt"), "a".repeat(1000)).unwrap();
         let pak = dir.join("out.pak");
-        let pack = |compress| Command::Pack {
+        let pack = |compression| Command::Pack {
             dir: dir.join("assets"),
             out: pak.clone(),
-            compress,
+            compression,
             incremental: true,
             textures: false,
         };
 
-        run(pack(true)).unwrap();
+        run(pack(PakCompression::Lz4)).unwrap();
         let first = std::fs::metadata(&pak).unwrap().modified().unwrap();
         assert!(std::fs::metadata(&pak).unwrap().len() < 1000, "compressed");
 
-        run(pack(true)).unwrap();
+        run(pack(PakCompression::Lz4)).unwrap();
         assert_eq!(
             std::fs::metadata(&pak).unwrap().modified().unwrap(),
             first,
@@ -692,11 +714,11 @@ mod tests {
         );
 
         std::fs::write(dir.join("assets/b.txt"), "b").unwrap();
-        run(pack(true)).unwrap();
+        run(pack(PakCompression::Lz4)).unwrap();
         let reader = PakReader::open(&pak).unwrap();
         assert_eq!(reader.names().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
 
-        run(pack(false)).unwrap();
+        run(pack(PakCompression::Stored)).unwrap();
         assert!(
             std::fs::metadata(&pak).unwrap().len() > 1000,
             "option change repacks"
@@ -721,7 +743,7 @@ mod tests {
         run(Command::Pack {
             dir: dir.join("assets"),
             out: pak.clone(),
-            compress: true,
+            compression: PakCompression::Lz4,
             incremental: false,
             textures: true,
         })

@@ -19,6 +19,7 @@ shader-hot-reload = ["dep:notify"]
 
 [dependencies]
 parking_lot = "0.12"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Internal crates
 redox_math = { path = "../redox_math" }
 redox_ecs = { path = "../redox_ecs" }

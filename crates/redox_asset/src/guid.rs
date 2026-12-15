@@ -90,14 +90,12 @@ pub struct AssetMeta {
     pub settings: String,
 }
 
-/// FNV-1a 64-bit hash, used for change detection (not for security).
+/// XXH64 (seed 0) content hash of `bytes`, used for change detection (not for security).
+///
+/// F9-07 (ADR 0015) replaces the previous FNV-1a: persisted hashes (pak index, `.meta`
+/// `source_hash`) change once, so existing assets re-cook a single time.
 pub fn content_hash(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    xxhash_rust::xxh64::xxh64(bytes, 0)
 }
 
 /// Whether a path is a sidecar (`.meta`) or a temporary/backup file that the registry ignores.
