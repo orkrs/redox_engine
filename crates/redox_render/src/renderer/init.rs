@@ -836,7 +836,8 @@ impl Renderer {
             ],
         });
 
-        let gpu_profiler = crate::profiler::GpuProfiler::new(&device, &queue);
+        let gpu_profiler =
+            crate::profiler::GpuProfiler::new(&device, &queue, adapter.get_info().backend);
         let vsm_page_request = crate::shadow::page_request::PageRequestPass::new(&device);
 
         let forward_cull = crate::pass::forward_cull::ForwardCull::new(

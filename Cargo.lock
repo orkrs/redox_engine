@@ -4579,6 +4579,7 @@ dependencies = [
  "gltf",
  "image",
  "kira",
+ "libloading",
  "log",
  "memory-stats",
  "pollster 1.0.1",
@@ -4596,12 +4597,14 @@ dependencies = [
  "redox_nav",
  "redox_net",
  "redox_physics",
+ "redox_profile",
  "redox_render",
  "redox_scene",
  "redox_script",
  "redox_ui",
  "redox_vfx",
  "redox_voice",
+ "renderdoc-sys",
  "ron",
  "serde",
  "wat",
@@ -4913,6 +4916,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_profile"
+version = "0.1.0"
+dependencies = [
+ "tracy-client",
+]
+
+[[package]]
 name = "redox_reflect"
 version = "0.1.0"
 dependencies = [
@@ -4957,6 +4967,7 @@ dependencies = [
  "redox_ecs",
  "redox_matgraph",
  "redox_math",
+ "redox_profile",
  "redox_reflect",
  "redox_vfx",
  "ron",
@@ -6046,6 +6057,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tracy-client"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35acccc9485dbf035f1c6d5b73125e5c31141e8e4a7b7af0cfa5004fcd186db2"
+dependencies = [
+ "once_cell",
+ "tracy-client-sys",
+]
+
+[[package]]
+name = "tracy-client-sys"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "971f90be8b682a04fb4df866413f0d39bf9ea64876df726e076e8e1450821872"
+dependencies = [
+ "cc",
+ "windows-targets",
 ]
 
 [[package]]

@@ -11,6 +11,8 @@ workspace = true
 [features]
 # Rebuild shader-backed passes when a .wgsl file changes (dev builds).
 shader-hot-reload = ["redox_render/shader-hot-reload"]
+# Tracy CPU+GPU zones via the redox_profile shim (ADR 0021).
+tracy = ["redox_profile/tracy", "redox_render/tracy"]
 
 [dependencies]
 redox_math = { path = "../redox_math" }
@@ -29,6 +31,7 @@ redox_physics = { path = "../redox_physics" }
 # Scripts see the world through `script_world` (WorldQueries, sys. commands).
 redox_script = { path = "../redox_script" }
 redox_scene = { path = "../redox_scene" }
+redox_profile = { path = "../redox_profile" }
 redox_anim = { path = "../redox_anim" }
 
 serde = { workspace = true }
@@ -63,3 +66,6 @@ rand = "0.10"
 kira = { workspace = true }
 # Для benchmark: замер памяти (RSS)
 memory-stats = "1.1"
+# RenderDoc capture loader shared by windowed examples (F12-02).
+renderdoc-sys = "1.1"
+libloading = "0.8"

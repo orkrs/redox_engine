@@ -172,6 +172,15 @@ enum SystemSlot<Context> {
 /// A dispatcher that executes systems registered to different stages.
 ///
 /// Generic over `Context` (usually `RenderContext`).
+/// Display name of a system slot: its label, or `#idx` when unlabeled
+/// (used by the timing recorder and the Tracy zones).
+fn system_name(orders: &[SystemOrder], idx: usize) -> String {
+    orders
+        .get(idx)
+        .and_then(|o| o.label.map(str::to_owned))
+        .unwrap_or_else(|| format!("#{idx}"))
+}
+
 pub struct Dispatcher<Context> {
     systems: HashMap<Stage, Vec<SystemSlot<Context>>>,
     /// Ordering constraints, kept in lockstep with `systems` (same stage, same index).
@@ -387,13 +396,9 @@ where
     ) {
         let mut timings = timings;
         let record = |idx: usize, start: Instant, timings: &mut Vec<SystemTiming>| {
-            let name = orders
-                .get(idx)
-                .and_then(|o| o.label.map(str::to_owned))
-                .unwrap_or_else(|| format!("#{idx}"));
             timings.push(SystemTiming {
                 stage,
-                name,
+                name: system_name(orders, idx),
                 duration_ns: start.elapsed().as_nanos() as u64,
             });
         };
@@ -414,6 +419,8 @@ where
                     );
                 }
                 if let SystemSlot::Sequential(func) = &mut slots[idx] {
+                    #[cfg(feature = "tracy")]
+                    let _zone = redox_profile::zone_named(&system_name(orders, idx));
                     let start = timings.is_some().then(Instant::now);
                     func(world, context);
                     if let Some(start) = start
@@ -446,6 +453,8 @@ where
                     );
                 }
                 if let SystemSlot::Parallel { func, .. } = &slots[idx] {
+                    #[cfg(feature = "tracy")]
+                    let _zone = redox_profile::zone_named(&system_name(orders, idx));
                     let start = timings.is_some().then(Instant::now);
                     func(world, &*context);
                     if let Some(start) = start
@@ -492,17 +501,15 @@ where
                     SystemSlot::Parallel { func, .. } => func,
                     SystemSlot::Sequential(_) => continue,
                 };
+                #[cfg(feature = "tracy")]
+                let _zone = redox_profile::zone_named(&system_name(orders, slot_idx));
                 func(world, context);
                 if let Some(start) = start
                     && let Some(out) = timings.as_mut()
                 {
-                    let name = orders
-                        .get(slot_idx)
-                        .and_then(|o| o.label.map(str::to_owned))
-                        .unwrap_or_else(|| format!("#{}", slot_idx));
                     (*out).push(SystemTiming {
                         stage,
-                        name,
+                        name: system_name(orders, slot_idx),
                         duration_ns: start.elapsed().as_nanos() as u64,
                     });
                 }

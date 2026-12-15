@@ -15,6 +15,7 @@ members = [
     "crates/redox_nav",
     "crates/redox_net",
     "crates/redox_voice",
+    "crates/redox_profile",
     "crates/redox_ui",
     "crates/redox_scene",
     "crates/redox_gameplay",
@@ -87,3 +88,5 @@ notify = "8"
 meshopt = "0.6"
 flume = "0.12"
 git2 = "0.21"
+# Pinned exactly: Tracy client/sys protocol pairing is not semver (ADR 0021).
+tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "only-localhost"] }

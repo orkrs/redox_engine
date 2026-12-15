@@ -87,6 +87,10 @@ jobs:
         run: |
           cargo run -p redox_cook --features fbx -- bake-fbx crates/redox_cook/tests/data/cube_anim.fbx /tmp/fbx_out
           test -f /tmp/fbx_out/cube_anim.rvg && ls /tmp/fbx_out/*.rclip >/dev/null
+      - name: tracy zones smoke (F12-01, no server attached)
+        run: |
+          cargo test -p redox_profile --features tracy
+          cargo test -p redox_core --features tracy dispatcher
 
   # EDT-C4 step 2 — headless editor path (validate → import → cook).
   # Gated: `redox_cook validate`, `import`, and `cook` land with EDT-B8 / EDT-C1.

@@ -1,0 +1,16 @@
+[package]
+name = "redox_profile"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Tracy client (ADR 0021): opt-in; off = compile-time empty zones.
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+tracy-client = { workspace = true, optional = true }

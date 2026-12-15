@@ -16,6 +16,8 @@ path = "src/lib.rs"
 # instead of the embedded copies. A watcher that recreates shader modules and
 # pipelines on file change is planned follow-up wiring.
 shader-hot-reload = ["dep:notify"]
+# Tracy GPU zones via the redox_profile shim (ADR 0021).
+tracy = ["redox_profile/tracy"]
 
 [dependencies]
 parking_lot = "0.12"
@@ -28,6 +30,7 @@ redox_vfx = { path = "../redox_vfx" }
 redox_reflect = { path = "../redox_reflect" }
 redox_anim = { path = "../redox_anim" }
 redox_matgraph = { path = "../redox_matgraph" }
+redox_profile = { path = "../redox_profile" }
 
 # Graphics
 wgpu = { workspace = true }

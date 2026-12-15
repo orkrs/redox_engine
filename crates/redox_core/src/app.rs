@@ -45,6 +45,8 @@ impl AppBuilder {
             post_render_hooks: Vec::new(),
         };
         this.dispatcher.set_system_timing_enabled(true);
+        // No-op without the `tracy` feature (ADR 0021).
+        redox_profile::init();
         crate::plugin::CorePlugin.build(&mut this);
         this
     }
