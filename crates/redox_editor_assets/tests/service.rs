@@ -350,3 +350,26 @@ fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
     );
     assert!(service.encode_ktx2("missing.png").is_err(), "unknown asset");
 }
+
+#[cfg(feature = "catalog-sqlite")]
+#[test]
+fn catalog_db_fills_from_the_registry_scan() {
+    let root = TempRoot::new("catalog_db");
+    let assets = root.path().join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    write(&assets, "tex/rock.png", b"png-bytes");
+    write(&assets, "meshes/rock.glb", b"glb-bytes");
+    write(&assets, "notes.txt", b"hello");
+
+    let mut service = AssetService::open(&assets).expect("open");
+    assert!(service.catalog_db().is_none());
+    service.enable_catalog_db().expect("enable catalog");
+
+    let db_path = root.path().join(".redox/editor.db");
+    assert!(db_path.exists(), "catalog created next to the assets root");
+    let db = service.catalog_db().expect("catalog open");
+    assert_eq!(db.count().unwrap(), 3);
+    let tex = db.query_visible("rock", Some("Texture"), None).unwrap();
+    assert_eq!(tex.len(), 1);
+    assert_eq!(tex[0].path, "tex/rock.png");
+}

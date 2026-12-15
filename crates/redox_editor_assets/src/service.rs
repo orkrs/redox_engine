@@ -208,6 +208,9 @@ pub struct AssetService {
     auto_import: bool,
     import_log: ImportLogModel,
     thumbnails: ThumbnailService,
+    /// Optional SQLite catalog (F9-09 pilot); opened explicitly via `enable_catalog_db`.
+    #[cfg(feature = "catalog-sqlite")]
+    catalog: Option<crate::catalog_db::CatalogDb>,
 }
 
 /// Whether `path` is a PNG/JPG image the KTX2 encoder accepts (same rule as
@@ -268,6 +271,8 @@ impl AssetService {
             auto_import: settings.auto_import,
             import_log: ImportLogModel::new(),
             thumbnails: ThumbnailService::new(&project_root),
+            #[cfg(feature = "catalog-sqlite")]
+            catalog: None,
         };
         service.settle_statuses();
         service.report = service.build_report(scan, unreadable);
@@ -457,6 +462,75 @@ impl AssetService {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_owned());
         Ok(rel)
+    }
+
+    /// Opens (or creates) the SQLite catalog at `<project>/.redox/editor.db` and bulk-fills
+    /// it from the current registry scan (F9-09 pilot). The database is a disposable index:
+    /// sidecars stay the source of truth and deleting the file rebuilds from the scan.
+    /// `importer_version` is recorded as 0 — the registry does not expose the sidecar value.
+    #[cfg(feature = "catalog-sqlite")]
+    pub fn enable_catalog_db(&mut self) -> Result<(), String> {
+        let root = self.registry.root().to_path_buf();
+        let project_root = root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.clone());
+        let db_path = project_root.join(".redox").join("editor.db");
+        let mut db = crate::catalog_db::CatalogDb::open(&db_path)?;
+        let mut rows = Vec::new();
+        for (path, guid) in self.registry.iter() {
+            let abs = root.join(path);
+            let (size, mtime_ns) = match std::fs::metadata(&abs) {
+                Ok(meta) => (
+                    meta.len() as i64,
+                    meta.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)),
+                ),
+                Err(_) => (0, 0),
+            };
+            let source_hash = redox_asset::content_hash(&std::fs::read(&abs).unwrap_or_default());
+            rows.push(crate::catalog_db::CatalogRow {
+                guid: guid.to_string(),
+                path: path.to_owned(),
+                kind: format!(
+                    "{:?}",
+                    crate::browser_model::AssetKind::from_path(Path::new(path))
+                ),
+                status: self
+                    .registry
+                    .status(path)
+                    .map_or_else(String::new, |s| format!("{s:?}")),
+                source_hash,
+                importer_version: 0,
+                size,
+                mtime_ns,
+            });
+        }
+        db.upsert_assets(&rows)?;
+        let refs: Vec<(String, String, String, String)> = self
+            .registry
+            .scene_references()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.guid.to_string(),
+                    r.scene.clone(),
+                    r.entity.clone().unwrap_or_default(),
+                    r.component.clone(),
+                )
+            })
+            .collect();
+        db.upsert_refs(&refs)?;
+        self.catalog = Some(db);
+        Ok(())
+    }
+
+    /// The open SQLite catalog, when [`enable_catalog_db`](Self::enable_catalog_db) ran.
+    #[cfg(feature = "catalog-sqlite")]
+    pub fn catalog_db(&self) -> Option<&crate::catalog_db::CatalogDb> {
+        self.catalog.as_ref()
     }
 
     /// Import log accumulated from queue events.

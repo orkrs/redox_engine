@@ -7,6 +7,8 @@
 
 pub mod audit;
 pub mod browser_model;
+#[cfg(feature = "catalog-sqlite")]
+pub mod catalog_db;
 pub mod import;
 pub mod import_dialog;
 pub mod import_log;
