@@ -1,6 +1,6 @@
 [package]
 name = "redox_audio"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -12,10 +12,10 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-redox_math = { path = "../redox_math" }
-redox_ecs = { path = "../redox_ecs" }
-redox_asset = { path = "../redox_asset" }
-redox_physics = { path = "../redox_physics" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
+redox_physics = { path = "../redox_physics", version = "0.2.0+wgpu" }
 kira = { workspace = true }
 log = { workspace = true }
 ron = { workspace = true }

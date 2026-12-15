@@ -1,6 +1,6 @@
 [package]
 name = "redox_input"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -17,8 +17,8 @@ default = ["gamepad"]
 gamepad = ["dep:gilrs"]
 
 [dependencies]
-redox_math = { path = "../redox_math" }
-redox_ecs = { path = "../redox_ecs" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
 winit = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 ron = { workspace = true }

@@ -2,7 +2,7 @@
 
 ## Setup
 - Rust: `rust-toolchain.toml` pins **1.96.0**; MSRV **1.95** is checked in the `msrv` CI job (`rust-version` in `Cargo.toml`).
-- Windows is the only supported platform for now (see `docs/ROADMAP_STAGE_0_1.md`, section 1.6).
+- Linux and Windows are CI-tested (`.github/workflows/ci.yml`); macOS has no CI job yet (F13-02 skipped by owner decision, 2026-12-15 — windows-gnu cross-check of the whole workspace is green, macOS cross-check remains open).
 
 ## Continuous integration (GitHub Actions)
 
@@ -38,3 +38,28 @@ References are bit-exact only on the developer GPU; pass `--update-golden` after
 
 ## Architecture decisions
 Record significant decisions in `docs/adr/` (copy the shape of an existing ADR).
+
+## Release checklist (F13-04, v0.2.0+wgpu executed 2026-12-15)
+
+Version policy: ADR 0024 (lockstep, `+wgpu` stack mark; the future
+ash + gpu-allocator stack is a major bump).
+
+- [x] All crate versions bumped together (`0.2.0+wgpu`, scripted sweep of
+      `crates/*/Cargo.toml`) and internal dependencies carry matching version
+      requirements, so bottom-up `cargo publish` is an execution step, not a
+      manifest change.
+- [x] `CHANGELOG.md` has a `## [0.2.0+wgpu]` section folded from
+      `[Unreleased]` (phases 8–12);older entries remain under `[Unreleased]`.
+- [x] `cargo publish --dry-run` executed: leaf crates with only external
+      deps pass (`redox_math`, `redox_profile`, `redox_log` verified
+      2026-12-15). Internal-dependency crates fail verification until their
+      deps are actually published — the workspace is therefore still
+      **git-distributed, not yet on crates.io**; publishing, when wanted,
+      runs bottom-up in dependency order.
+- [x] Platform verification recorded: whole-workspace `cargo check` for
+      `x86_64-pc-windows-gnu` (DX12 code paths) green via a zig-cc cross
+      toolchain; macOS/Metal verification skipped by owner decision
+      (BENCHMARKS.md F13 note). Hardware runs (DX12/Metal) remain open.
+- [x] Gates green at the release commit: workspace check, file-size gate,
+      `gen_crates_doc --check`, localization gate, cargo-deny.
+- [x] Git tag `v0.2.0+wgpu` on the release commit, pushed with the branch.

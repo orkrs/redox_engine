@@ -1,6 +1,6 @@
 [package]
 name = "redox_net"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-redox_math = { path = "../redox_math" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
 # Message codec (same postcard setup as redox_scene; `world.bin` uses it too).
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { workspace = true }

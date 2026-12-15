@@ -1,6 +1,6 @@
 [package]
 name = "redox_editor_viewport"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -12,14 +12,14 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-redox_editor_core = { path = "../redox_editor_core" }
-redox_ecs = { path = "../redox_ecs" }
-redox_math = { path = "../redox_math" }
-redox_reflect = { path = "../redox_reflect" }
-redox_physics = { path = "../redox_physics" }
-redox_render = { path = "../redox_render" }
-redox_asset = { path = "../redox_asset" }
-redox_scene = { path = "../redox_scene" }
+redox_editor_core = { path = "../redox_editor_core", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_reflect = { path = "../redox_reflect", version = "0.2.0+wgpu" }
+redox_physics = { path = "../redox_physics", version = "0.2.0+wgpu" }
+redox_render = { path = "../redox_render", version = "0.2.0+wgpu" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
+redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
 serde = { workspace = true }
 image = { workspace = true }
 wgpu = { workspace = true }
@@ -28,6 +28,6 @@ bytemuck = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
-redox_asset = { path = "../redox_asset" }
-redox_editor_core = { path = "../redox_editor_core" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
+redox_editor_core = { path = "../redox_editor_core", version = "0.2.0+wgpu" }
 ron = { workspace = true }

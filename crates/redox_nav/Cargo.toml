@@ -1,6 +1,6 @@
 [package]
 name = "redox_nav"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -16,9 +16,9 @@ mimalloc-global = ["dep:mimalloc"]
 
 [dependencies]
 mimalloc = { workspace = true, optional = true }
-redox_math = { path = "../redox_math" }
-redox_ecs = { path = "../redox_ecs" }
-redox_physics = { path = "../redox_physics" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_physics = { path = "../redox_physics", version = "0.2.0+wgpu" }
 # Recast port (bake). Its `serialize` feature is not enabled: the cooked format is ours.
 rerecast = { version = "0.4", default-features = false, features = ["std", "libm"] }
 # Pathfinding and avoidance. `Vec3` is re-exported by landmass (glam 0.30).

@@ -362,3 +362,12 @@ redox_editor --bench <project_dir> --frames N --out report.json
 ```
 
 Без wgpu timestamp queries длительности проходов в Profiler — **n/a** (см. `docs/KNOWN_LIMITS.md`).
+
+## F13-01: platform verification notes (2026-12-15)
+
+- Windows (DX12 code paths): whole-workspace `cargo check --all-targets`
+  for `x86_64-pc-windows-gnu` **green** (zig-cc cross toolchain; no Windows
+  hardware run yet).
+- macOS (Metal code paths): verification **skipped by owner decision**
+  (2026-12-15); no macOS CI job (F13-02 likewise skipped). Hardware
+  DX12/Metal frame runs remain open items.

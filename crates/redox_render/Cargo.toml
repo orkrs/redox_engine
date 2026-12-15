@@ -1,6 +1,6 @@
 [package]
 name = "redox_render"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -25,14 +25,14 @@ mimalloc = { workspace = true, optional = true }
 parking_lot = "0.12"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Internal crates
-redox_math = { path = "../redox_math" }
-redox_ecs = { path = "../redox_ecs" }
-redox_asset = { path = "../redox_asset" }
-redox_vfx = { path = "../redox_vfx" }
-redox_reflect = { path = "../redox_reflect" }
-redox_anim = { path = "../redox_anim" }
-redox_matgraph = { path = "../redox_matgraph" }
-redox_profile = { path = "../redox_profile" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
+redox_vfx = { path = "../redox_vfx", version = "0.2.0+wgpu" }
+redox_reflect = { path = "../redox_reflect", version = "0.2.0+wgpu" }
+redox_anim = { path = "../redox_anim", version = "0.2.0+wgpu" }
+redox_matgraph = { path = "../redox_matgraph", version = "0.2.0+wgpu" }
+redox_profile = { path = "../redox_profile", version = "0.2.0+wgpu" }
 
 # Graphics
 wgpu = { workspace = true }
@@ -71,8 +71,8 @@ notify = { workspace = true, optional = true }
 [dev-dependencies]
 criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
 libc = "0.2"
-redox_asset = { path = "../redox_asset", features = ["testing"] }
-redox_core = { path = "../redox_core" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu", features = ["testing"] }
+redox_core = { path = "../redox_core", version = "0.2.0+wgpu" }
 
 [[bench]]
 name = "meshlets"

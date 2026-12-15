@@ -1,6 +1,6 @@
 [package]
 name = "redox_voice"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,6 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
-redox_net = { path = "../redox_net" }
+redox_net = { path = "../redox_net", version = "0.2.0+wgpu" }
 serde = { workspace = true }
 thiserror = { workspace = true }

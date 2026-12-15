@@ -1,6 +1,6 @@
 [package]
 name = "redox_core"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -19,24 +19,24 @@ alloc-count = []
 
 [dependencies]
 mimalloc = { workspace = true, optional = true }
-redox_math = { path = "../redox_math" }
-redox_ecs = { path = "../redox_ecs" }
-redox_render = { path = "../redox_render" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_render = { path = "../redox_render", version = "0.2.0+wgpu" }
 # Material graph files bound to material slots (MaterialGraphPlugin).
-redox_matgraph = { path = "../redox_matgraph" }
-redox_input = { path = "../redox_input" }
-redox_asset = { path = "../redox_asset" }
-redox_audio = { path = "../redox_audio" }
-redox_nav = { path = "../redox_nav" }
+redox_matgraph = { path = "../redox_matgraph", version = "0.2.0+wgpu" }
+redox_input = { path = "../redox_input", version = "0.2.0+wgpu" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
+redox_audio = { path = "../redox_audio", version = "0.2.0+wgpu" }
+redox_nav = { path = "../redox_nav", version = "0.2.0+wgpu" }
 # Networking plugin (NetPlugin) and the net_chat example.
-redox_net = { path = "../redox_net" }
-redox_ui = { path = "../redox_ui" }
-redox_physics = { path = "../redox_physics" }
+redox_net = { path = "../redox_net", version = "0.2.0+wgpu" }
+redox_ui = { path = "../redox_ui", version = "0.2.0+wgpu" }
+redox_physics = { path = "../redox_physics", version = "0.2.0+wgpu" }
 # Scripts see the world through `script_world` (WorldQueries, sys. commands).
-redox_script = { path = "../redox_script" }
-redox_scene = { path = "../redox_scene" }
-redox_profile = { path = "../redox_profile" }
-redox_anim = { path = "../redox_anim" }
+redox_script = { path = "../redox_script", version = "0.2.0+wgpu" }
+redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
+redox_profile = { path = "../redox_profile", version = "0.2.0+wgpu" }
+redox_anim = { path = "../redox_anim", version = "0.2.0+wgpu" }
 
 serde = { workspace = true }
 ron = { workspace = true }
@@ -50,17 +50,17 @@ bytemuck = "1.14"
 wgpu = { workspace = true }
 
 [dev-dependencies]
-redox_anim = { path = "../redox_anim" }
+redox_anim = { path = "../redox_anim", version = "0.2.0+wgpu" }
 # Gamepad polling for the Courier example.
-redox_input = { path = "../redox_input", features = ["gamepad"] }
+redox_input = { path = "../redox_input", version = "0.2.0+wgpu", features = ["gamepad"] }
 image = { workspace = true }
 gltf = { workspace = true, features = ["KHR_texture_transform"] }
 # Для примеров: физика, UI, рандом, gameplay/VFX/scene
-redox_physics = { path = "../redox_physics" }
-redox_voice = { path = "../redox_voice" }
-redox_log = { path = "../redox_log" }
-redox_gameplay = { path = "../redox_gameplay" }
-redox_vfx = { path = "../redox_vfx" }
+redox_physics = { path = "../redox_physics", version = "0.2.0+wgpu" }
+redox_voice = { path = "../redox_voice", version = "0.2.0+wgpu" }
+redox_log = { path = "../redox_log", version = "0.2.0+wgpu" }
+redox_gameplay = { path = "../redox_gameplay", version = "0.2.0+wgpu" }
+redox_vfx = { path = "../redox_vfx", version = "0.2.0+wgpu" }
 rapier3d = { workspace = true }
 # Scripted gameplay in the Courier example (coins as a WASM module).
 wat = "1.262.0"

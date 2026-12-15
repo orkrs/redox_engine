@@ -1,6 +1,6 @@
 [package]
 name = "redox_cook"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -21,28 +21,28 @@ fbx = []
 cc = "1.11"
 
 [dependencies]
-redox_editor_assets = { path = "../redox_editor_assets" }
-redox_editor_build = { path = "../redox_editor_build" }
-redox_editor_core = { path = "../redox_editor_core" }
-redox_asset = { path = "../redox_asset", features = ["encode"] }
+redox_editor_assets = { path = "../redox_editor_assets", version = "0.2.0+wgpu" }
+redox_editor_build = { path = "../redox_editor_build", version = "0.2.0+wgpu" }
+redox_editor_core = { path = "../redox_editor_core", version = "0.2.0+wgpu" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu", features = ["encode"] }
 serde = { workspace = true }
 serde_json = "1"
-redox_anim = { path = "../redox_anim" }
-redox_audio = { path = "../redox_audio" }
-redox_math = { path = "../redox_math" }
-redox_nav = { path = "../redox_nav" }
+redox_anim = { path = "../redox_anim", version = "0.2.0+wgpu" }
+redox_audio = { path = "../redox_audio", version = "0.2.0+wgpu" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_nav = { path = "../redox_nav", version = "0.2.0+wgpu" }
 gltf = { workspace = true }
 image = { workspace = true }
 ktx2 = "0.5"
-redox_render = { path = "../redox_render" }
+redox_render = { path = "../redox_render", version = "0.2.0+wgpu" }
 ron = { workspace = true }
 # `shader-check` (F9-11): naga SPIR-V validation next to spirv-val/spirv-opt.
 naga = { version = "30", features = ["spv-in"] }
 # World cells for `bake-hlod`.
-redox_scene = { path = "../redox_scene" }
+redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
 wgpu = { workspace = true, optional = true }
 pollster = { version = "1", optional = true }
 
 [dev-dependencies]
-redox_asset = { path = "../redox_asset", features = ["testing"] }
-redox_editor_core = { path = "../redox_editor_core" }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu", features = ["testing"] }
+redox_editor_core = { path = "../redox_editor_core", version = "0.2.0+wgpu" }

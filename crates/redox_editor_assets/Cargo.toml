@@ -1,6 +1,6 @@
 [package]
 name = "redox_editor_assets"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -16,11 +16,11 @@ path = "src/lib.rs"
 catalog-sqlite = ["dep:rusqlite"]
 
 [dependencies]
-redox_asset = { path = "../redox_asset", features = ["encode"] }
+redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu", features = ["encode"] }
 image = { workspace = true }
-redox_matgraph = { path = "../redox_matgraph" }
-redox_scene = { path = "../redox_scene" }
-redox_reflect = { path = "../redox_reflect" }
+redox_matgraph = { path = "../redox_matgraph", version = "0.2.0+wgpu" }
+redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
+redox_reflect = { path = "../redox_reflect", version = "0.2.0+wgpu" }
 flume = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

@@ -1,6 +1,6 @@
 [package]
 name = "redox_scene"
-version = "0.1.0"
+version = "0.2.0+wgpu"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
@@ -16,9 +16,9 @@ name = "pcg"
 path = "src/bin/pcg.rs"
 
 [dependencies]
-redox_ecs = { path = "../redox_ecs" }
-redox_math = { path = "../redox_math" }
-redox_reflect = { path = "../redox_reflect" }
+redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
+redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
+redox_reflect = { path = "../redox_reflect", version = "0.2.0+wgpu" }
 serde = { workspace = true }
 ron = { workspace = true }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
