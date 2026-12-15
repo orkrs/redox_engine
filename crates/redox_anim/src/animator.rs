@@ -97,30 +97,50 @@ impl Animator {
             self.time = raw.rem_euclid(duration);
             if raw > prev {
                 // Emit per crossed cycle (capped: one advance never loops
-                // more than 4096 times into the queue).
-                let mut from = prev;
+                // more than 4096 times into the queue). Absolute-time
+                // semantics: an event fires for every instant in (prev, raw]
+                // congruent to its time modulo the duration — events at
+                // t=0 fire at each wrap (they were lost before: every segment
+                // after the first excluded its start).
                 let mut remaining = raw;
                 let mut cycles = 0u32;
                 while remaining >= duration && cycles < 4096 {
-                    crate::skeleton::crossed_clip_events(
-                        clip,
-                        from,
-                        duration,
-                        false,
-                        &mut self.events,
-                    );
+                    if cycles == 0 {
+                        crate::skeleton::crossed_clip_events(
+                            clip,
+                            prev,
+                            duration,
+                            false,
+                            &mut self.events,
+                        );
+                    } else {
+                        // Full intermediate cycle: every event fires once,
+                        // including t=0 and t=duration (distinct authored
+                        // instants at the wrap point, as in the GraphPlayer
+                        // wrapped contract).
+                        self.events
+                            .extend(clip.events.iter().map(|e| e.name.clone()));
+                    }
                     remaining -= duration;
-                    from = 0.0;
                     cycles += 1;
                 }
                 if remaining > 0.0 && cycles < 4096 {
-                    crate::skeleton::crossed_clip_events(
-                        clip,
-                        from,
-                        remaining,
-                        false,
-                        &mut self.events,
-                    );
+                    if cycles == 0 {
+                        crate::skeleton::crossed_clip_events(
+                            clip,
+                            prev,
+                            remaining,
+                            false,
+                            &mut self.events,
+                        );
+                    } else {
+                        // Final partial cycle starting at a wrap: [0, remaining].
+                        for event in &clip.events {
+                            if event.time <= remaining {
+                                self.events.push(event.name.clone());
+                            }
+                        }
+                    }
                 }
             }
         } else if self.time >= clip.duration {
@@ -227,5 +247,30 @@ mod tests {
         // Wrap: step_a fires again in the new loop.
         a.advance(0.5, &clips);
         assert_eq!(a.drain_events(), ["step_a"]);
+    }
+
+    #[test]
+    fn event_at_zero_fires_on_wrap() {
+        let mut clip = clips()[0].clone();
+        clip.duration = 1.0;
+        clip.events = vec![
+            crate::ClipEvent {
+                time: 0.0,
+                name: "zero".into(),
+            },
+            crate::ClipEvent {
+                time: 0.5,
+                name: "mid".into(),
+            },
+        ];
+        let clips = vec![clip];
+        let mut a = Animator { time: 0.9, ..Default::default() };
+        a.advance(0.3, &clips);
+        assert_eq!(a.drain_events(), ["zero"], "t=0 event fires at the wrap");
+
+        // From t=0.2, advancing 1.2 crosses mid, wraps (zero fires), and ends
+        // at t=0.4 in the new loop.
+        a.advance(1.2, &clips);
+        assert_eq!(a.drain_events(), ["mid", "zero"]);
     }
 }

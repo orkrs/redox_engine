@@ -184,13 +184,20 @@ pub struct StateTree {
     nodes: HashMap<StateId, StateNode>,
     active: StateId,
     root: StateId,
+    /// Cached ancestry of `active` (leaf-first), refreshed on every transition
+    /// so per-tick evaluation allocates nothing.
+    chain: Vec<StateId>,
 }
 
 impl StateTree {
-    /// Builds a tree from an explicit root and node list. Panics if `root` is missing
-    /// or any transition target is unknown.
+    /// Builds a tree from an explicit root and node list. Panics if `root` is missing,
+    /// any transition target is unknown, ids are duplicated, or parent links cycle.
     pub fn new(root: StateId, nodes: Vec<StateNode>) -> Self {
-        let map: HashMap<StateId, StateNode> = nodes.into_iter().map(|n| (n.id, n)).collect();
+        let mut map: HashMap<StateId, StateNode> = HashMap::new();
+        for node in nodes {
+            let id = node.id;
+            assert!(map.insert(id, node).is_none(), "duplicate state id {id}");
+        }
         assert!(map.contains_key(&root), "StateTree root id missing");
         for node in map.values() {
             for t in &node.transitions {
@@ -204,11 +211,23 @@ impl StateTree {
                 assert!(map.contains_key(&p), "parent {} missing", p);
             }
         }
-        Self {
+        // Parent cycles would make ancestry walks (and evaluation) loop forever.
+        for start in map.keys().copied().collect::<Vec<_>>() {
+            let mut seen = std::collections::HashSet::new();
+            let mut cur = Some(start);
+            while let Some(id) = cur {
+                assert!(seen.insert(id), "parent cycle through state {id}");
+                cur = map.get(&id).and_then(|n| n.parent);
+            }
+        }
+        let mut tree = Self {
             nodes: map,
             active: root,
             root,
-        }
+            chain: Vec::new(),
+        };
+        tree.refresh_chain();
+        tree
     }
 
     /// Id of the root state.
@@ -241,20 +260,37 @@ impl StateTree {
 
     /// Ancestry from `id` up to (and including) the root, leaf-first.
     pub fn ancestry(&self, id: StateId) -> Vec<StateId> {
+        if id == self.active {
+            return self.chain.clone();
+        }
+        self.compute_chain(id)
+    }
+
+    fn compute_chain(&self, id: StateId) -> Vec<StateId> {
         let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut cur = Some(id);
-        while let Some(id) = cur {
-            chain.push(id);
-            cur = self.nodes.get(&id).and_then(|n| n.parent);
+        while let Some(cur_id) = cur {
+            if !seen.insert(cur_id) {
+                break;
+            }
+            chain.push(cur_id);
+            cur = self.nodes.get(&cur_id).and_then(|n| n.parent);
         }
         chain
+    }
+
+    fn refresh_chain(&mut self) {
+        self.chain = self.compute_chain(self.active);
     }
 
     /// Evaluates transitions from the active leaf, then parents (leaf wins).
     /// Does not advance `elapsed_in_state`. Returns whether a transition fired.
     pub fn evaluate(&mut self, ctx: &mut StateTreeContext) -> StateTickResult {
-        let chain = self.ancestry(self.active);
-        for id in chain {
+        // Walk the cached active chain (refreshed on transitions only), so a
+        // plain tick allocates nothing.
+        let chain = std::mem::take(&mut self.chain);
+        for &id in &chain {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
@@ -264,6 +300,7 @@ impl StateTree {
                     let to = transition.target;
                     if from != to {
                         self.active = to;
+                        self.refresh_chain();
                         ctx.elapsed_in_state = 0.0;
                         return StateTickResult {
                             active: to,
@@ -275,6 +312,7 @@ impl StateTree {
                 }
             }
         }
+        self.chain = chain;
         StateTickResult {
             active: self.active,
             transitioned: false,
@@ -296,6 +334,7 @@ impl StateTree {
             return false;
         }
         self.active = to;
+        self.refresh_chain();
         ctx.elapsed_in_state = 0.0;
         true
     }
@@ -479,5 +518,37 @@ mod tests {
         let r = tree.evaluate(&mut ctx);
         assert!(r.transitioned);
         assert_eq!(tree.active_name(), "Done");
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate state id")]
+    fn duplicate_ids_are_rejected() {
+        let _ = StateTree::new(
+            1,
+            vec![
+                StateNode::new(1, "a"),
+                StateNode::new(1, "b"),
+            ],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "parent cycle")]
+    fn parent_cycle_is_rejected() {
+        let mut b = StateTreeBuilder::new();
+        let a = b.add_state("A");
+        let c = b.add_state("C");
+        b.set_parent(a, c);
+        b.set_parent(c, a);
+        let _ = b.build();
+    }
+
+    #[test]
+    #[should_panic(expected = "parent cycle")]
+    fn self_parent_is_rejected() {
+        let mut b = StateTreeBuilder::new();
+        let a = b.add_state("A");
+        b.set_parent(a, a);
+        let _ = b.build();
     }
 }

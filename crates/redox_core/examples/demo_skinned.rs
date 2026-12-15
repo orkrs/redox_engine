@@ -279,7 +279,13 @@ fn camera_pose(t: f32) -> (Vec3, Quat) {
 }
 
 /// Quality settings shared by the window and the screenshot mode.
+///
+/// AA is pinned explicitly (R5): the golden references record the Sharp AA
+/// pipeline (MSAA + Smart Resolve + SMAA + RCAS) at native scale, whatever
+/// the renderer creation default is. The windowed path re-applies the engine
+/// config after this; screenshot/golden always render the pinned contract.
 fn configure_renderer(r: &mut Renderer) {
+    r.set_aa_sharp(true);
     r.set_ssao_enabled(true);
     r.bloom_enabled = true;
     r.set_exposure(0.9);
@@ -664,9 +670,19 @@ fn golden(dir: &std::path::Path, update: bool, args: &[String]) -> bool {
     let mut ok = true;
     for (frame, path) in frames {
         let reference = dir.join(format!("frame_{frame:05}.png"));
-        if update || !reference.exists() {
+        if update {
             std::fs::copy(&path, &reference).expect("store golden frame");
             println!("golden: stored {}", reference.display());
+            continue;
+        }
+        if !reference.exists() {
+            // Check mode never invents a reference (R5): a missing reference
+            // is a failure, re-record explicitly with --update-golden.
+            println!(
+                "golden: frame {frame}: missing reference {} (run with --update-golden to record it)",
+                reference.display()
+            );
+            ok = false;
             continue;
         }
         let (Ok(a), Ok(b)) = (image::open(&path), image::open(&reference)) else {

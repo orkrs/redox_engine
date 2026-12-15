@@ -36,6 +36,13 @@ pub fn nav_path_system(world: &mut World) {
     ) else {
         return;
     };
+    // Deactivated or despawned agents must not burn searches on queued
+    // requests (their answers would be discarded by the target check anyway).
+    for entity in queue.owner_entities() {
+        if !world.is_alive(entity) || world.get_component::<Inactive>(entity).is_some() {
+            queue.cancel_entity(entity);
+        }
+    }
     submit_requests(world, &mut queue);
     let mut failed = Vec::new();
     for (ticket, path) in queue.run(&nav, PATH_QUERIES_PER_FRAME) {

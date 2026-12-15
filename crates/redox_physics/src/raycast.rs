@@ -30,6 +30,12 @@ pub struct RaycastResult {
     pub hit: bool,
     /// Entity that was hit, if it is mapped to one.
     pub entity: Option<Entity>,
+    /// The request's intended recipient, echoed back for filtering.
+    ///
+    /// Results are broadcast on `Events<RaycastResult>` for everyone; there is
+    /// no per-entity delivery. Consumers that asked with a `callback_entity`
+    /// filter on this field to pick out their own answers.
+    pub callback_entity: Option<Entity>,
     /// World-space hit point (the ray origin when nothing was hit).
     pub point: Vec3,
     /// Surface normal facing the ray (zero when nothing was hit).

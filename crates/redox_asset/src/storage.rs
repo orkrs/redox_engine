@@ -29,9 +29,14 @@ impl<T: 'static + Send + Sync> AssetStorage<T> {
         self.statuses.insert(handle.id, AssetStatus::Loading);
     }
 
-    /// Marks an asset as failed.
+    /// Marks an asset as failed. When a value is already present (a failed
+    /// reload), the last-good value keeps its `Ready` status — the failure is
+    /// still reported through the load-failed event, but readers keep the
+    /// previous asset instead of losing it.
     pub fn mark_failed(&mut self, handle: Handle<T>) {
-        self.statuses.insert(handle.id, AssetStatus::Failed);
+        if !self.assets.contains_key(&handle.id) {
+            self.statuses.insert(handle.id, AssetStatus::Failed);
+        }
     }
 
     /// Returns a reference to the asset, if loaded.
@@ -113,5 +118,15 @@ mod tests {
         assert!(storage.remove(handle).is_some());
         assert!(storage.get(handle).is_none());
         assert_eq!(storage.len(), 0);
+    }
+
+    #[test]
+    fn failed_reload_keeps_last_good_value_ready() {
+        let mut storage = AssetStorage::<String>::new();
+        let handle = Handle::new(AssetId::next());
+        storage.insert(handle, "good".to_string());
+        storage.mark_failed(handle);
+        assert_eq!(storage.status(handle), AssetStatus::Ready);
+        assert_eq!(storage.get(handle).unwrap(), "good");
     }
 }

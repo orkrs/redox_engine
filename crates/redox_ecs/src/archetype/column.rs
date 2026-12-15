@@ -94,6 +94,34 @@ impl Column {
         self.len += 1;
     }
 
+    /// Pushes a component value with separate change/added stamps, for
+    /// archetype migrations where the value only moved tables and must keep
+    /// the stamps it had in the source column.
+    ///
+    /// # Safety
+    /// Same contract as [`Column::push`].
+    pub unsafe fn push_with_ticks(
+        &mut self,
+        component_ptr: *const u8,
+        changed_tick: u32,
+        added_tick: u32,
+    ) {
+        if self.info.size > 0 && self.len == self.cap {
+            self.grow();
+        }
+
+        // SAFETY: same argument as in `push`.
+        unsafe {
+            let dst = self.data.as_ptr().add(self.len * self.info.size);
+            ptr::copy_nonoverlapping(component_ptr, dst, self.info.size);
+        }
+        self.ticks.push(changed_tick);
+        self.added_ticks.push(added_tick);
+        self.last_write_tick = self.last_write_tick.max(changed_tick);
+        self.last_added_tick = self.last_added_tick.max(added_tick);
+        self.len += 1;
+    }
+
     /// Overwrites the element at `index`, dropping the previous value.
     ///
     /// # Safety

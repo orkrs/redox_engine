@@ -468,3 +468,25 @@ fn nav_path_returns_a_polyline_on_a_baked_navmesh() {
         "the path ends at the goal, got {last_x}"
     );
 }
+
+#[test]
+fn commands_from_a_trapping_update_are_discarded() {
+    let mut world = physics_world();
+    world.insert_resource(crate_prefabs());
+    let mut rt = ScriptRuntime::new(ScriptConfig::default());
+    let id = rt
+        .instantiate(&module(
+            r#"(module
+  (import "env" "emit_command" (func $cmd (param i32 i32 f32 f32 f32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "sys.spawn.crate")
+  (func (export "on_update") (param f32)
+    (call $cmd (i32.const 0) (i32.const 15) (f32.const 0) (f32.const 0) (f32.const 0))
+    unreachable))"#,
+        ))
+        .unwrap();
+
+    let result = run_script_update(&mut world, &mut rt, id, 0.016);
+    assert!(result.is_err(), "the trap must surface as an error");
+    assert_eq!(crates(&world), 0, "commands queued before the trap are discarded");
+}

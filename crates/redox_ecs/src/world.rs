@@ -119,6 +119,12 @@ impl World {
         self.change_tick
     }
 
+    /// Whether `entity` is currently alive in this world (despawned and
+    /// stale-generation handles return `false`).
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        self.entities.is_alive(entity)
+    }
+
     #[inline]
     pub(crate) fn next_tick(&mut self) -> u32 {
         self.change_tick = self.change_tick.wrapping_add(1).max(1);
@@ -608,7 +614,19 @@ impl World {
                         .table
                         .get_component_ptr(type_id, old_row)
                         .expect("the old archetype holds every component being migrated");
-                    new_arch.table.push_component_raw(type_id, src_ptr, tick);
+                    // Migrated values keep their source stamps: only the newly
+                    // added component counts as written/added this tick.
+                    let (changed_tick, added_tick) = old_arch
+                        .table
+                        .column(type_id)
+                        .map(|col| {
+                            let changed = col.tick(old_row).unwrap_or(0);
+                            (changed, col.added_tick(old_row).unwrap_or(changed))
+                        })
+                        .expect("the old archetype holds every component being migrated");
+                    new_arch
+                        .table
+                        .push_component_raw_with_ticks(type_id, src_ptr, changed_tick, added_tick);
                 }
 
                 if let Some(moved_entity) = old_arch.table.swap_remove(old_row, false) {
@@ -721,7 +739,7 @@ impl World {
             self.copy_plans.insert((arch_idx, target), plan.clone());
             (target, plan)
         };
-        let tick = self.next_tick();
+        let _tick = self.next_tick();
 
         // SAFETY: `arch_idx != target_arch_idx` (target lacks `T`) and both are valid
         // indices with no reallocation of `archetypes` in between (the cache lookup
@@ -752,7 +770,18 @@ impl World {
                     .table
                     .get_component_ptr(type_id, row)
                     .expect("the old archetype holds every component being migrated");
-                new_arch.table.push_component_raw(type_id, src_ptr, tick);
+                // Migrated values keep their source stamps (see the add path).
+                let (changed_tick, added_tick) = old_arch
+                    .table
+                    .column(type_id)
+                    .map(|col| {
+                        let changed = col.tick(row).unwrap_or(0);
+                        (changed, col.added_tick(row).unwrap_or(changed))
+                    })
+                    .expect("the old archetype holds every component being migrated");
+                new_arch
+                    .table
+                    .push_component_raw_with_ticks(type_id, src_ptr, changed_tick, added_tick);
             }
 
             let removed = old_arch
@@ -797,6 +826,9 @@ impl World {
 
     /// Despawns exactly one entity: `on_remove` hooks, then storage cleanup.
     fn despawn_one(&mut self, entity: Entity) {
+        // Hierarchy contract: children are detached (not cascaded) so they
+        // never keep a `Parent` pointing at a dead entity.
+        crate::hierarchy::detach_children(self, entity);
         if !self.on_remove_hooks.is_empty() {
             let types: Vec<TypeId> = self.on_remove_hooks.keys().copied().collect();
             for type_id in types {

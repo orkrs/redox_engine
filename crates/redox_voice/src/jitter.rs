@@ -25,6 +25,13 @@ pub struct JitterBuffer {
     next_seq: Option<u32>,
 }
 
+/// Serial-number distance from `next` to `seq` (RFC 1982 style): negative
+/// means `seq` is behind the playout cursor, zero is due now, positive is in
+/// the future. Plain `<` comparisons break across the u32 wrap.
+fn serial_diff(seq: u32, next: u32) -> i32 {
+    seq.wrapping_sub(next) as i32
+}
+
 impl JitterBuffer {
     /// An empty buffer.
     pub fn new() -> Self {
@@ -33,9 +40,14 @@ impl JitterBuffer {
 
     /// Buffers one packet. The first packet anchors playout `PLAYOUT_DELAY_FRAMES`
     /// later; packets older than the playout cursor are late and dropped.
+    ///
+    /// Overflow policy: while more than [`MAX_BUFFERED`] packets are buffered,
+    /// the serially oldest is evicted; evicting the packet due now advances
+    /// the cursor past it (its slot will be concealed or skipped), so the
+    /// buffer length never exceeds the cap.
     pub fn push(&mut self, seq: u32, data: Vec<u8>) {
         if let Some(next) = self.next_seq
-            && seq < next
+            && serial_diff(seq, next) < 0
         {
             return; // late: its slot already played (or was concealed)
         }
@@ -44,11 +56,16 @@ impl JitterBuffer {
         }
         self.packets.insert(seq, data);
         while self.packets.len() > MAX_BUFFERED {
-            let oldest = *self.packets.keys().next().expect("non-empty");
-            if Some(oldest) == self.next_seq {
-                break;
-            }
+            let next = self.next_seq.expect("anchored by the insert above");
+            let oldest = *self
+                .packets
+                .keys()
+                .min_by_key(|&&k| serial_diff(k, next))
+                .expect("non-empty");
             self.packets.remove(&oldest);
+            if oldest == next {
+                self.next_seq = Some(next.wrapping_add(1));
+            }
         }
     }
 
@@ -57,19 +74,19 @@ impl JitterBuffer {
     pub fn pop(&mut self) -> Option<Playout> {
         let next = self.next_seq?;
         // Drop pre-delay packets the cursor has already passed.
-        self.packets.retain(|&seq, _| seq >= next);
+        self.packets.retain(|&seq, _| serial_diff(seq, next) >= 0);
         if let Some(data) = self.packets.remove(&next) {
             self.next_seq = Some(next.wrapping_add(1));
             return Some(Playout::Packet(next, data));
         }
         // Gap: only conceal when later audio is already buffered (a real hole in
         // the stream), not while merely waiting for the first packets.
-        if self
+        let has_later = self
             .packets
             .keys()
-            .next()
-            .is_some_and(|&first| first > next)
-        {
+            .min_by_key(|&&k| serial_diff(k, next))
+            .is_some_and(|&first| serial_diff(first, next) > 0);
+        if has_later {
             self.next_seq = Some(next.wrapping_add(1));
             return Some(Playout::Plc(next));
         }
@@ -136,5 +153,30 @@ mod tests {
         buffer.push(100, vec![100]);
         // Playout starts at 102; nothing buffered there yet and nothing later.
         assert_eq!(buffer.pop(), None);
+    }
+
+    #[test]
+    fn overflow_evicts_oldest_and_never_exceeds_the_cap() {
+        let mut buffer = JitterBuffer::new();
+        for seq in 0..40u32 {
+            buffer.push(seq, vec![seq as u8]);
+        }
+        assert_eq!(buffer.len(), MAX_BUFFERED, "cap holds without any playout");
+        assert_eq!(buffer.pop(), Some(Playout::Packet(30, vec![30])));
+    }
+
+    #[test]
+    fn sequence_numbers_wrap_around_u32() {
+        let mut buffer = JitterBuffer::new();
+        buffer.push(u32::MAX - 1, vec![1]);
+        buffer.push(u32::MAX, vec![2]);
+        buffer.push(0, vec![3]);
+        buffer.push(1, vec![4]);
+        // Cursor anchored at (MAX-1)+2, which wraps to 0: packet 0 is due
+        // now, packet 1 follows; MAX arrived as a pre-delay packet.
+        assert_eq!(buffer.pop(), Some(Playout::Packet(0, vec![3])));
+        assert_eq!(buffer.pop(), Some(Playout::Packet(1, vec![4])));
+        buffer.push(2, vec![5]);
+        assert_eq!(buffer.pop(), Some(Playout::Packet(2, vec![5])));
     }
 }

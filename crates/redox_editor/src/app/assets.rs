@@ -224,7 +224,7 @@ impl EditorApp {
                 }
             }
             AssetRequest::EncodeKtx2 { path } => match service.encode_ktx2(&path) {
-                Ok(out) => self.ui_ctx.log(format!("[INFO] Encoded {path} -> {out}")),
+                Ok(out) => self.ui_ctx.log(format!("[INFO] Queued KTX2 encode {path} -> {out}")),
                 Err(err) => self
                     .ui_ctx
                     .log(format!("[ERROR] KTX2 encode of {path} failed: {err}")),

@@ -24,6 +24,7 @@ egui_plot = { workspace = true }
 glam = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
+unicode-segmentation = "1"
 log = { workspace = true }
 
 [dev-dependencies]

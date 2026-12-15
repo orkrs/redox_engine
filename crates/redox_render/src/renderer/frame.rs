@@ -15,6 +15,9 @@ mod vg;
 pub struct FrameCpuTimings {
     /// Visibility, batching and sorting of the object list.
     pub prepare_ms: f32,
+    /// `begin_frame_state`: model/uniform upload, TAA jitter, light/VSM prep
+    /// and the visibility recompute inside it.
+    pub begin_ms: f32,
     /// Recording every pass into command buffers.
     pub record_ms: f32,
     /// `queue.submit` and everything after it inside the call.
@@ -22,9 +25,9 @@ pub struct FrameCpuTimings {
 }
 
 impl FrameCpuTimings {
-    /// Sum of the three phases.
+    /// Sum of the phases.
     pub fn total_ms(&self) -> f32 {
-        self.prepare_ms + self.record_ms + self.submit_ms
+        self.prepare_ms + self.begin_ms + self.record_ms + self.submit_ms
     }
 }
 
@@ -51,7 +54,7 @@ struct FrameState<'a> {
 
 impl FrameState<'_> {
     /// Reports that the running pass uses the texture `texture` of the frame graph.
-    fn touch(&mut self, texture: &str) {
+    fn touch(&mut self, texture: &'static str) {
         #[cfg(debug_assertions)]
         self.usage.touch(texture);
         #[cfg(not(debug_assertions))]
@@ -142,8 +145,45 @@ impl Renderer {
         } else {
             objects
         };
+        // R4: apply the hard object budget to the frustum-visible objects, in
+        // input order — never to the raw prefix, which could drop visible
+        // objects behind thousands of off-screen ones.
+        let mut selected = self.object_pool.take();
+        let objects = if objects.len() > self.model_capacity {
+            compute_main_visibility(&self.camera_uniform.view_proj, objects, &mut visible);
+            selected.clear();
+            let mut kept: Vec<usize> = Vec::new();
+            for (i, object) in objects.iter().enumerate() {
+                if selected.len() >= self.model_capacity {
+                    break;
+                }
+                if visible.get(i).copied().unwrap_or(false) {
+                    selected.push(object.clone());
+                    kept.push(i);
+                }
+            }
+            self.dropped_objects_last_frame = objects.len() - selected.len();
+            log::warn!(
+                "frame has {} objects, only {} visible fit the {}-object budget ({} dropped)",
+                objects.len(),
+                selected.len(),
+                self.model_capacity,
+                self.dropped_objects_last_frame
+            );
+            if let Some(ids) = self.frame_object_ids.as_mut() {
+                if ids.len() == objects.len() {
+                    *ids = kept.iter().filter_map(|&i| ids.get(i).cloned()).collect();
+                } else {
+                    ids.clear();
+                }
+            }
+            &selected[..]
+        } else {
+            objects
+        };
         let t1 = std::time::Instant::now();
         let mut frame = self.begin_frame_state(objects, surface_view);
+        let t_begin = std::time::Instant::now();
         for &name in crate::frame_graph::frame_pass_order() {
             frame.begin_pass(name);
             // Debug group so RenderDoc captures name each pass's draws (F12-02);
@@ -161,37 +201,28 @@ impl Renderer {
         // Return grouping buffers to their pools (frame consumed, borrows ended).
         self.object_pool.put(widened);
         self.object_pool.put(grouped);
+        self.object_pool.put(selected);
         self.index_pool.put(order);
         self.bool_pool.put(visible);
         let t3 = std::time::Instant::now();
         self.last_cpu_timings = FrameCpuTimings {
             prepare_ms: ms_between(t0, t1),
-            record_ms: ms_between(t1, t2),
+            begin_ms: ms_between(t1, t_begin),
+            record_ms: ms_between(t_begin, t2),
             submit_ms: ms_between(t2, t3),
         };
         Ok(())
     }
 
-    /// Grows the model buffers to fit `objects` (up to the hard cap), keeping the first
-    /// ones and the matching object ids. The dropped count is kept in
-    /// `dropped_objects_last_frame` for diagnostics (spec F1-08).
+    /// Grows the model buffers to fit `objects` (up to the hard cap). The
+    /// object budget itself is applied after frustum culling in
+    /// `render_frame_into` (R4): invisible objects must not crowd out visible
+    /// ones just because they come first in the input. Resets the dropped
+    /// counter for this frame.
     fn keep_frame_objects<'a>(&mut self, objects: &'a [RenderObject]) -> &'a [RenderObject] {
         self.ensure_model_capacity(objects.len());
-        let limit = self.model_capacity.min(objects.len());
-        self.dropped_objects_last_frame = objects.len() - limit;
-        if self.dropped_objects_last_frame > 0 {
-            log::warn!(
-                "frame has {} objects, only the first {limit} are drawn ({} dropped)",
-                objects.len(),
-                self.dropped_objects_last_frame
-            );
-        }
-        if let Some(ids) = self.frame_object_ids.as_mut()
-            && ids.len() > limit
-        {
-            ids.truncate(limit);
-        }
-        &objects[..limit]
+        self.dropped_objects_last_frame = 0;
+        objects
     }
 
     /// Describes the frame graph at the current surface size: passes in execution order with

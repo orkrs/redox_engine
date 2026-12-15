@@ -5098,6 +5098,7 @@ dependencies = [
  "redox_ecs",
  "redox_math",
  "redox_render",
+ "unicode-segmentation",
  "wgpu",
  "winit",
 ]

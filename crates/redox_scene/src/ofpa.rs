@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -83,22 +84,36 @@ pub fn actor_path(root: impl AsRef<Path>, cell: PartitionCell, actor_id: &str) -
     cell_dir(root, cell).join(format!("{actor_id}.ron"))
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Atomically writes content to `path` using a temporary file and atomic swap with backup.
+/// The temp name carries a process-wide sequence number, so concurrent saves of
+/// the same path from one process never share a temp file; a failed backup copy
+/// aborts the write instead of being silently dropped.
 pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> std::io::Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{}-{seq}", std::process::id()));
     fs::write(&tmp_path, content)?;
 
     if path.exists() {
         let bak_path = path.with_extension("bak");
-        let _ = fs::copy(path, &bak_path);
+        if let Err(e) = fs::copy(path, &bak_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
 }
 
 /// Parses `cx_cz` (and the older `cell_cx_cz`) directory names.
@@ -148,22 +163,58 @@ pub fn load_cell_actors(
 }
 
 /// Replaces a cell's directory with one file per actor.
+///
+/// The new cell is written to a staging directory next to the target and only
+/// swapped in once every actor file serialized successfully; a failed write
+/// leaves the previous cell directory untouched.
 pub fn save_cell_actors(
     root: impl AsRef<Path>,
     cell: PartitionCell,
     actors: &[ActorRecord],
 ) -> SceneResult<()> {
     let dir = cell_dir(&root, cell);
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
+    let parent = dir.parent().expect("cell dir has a parent").to_path_buf();
+    fs::create_dir_all(&parent)?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(".staging-{seq}"));
+    let backup = parent.join(format!(".backup-{seq}"));
+
+    let write_outcome = (|| -> SceneResult<()> {
+        fs::create_dir_all(&staging)?;
+        let pretty = ron::ser::PrettyConfig::new();
+        for actor in actors {
+            let serialized = ron::ser::to_string_pretty(actor, pretty.clone())?;
+            write_atomic(
+                staging.join(format!("{}.ron", actor.id)),
+                serialized.as_bytes(),
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_outcome {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    fs::create_dir_all(&dir)?;
-    let pretty = ron::ser::PrettyConfig::new();
-    for actor in actors {
-        let serialized = ron::ser::to_string_pretty(actor, pretty.clone())?;
-        write_atomic(actor_path(&root, cell, &actor.id), serialized.as_bytes())?;
+
+    let had_old = dir.exists();
+    if had_old {
+        fs::rename(&dir, &backup)?;
     }
-    Ok(())
+    match fs::rename(&staging, &dir) {
+        Ok(()) => {
+            if had_old {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if had_old {
+                let _ = fs::rename(&backup, &dir);
+            }
+            let _ = fs::remove_dir_all(&staging);
+            Err(e.into())
+        }
+    }
 }
 
 /// Writes a single actor file atomically.
@@ -195,12 +246,25 @@ pub fn write_world(
     fs::create_dir_all(root)?;
     manifest.cells = cells.iter().map(|(c, _)| *c).collect();
     save_manifest(root, &manifest)?;
-    let cells_root = root.join(CELLS_DIR);
-    if cells_root.exists() {
-        fs::remove_dir_all(&cells_root)?;
-    }
     for (cell, actors) in cells {
         save_cell_actors(root, *cell, actors)?;
+    }
+    // Drop cell directories that are no longer part of the world only after
+    // every listed cell was written, so a failed write keeps the old tree.
+    let cells_root = root.join(CELLS_DIR);
+    if cells_root.is_dir() {
+        for entry in fs::read_dir(&cells_root)? {
+            let path = entry?.path();
+            if path.is_dir()
+                && let Some(parsed) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(parse_cell_dir)
+                && !cells.iter().any(|(c, _)| *c == parsed)
+            {
+                fs::remove_dir_all(&path)?;
+            }
+        }
     }
     Ok(())
 }

@@ -607,7 +607,8 @@ impl VgShadowPass {
         })
     }
 
-    /// Records the visibility draw.
+    /// Records the visibility draw. `counted` carries the GPU-side draw count
+    /// buffer when the device supports counted indirect draws (R2).
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -616,8 +617,9 @@ impl VgShadowPass {
         vertex_buffer: &'a wgpu::Buffer,
         index_buffer: &'a wgpu::Buffer,
         indirect: &'a IndirectDrawBuffer,
+        counted: Option<(&'a wgpu::Buffer, u64)>,
     ) {
-        if indirect.count == 0 {
+        if counted.is_none() && indirect.count == 0 {
             return;
         }
         pass.set_pipeline(&self.pipeline);
@@ -625,6 +627,6 @@ impl VgShadowPass {
         pass.set_bind_group(1, instances_bg, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        indirect.issue_draws(pass);
+        indirect.issue_draws_counted(pass, counted);
     }
 }

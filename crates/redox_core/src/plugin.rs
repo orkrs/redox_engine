@@ -56,6 +56,9 @@ impl Plugin for PhysicsPlugin {
             world.insert_resource(redox_physics::PhysicsContext::new(gravity));
             world.insert_resource(Events::<redox_physics::RaycastRequest>::new());
             world.insert_resource(Events::<redox_physics::RaycastResult>::new());
+            world.insert_resource(redox_ecs::event::EventReader::<
+                redox_physics::RaycastRequest,
+            >::new());
             world.insert_resource(Events::<redox_physics::TriggerEnter>::new());
             world.insert_resource(Events::<redox_physics::TriggerExit>::new());
         });
@@ -63,6 +66,23 @@ impl Plugin for PhysicsPlugin {
         app.register_events::<redox_physics::RaycastResult>();
         app.register_events::<redox_physics::TriggerEnter>();
         app.register_events::<redox_physics::TriggerExit>();
+        // Pump `RaycastRequest` events into the physics queue before the tick
+        // drains results (PHYS-4): the events are the primary input path, the
+        // `PhysicsContext` queue is internal transport.
+        app.add_system_mut(Stage::PhysicsSync, |world, _| {
+            let mut reader =
+                world.remove_resource::<redox_ecs::event::EventReader<redox_physics::RaycastRequest>>();
+            let mut context = world.remove_resource::<redox_physics::PhysicsContext>();
+            if let (Some(reader), Some(context)) = (&mut reader, &mut context) {
+                redox_physics::raycast_system(reader, context, world);
+            }
+            if let Some(reader) = reader {
+                world.insert_resource(reader);
+            }
+            if let Some(context) = context {
+                world.insert_resource(context);
+            }
+        });
         app.add_system_mut(Stage::PhysicsSync, |world, _| {
             redox_physics::sync_to_physics(world);
             let dt = world

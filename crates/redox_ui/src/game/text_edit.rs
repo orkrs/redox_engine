@@ -216,12 +216,19 @@ impl TextEditState {
 }
 
 fn prev_boundary(text: &str, index: usize) -> usize {
-    text[..index].char_indices().last().map_or(0, |(at, _)| at)
+    // Extended grapheme clusters (UAX #29), not scalar values: "e" + combining
+    // acute is one caret stop, as is an emoji ZWJ sequence.
+    use unicode_segmentation::UnicodeSegmentation;
+    text[..index]
+        .grapheme_indices(true)
+        .last()
+        .map_or(0, |(at, _)| at)
 }
 
 fn next_boundary(text: &str, index: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
     text[index..]
-        .char_indices()
+        .grapheme_indices(true)
         .nth(1)
         .map_or(text.len(), |(at, _)| index + at)
 }
@@ -262,6 +269,18 @@ mod tests {
         state.select_all();
         state.backspace();
         assert_eq!(state.value(), "");
+    }
+
+    #[test]
+    fn backspace_deletes_a_whole_grapheme_cluster() {
+        // "e" + combining acute (U+0301) is one extended grapheme cluster;
+        // scalar-wise backspace used to leave the bare "e" behind.
+        let mut state = TextEditState::new("e\u{301}x");
+        state.backspace(); // removes x
+        assert_eq!(state.value(), "e\u{301}");
+        state.backspace(); // removes the whole cluster
+        assert_eq!(state.value(), "");
+        assert_eq!(state.cursor(), 0);
     }
 
     #[test]

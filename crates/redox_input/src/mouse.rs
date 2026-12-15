@@ -78,6 +78,12 @@ impl MouseState {
         self.current_buttons.insert(button);
     }
 
+    /// Releases every held button (window focus loss, see
+    /// [`crate::keyboard::KeyboardState::release_all`]).
+    pub fn release_all(&mut self) {
+        self.current_buttons.clear();
+    }
+
     /// Records a mouse button release.
     pub fn release(&mut self, button: MouseButton) {
         self.current_buttons.remove(&button);

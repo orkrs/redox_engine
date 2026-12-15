@@ -267,6 +267,10 @@ impl WorldQueries for WorldAdapter {
 /// Runs `on_update` of instance `id` against `world`, then applies the `sys.` commands it emitted
 /// in emission order.
 ///
+/// Commands are transactional per invocation: they are applied only when the
+/// update succeeds. A trapping update discards everything it queued, so a
+/// half-finished script cannot leave half-applied world changes behind.
+///
 /// The [`PhysicsContext`] and [`NavWorld`] resources are absent from `world` while the script runs
 /// and are put back afterwards, also when the update fails. The result of the update is returned
 /// after the commands have been applied.
@@ -298,8 +302,11 @@ pub fn run_script_update(
     if let Some(nav) = nav {
         world.insert_resource(nav);
     }
-    for command in runtime.take_commands(id) {
-        apply_command(world, &command.name, command.args);
+    let commands = runtime.take_commands(id);
+    if result.is_ok() {
+        for command in commands {
+            apply_command(world, &command.name, command.args);
+        }
     }
     result
 }

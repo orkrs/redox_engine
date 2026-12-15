@@ -185,8 +185,10 @@ fn hierarchy_cycle_rule_detects_a_parent_loop() {
     let gb = EntityGuid::new_random();
     world.add_component(a, ga);
     world.add_component(b, gb);
-    set_parent(&mut world, a, b);
-    set_parent(&mut world, b, a);
+    // Direct Parent writes bypass set_parent's cycle rejection on purpose:
+    // the validator must still detect a cycle found in existing data.
+    world.add_component(a, redox_ecs::hierarchy::Parent(b));
+    world.add_component(b, redox_ecs::hierarchy::Parent(a));
     let settings = ValidationSettings::default();
     let issues = rules::check_hierarchy(&ctx(&world, &registry, None, None, None, &settings));
     assert!(

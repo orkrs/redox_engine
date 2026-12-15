@@ -24,6 +24,9 @@ pub struct NetServer<T: Transport> {
     now: Duration,
     tick: u64,
     tick_accumulator: Duration,
+    /// Ticks already handed out since the last `poll` (NET-1): several systems
+    /// in one frame must observe the same due range, not drain it serially.
+    due_cache: Option<u32>,
 }
 
 impl<T: Transport> NetServer<T> {
@@ -35,6 +38,7 @@ impl<T: Transport> NetServer<T> {
             now: Duration::ZERO,
             tick: 0,
             tick_accumulator: Duration::ZERO,
+            due_cache: None,
         }
     }
 
@@ -42,6 +46,7 @@ impl<T: Transport> NetServer<T> {
     pub fn poll(&mut self, dt: Duration) -> Vec<NetEvent> {
         self.now += dt;
         self.tick_accumulator += dt;
+        self.due_cache = None;
         self.transport.poll(dt);
         let mut events = Vec::new();
         for event in self.transport.events() {
@@ -60,10 +65,18 @@ impl<T: Transport> NetServer<T> {
         events
     }
 
-    /// Number of fixed ticks due since the previous call. Advances [`NetServer::tick_number`].
+    /// Number of fixed ticks due since the previous `poll`. Advances
+    /// [`NetServer::tick_number`] on the first call after a poll; repeat calls
+    /// within the same poll frame return the same count (NET-1) so systems
+    /// that run later in the frame (prediction, replication) see the ticks
+    /// that were actually stepped instead of an exhausted accumulator.
     pub fn take_due_ticks(&mut self) -> u32 {
+        if let Some(cached) = self.due_cache {
+            return cached;
+        }
         let ticks = drain_fixed_ticks(&mut self.tick_accumulator);
         self.tick += u64::from(ticks);
+        self.due_cache = Some(ticks);
         ticks
     }
 
@@ -178,5 +191,29 @@ impl<T: Transport> NetServer<T> {
                 self.transport.send(*id, Channel::Unreliable, &bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loopback::{LoopbackConditions, LoopbackWire};
+
+    #[test]
+    fn due_ticks_are_shared_within_a_poll_frame() {
+        let wire = LoopbackWire::new(LoopbackConditions::default());
+        let mut server = NetServer::new(wire.server());
+        server.poll(Duration::from_millis(100));
+        assert_eq!(server.take_due_ticks(), 3);
+        assert_eq!(server.tick_number(), 3);
+        // Second system in the same frame sees the same range, no re-advance.
+        assert_eq!(server.take_due_ticks(), 3);
+        assert_eq!(server.tick_number(), 3);
+        // Next poll re-arms the accumulator.
+        server.poll(Duration::ZERO);
+        assert_eq!(server.take_due_ticks(), 0);
+        server.poll(Duration::from_millis(40));
+        assert_eq!(server.take_due_ticks(), 1);
+        assert_eq!(server.tick_number(), 4);
     }
 }

@@ -34,9 +34,28 @@ impl Default for Children {
 }
 
 /// Attaches `child` under `parent`, updating both [`Parent`] and [`Children`].
+///
+/// Refuses (leaves the hierarchy unchanged) when either side is dead, when
+/// `child == parent`, or when the new parent is a descendant of `child`
+/// (which would close a cycle).
 pub fn set_parent(world: &mut World, child: Entity, parent: Entity) {
-    if child == parent {
+    if child == parent || !world.is_alive(child) || !world.is_alive(parent) {
         return;
+    }
+    // Cycle check: walk up from the new parent; meeting `child` would loop.
+    let mut seen = HashSet::new();
+    let mut cursor = parent;
+    loop {
+        if cursor == child {
+            return;
+        }
+        if !seen.insert(cursor) {
+            break;
+        }
+        match world.get_component::<Parent>(cursor).copied() {
+            Some(Parent(p)) => cursor = p,
+            None => break,
+        }
     }
     if let Some(Parent(old)) = world.get_component::<Parent>(child).copied() {
         if old == parent {
@@ -59,6 +78,26 @@ fn remove_from_children_list(world: &mut World, parent: Entity, child: Entity) {
     if let Some(mut kids) = world.get_component::<Children>(parent).cloned() {
         kids.list.retain(|e| *e != child);
         world.add_component(parent, kids);
+    }
+}
+
+/// Detaches `entity`'s children (removing their [`Parent`] and invalidating
+/// their [`GlobalTransform`]) and unlinks `entity` from its own parent's
+/// [`Children`] list. Called by `World::despawn` so a despawned parent never
+/// leaves children pointing at a dead entity with a stale global pose.
+pub(crate) fn detach_children(world: &mut World, entity: Entity) {
+    let children: Vec<Entity> = world
+        .get_component::<Children>(entity)
+        .map(|kids| kids.list.iter().copied().collect())
+        .unwrap_or_default();
+    for child in children {
+        if world.get_component::<Parent>(child) == Some(&Parent(entity)) {
+            world.remove_component::<Parent>(child);
+            world.remove_component::<GlobalTransform>(child);
+        }
+    }
+    if let Some(Parent(parent)) = world.get_component::<Parent>(entity).copied() {
+        remove_from_children_list(world, parent, entity);
     }
 }
 
@@ -217,5 +256,77 @@ mod tests {
             .unwrap()
             .translation();
         assert!((t.x - 21.0).abs() < 1e-4, "got {t:?}");
+    }
+
+    #[test]
+    fn despawning_a_parent_detaches_children_and_recomputes_globals() {
+        let mut world = World::new();
+        world.begin_frame();
+        let parent = world.spawn();
+        let child = world.spawn();
+        world.add_component(
+            parent,
+            Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+        );
+        world.add_component(child, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        set_parent(&mut world, child, parent);
+        transform_hierarchy_system(&mut world);
+        let t = world.get_component::<GlobalTransform>(child).unwrap().translation();
+        assert!((t.x - 6.0).abs() < 1e-4, "global before despawn: {t:?}");
+
+        world.begin_frame();
+        world.despawn(parent);
+        assert!(
+            world.get_component::<Parent>(child).is_none(),
+            "child must not keep a Parent pointing at a dead entity"
+        );
+
+        world.begin_frame();
+        transform_hierarchy_system(&mut world);
+        let t = world.get_component::<GlobalTransform>(child).unwrap().translation();
+        assert!((t.x - 1.0).abs() < 1e-4, "global after detach: {t:?}");
+    }
+
+    #[test]
+    fn cyclic_parent_is_rejected() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let child = world.spawn();
+        set_parent(&mut world, child, parent);
+        set_parent(&mut world, parent, child);
+        assert!(
+            world.get_component::<Parent>(parent).is_none(),
+            "closing a parent cycle must be refused"
+        );
+        assert_eq!(
+            world.get_component::<Parent>(child).copied(),
+            Some(Parent(parent))
+        );
+    }
+
+    #[test]
+    fn adding_a_component_does_not_mark_existing_components_changed() {
+        let mut world = World::new();
+        world.begin_frame();
+        let e = world.spawn();
+        world.add_component(e, Transform::IDENTITY);
+        world.begin_frame();
+
+        let parent = world.spawn();
+        set_parent(&mut world, e, parent);
+
+        let changed_transform: Vec<Entity> = world
+            .query_filtered::<Entity, Changed<Transform>>()
+            .iter(&world)
+            .collect();
+        assert!(
+            changed_transform.is_empty(),
+            "adding Parent must not rewrite Transform ticks: {changed_transform:?}"
+        );
+        let changed_parent: Vec<Entity> = world
+            .query_filtered::<Entity, Changed<Parent>>()
+            .iter(&world)
+            .collect();
+        assert_eq!(changed_parent, vec![e]);
     }
 }

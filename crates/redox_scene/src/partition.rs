@@ -79,6 +79,9 @@ pub struct StreamingReport {
 
 struct LoadedCell {
     entities: Vec<Entity>,
+    /// Original actor records as loaded, so writeback can preserve fields the
+    /// ECS does not carry (tags) instead of recreating the record from scratch.
+    records: Vec<ActorRecord>,
     mtime: Option<SystemTime>,
 }
 
@@ -240,12 +243,15 @@ impl WorldPartition {
             load_cell_actors(&self.root, cell)?
         };
         let mtime = cell_mtime(&self.root, cell);
-        let mut entities = Vec::with_capacity(actors.len());
-        for actor in actors {
-            let e = spawn_actor(world, cell, &actor);
-            entities.push(e);
-        }
-        self.loaded.insert(cell, LoadedCell { entities, mtime });
+        let entities = spawn_actors(world, cell, &actors);
+        self.loaded.insert(
+            cell,
+            LoadedCell {
+                entities,
+                records: actors,
+                mtime,
+            },
+        );
         Ok(())
     }
 
@@ -272,10 +278,24 @@ impl WorldPartition {
                 .and_then(|l| l.mtime)
                 .is_none_or(|known| disk > known);
             if stale {
+                // Parse the replacement cell completely before touching the
+                // resident one: a broken edit on disk must not despawn the
+                // working copy and then fail to bring anything back.
+                let Ok(actors) = load_cell_actors(&self.root, cell) else {
+                    continue;
+                };
+                let mtime = cell_mtime(&self.root, cell);
                 self.unload_cell(world, cell);
-                if self.load_cell(world, cell).is_ok() {
-                    report.reloaded.push(cell);
-                }
+                let entities = spawn_actors(world, cell, &actors);
+                self.loaded.insert(
+                    cell,
+                    LoadedCell {
+                        entities,
+                        records: actors,
+                        mtime,
+                    },
+                );
+                report.reloaded.push(cell);
             }
         }
     }
@@ -287,19 +307,31 @@ impl WorldPartition {
         let q = Query::<(&StreamedActor, &Transform), Changed<Transform>>::new();
         let mut n = 0;
         for (actor, xf) in q.iter(world) {
-            let record = ActorRecord {
-                id: actor.id.clone(),
-                kind: actor.kind.clone(),
-                position: xf.translation.to_array(),
-                yaw: yaw_from_quat(xf.rotation),
-                tags: Vec::new(),
-            };
+            // Start from the record as loaded so fields the ECS does not carry
+            // (tags) survive a move; only position/yaw come from the live ECS.
+            let mut record = self
+                .loaded
+                .get(&actor.cell)
+                .and_then(|loaded| loaded.records.iter().find(|r| r.id == actor.id).cloned())
+                .unwrap_or_else(|| ActorRecord {
+                    id: actor.id.clone(),
+                    kind: actor.kind.clone(),
+                    position: xf.translation.to_array(),
+                    yaw: yaw_from_quat(xf.rotation),
+                    tags: Vec::new(),
+                });
+            record.position = xf.translation.to_array();
+            record.yaw = yaw_from_quat(xf.rotation);
             if save_actor(&self.root, actor.cell, &record).is_ok() {
                 n += 1;
             }
         }
         n
     }
+}
+
+fn spawn_actors(world: &mut World, cell: PartitionCell, actors: &[ActorRecord]) -> Vec<Entity> {
+    actors.iter().map(|a| spawn_actor(world, cell, a)).collect()
 }
 
 fn spawn_actor(world: &mut World, cell: PartitionCell, actor: &ActorRecord) -> Entity {
@@ -334,4 +366,60 @@ pub fn tick_streaming(world: &mut World, viewer_pos: Vec3) -> Option<StreamingRe
     let report = partition.tick(world, viewer_pos);
     world.insert_resource(partition);
     Some(report)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::ofpa::{WorldManifest, load_cell_actors, write_world};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("redox_partition_test_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn moving_an_actor_preserves_its_tags_on_writeback() {
+        let root = temp_root("tags");
+        let cell = PartitionCell { x: 0, y: 0 };
+        let actor = ActorRecord {
+            id: "hero".to_string(),
+            kind: "character".to_string(),
+            position: [1.0, 0.0, 2.0],
+            yaw: 0.0,
+            tags: vec!["quest".to_string(), "npc".to_string()],
+        };
+        let manifest = WorldManifest::new("test", 10.0, 7);
+        write_world(&root, manifest, &[(cell, vec![actor])]).unwrap();
+
+        let mut partition = WorldPartition::open(&root).unwrap();
+        let mut world = World::new();
+        partition.force_load(&mut world, cell).unwrap();
+        let entity = world
+            .query::<(Entity, &StreamedActor)>()
+            .iter(&world)
+            .map(|(e, _)| e)
+            .next()
+            .expect("one streamed actor");
+        // Mark the transform changed by moving the actor, then tick: writeback
+        // runs at the start of the tick.
+        let moved = Transform {
+            translation: Vec3::new(5.0, 0.0, 6.0),
+            ..Transform::IDENTITY
+        };
+        world.add_component(entity, moved);
+        let report = partition.tick(&mut world, Vec3::ZERO);
+        assert_eq!(report.written, 1);
+
+        let saved = load_cell_actors(&root, cell).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].tags, vec!["quest".to_string(), "npc".to_string()]);
+        assert_eq!(saved[0].position, [5.0, 0.0, 6.0]);
+        assert_eq!(saved[0].kind, "character");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

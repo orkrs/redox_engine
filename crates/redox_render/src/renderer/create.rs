@@ -184,6 +184,8 @@ impl Renderer {
         required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
         // The VG traversal writes the instance slot into `first_instance` of its indirect draws.
         required_features |= adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        // Counted indirect draws for VG (R2): the draw count stays on the GPU.
+        required_features |= adapter.features() & wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
         let adapter_limits = adapter.limits();
         let (required_limits, limit_report) = negotiated_limits(&adapter_limits);
         for note in &limit_report.notes {

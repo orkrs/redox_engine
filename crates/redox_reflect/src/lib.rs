@@ -110,11 +110,15 @@ impl ReflectValue {
         }
     }
 
-    /// Reads an integer as `u32` (`None` when out of range).
+    /// Reads an integer as `u32` (`None` when out of range): negative,
+    /// overflowing, non-finite and fractional values are all rejected instead
+    /// of wrapping, saturating or truncating.
     pub fn as_u32(&self) -> Option<u32> {
         match self {
-            Self::I64(v) if *v >= 0 => Some(*v as u32),
-            Self::F64(v) if *v >= 0.0 => Some(*v as u32),
+            Self::I64(v) => u32::try_from(*v).ok(),
+            Self::F64(v) if v.is_finite() && v.fract() == 0.0 && *v >= 0.0 => {
+                u32::try_from(*v as i64).ok().filter(|_| *v <= f64::from(u32::MAX))
+            }
             _ => None,
         }
     }
@@ -654,5 +658,17 @@ mod tests {
         let unset = ReflectValue::handle("MaterialHandle", None);
         assert_eq!(unset.as_asset_guid(), Some(None));
         assert_eq!(unset.as_handle_path(), Some(None));
+    }
+
+    #[test]
+    fn as_u32_rejects_overflow_fraction_and_non_finite() {
+        assert_eq!(ReflectValue::I64(42).as_u32(), Some(42));
+        assert_eq!(ReflectValue::I64(-1).as_u32(), None);
+        assert_eq!(ReflectValue::I64(4_294_967_296).as_u32(), None);
+        assert_eq!(ReflectValue::F64(7.0).as_u32(), Some(7));
+        assert_eq!(ReflectValue::F64(1.9).as_u32(), None);
+        assert_eq!(ReflectValue::F64(-1.0).as_u32(), None);
+        assert_eq!(ReflectValue::F64(f64::INFINITY).as_u32(), None);
+        assert_eq!(ReflectValue::F64(f64::NAN).as_u32(), None);
     }
 }

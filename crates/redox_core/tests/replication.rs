@@ -13,7 +13,7 @@ use redox_core::{
 use redox_ecs::World;
 use redox_math::{Transform, Vec3};
 use redox_net::{
-    ClientId, LoopbackConditions, LoopbackTransport, LoopbackWire, NetClient, NetServer,
+    ClientId, LoopbackConditions, LoopbackTransport, LoopbackWire, NetClient, NetId, NetServer,
 };
 
 const TICK: Duration = Duration::from_millis(33);
@@ -153,4 +153,105 @@ fn a_despawn_reaches_the_client_even_if_snapshots_are_lost() {
         remote_x(&h.clients[0].0).is_none(),
         "despawn must not ghost on the client"
     );
+}
+
+fn remote_xs(world: &World) -> std::collections::HashMap<u32, f32> {
+    world
+        .query::<(&NetId, &Remote, &Transform)>()
+        .iter(world)
+        .map(|(net_id, _, transform)| (net_id.0, transform.translation.x))
+        .collect()
+}
+
+#[test]
+fn late_joining_client_receives_existing_entities() {
+    let wire = LoopbackWire::new(LoopbackConditions::default());
+    let mut server_world = World::new();
+    server_world.insert_resource(NetServer::new(wire.server()));
+    server_world.insert_resource(ReplicationTypes::new());
+    server_world.insert_resource(ReplicationServerState::default());
+    let entity = server_world.spawn();
+    server_world.add_component(entity, Replicate);
+    server_world.add_component(entity, transform(3.0));
+
+    // Server ticks run before any client exists.
+    for _ in 0..5 {
+        if let Some(server) = server_world.get_resource_mut::<NetServer<LoopbackTransport>>() {
+            server.poll(TICK);
+        }
+        replication_send_system::<LoopbackTransport>(&mut server_world);
+    }
+
+    let mut client_world = World::new();
+    client_world.insert_resource(NetClient::new(wire.client(ClientId(1))));
+    client_world.insert_resource(ReplicationTypes::new());
+    client_world.insert_resource(ReplicationClientState::default());
+
+    let mut last_x = 3.0f32;
+    for i in 1..=30u32 {
+        last_x = 3.0 + i as f32 * 0.1;
+        server_world.add_component(entity, transform(last_x));
+        if let Some(server) = server_world.get_resource_mut::<NetServer<LoopbackTransport>>() {
+            server.poll(TICK);
+        }
+        replication_send_system::<LoopbackTransport>(&mut server_world);
+        if let Some(client) = client_world.get_resource_mut::<NetClient<LoopbackTransport>>() {
+            client.poll(TICK);
+        }
+        replication_receive_system::<LoopbackTransport>(&mut client_world);
+    }
+    let x = remote_x(&client_world).expect("late joiner must receive a bootstrap replica");
+    assert!(
+        (x - last_x).abs() <= 0.11,
+        "late joiner at x={x}, server at {last_x}"
+    );
+}
+
+#[test]
+fn many_entities_converge_despite_snapshot_budget() {
+    let wire = LoopbackWire::new(LoopbackConditions::default());
+    let mut server_world = World::new();
+    server_world.insert_resource(NetServer::new(wire.server()));
+    server_world.insert_resource(ReplicationTypes::new());
+    server_world.insert_resource(ReplicationServerState::default());
+    let mut entities = Vec::new();
+    for i in 0..200u32 {
+        let entity = server_world.spawn();
+        server_world.add_component(entity, Replicate);
+        server_world.add_component(entity, transform(i as f32));
+        entities.push(entity);
+    }
+    let mut client_world = World::new();
+    client_world.insert_resource(NetClient::new(wire.client(ClientId(1))));
+    client_world.insert_resource(ReplicationTypes::new());
+    client_world.insert_resource(ReplicationClientState::default());
+    let mut clients = vec![(client_world, 1u32)];
+
+    // Every entity changes every tick: one snapshot delta cannot carry them
+    // all within the byte budget, so acks must only advance the baseline by
+    // what was actually delivered or the rest would never be resent.
+    for tick in 1..=10u32 {
+        for (i, entity) in entities.iter().enumerate() {
+            server_world.add_component(*entity, transform(i as f32 + tick as f32));
+        }
+        step(&mut server_world, &mut clients);
+    }
+    for _ in 0..300 {
+        step(&mut server_world, &mut clients);
+    }
+
+    let server_xs: std::collections::HashMap<u32, f32> = server_world
+        .query::<(&NetId, &Transform)>()
+        .iter(&server_world)
+        .map(|(net_id, transform)| (net_id.0, transform.translation.x))
+        .collect();
+    let client_xs = remote_xs(&clients[0].0);
+    assert_eq!(client_xs.len(), 200, "every entity must replicate");
+    for (net_id, server_x) in &server_xs {
+        let client_x = client_xs[net_id];
+        assert!(
+            (client_x - server_x).abs() < 0.01,
+            "net {net_id}: client at {client_x}, server at {server_x}"
+        );
+    }
 }

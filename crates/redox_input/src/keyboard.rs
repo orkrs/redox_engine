@@ -36,6 +36,12 @@ impl KeyboardState {
         self.current.remove(&key);
     }
 
+    /// Releases every held key (window focus loss: the matching release
+    /// events may never arrive, and keys must not stay stuck down).
+    pub fn release_all(&mut self) {
+        self.current.clear();
+    }
+
     /// Returns `true` if the key is currently held down.
     pub fn is_pressed(&self, key: KeyCode) -> bool {
         self.current.contains(&key)

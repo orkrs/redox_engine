@@ -44,6 +44,10 @@ pub struct GpuProfiler {
     /// Labels of the frame whose results are being read back.
     in_flight: Vec<&'static str>,
     timings: Vec<GpuTiming>,
+    /// Frames whose timestamps were skipped because the previous readback was
+    /// still in flight when `resolve` ran (R3: makes the sampling gaps
+    /// visible instead of silently stale).
+    skipped_samples: u64,
     /// Tracy GPU backend mapping (feature `tracy`); `None` = no GPU zones.
     #[cfg(feature = "tracy")]
     tracy_backend: Option<redox_profile::tracy_client::GpuContextType>,
@@ -96,6 +100,7 @@ impl GpuProfiler {
             state: Readback::Idle,
             in_flight: Vec::new(),
             timings: Vec::new(),
+            skipped_samples: 0,
             #[cfg(feature = "tracy")]
             tracy_backend: tracy_backend_type(backend),
             #[cfg(feature = "tracy")]
@@ -129,12 +134,20 @@ impl GpuProfiler {
             .map(|t| format!("{} {:.2}", t.label, t.ms))
             .collect();
         out.push(format!("total {:.2} ms", self.total_ms()));
+        if self.skipped_samples > 0 {
+            out.push(format!("skipped {}", self.skipped_samples));
+        }
         out.join(" | ")
     }
 
     /// Sum of the latest timings in milliseconds.
     pub fn total_ms(&self) -> f32 {
         self.timings.iter().map(|t| t.ms).sum()
+    }
+
+    /// Frames skipped because the previous readback was still in flight.
+    pub fn skipped_samples(&self) -> u64 {
+        self.skipped_samples
     }
 
     /// Starts a frame: harvests finished readbacks and resets the mark list.
@@ -191,6 +204,9 @@ impl GpuProfiler {
             return;
         };
         if !matches!(self.state, Readback::Idle) || self.marks < 2 {
+            if self.marks >= 2 {
+                self.skipped_samples += 1;
+            }
             return;
         }
         encoder.resolve_query_set(query_set, 0..self.marks, resolve, 0);

@@ -90,3 +90,74 @@ fn clear_kills_everything() {
     sys.buffer_mut().clear();
     assert_eq!(sys.alive_count(), 0);
 }
+
+#[test]
+fn emitter_refills_after_its_particles_die() {
+    let mut sys = ParticleSystem::with_capacity(4);
+    let mut e = ParticleEmitter {
+        max_particles: 1,
+        spawn_rate: 1000.0,
+        lifetime: 0.05,
+        ..Default::default()
+    };
+    assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    assert_eq!(
+        sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y),
+        0,
+        "budget exhausted while its particle lives"
+    );
+    sys.tick(0.1); // the particle dies; the death is credited to this emitter
+    assert_eq!(
+        sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y),
+        1,
+        "budget must be returned after death"
+    );
+}
+
+#[test]
+fn two_emitters_have_independent_budgets() {
+    let mut sys = ParticleSystem::with_capacity(8);
+    let mut short = ParticleEmitter {
+        max_particles: 1,
+        spawn_rate: 1000.0,
+        lifetime: 0.05,
+        ..Default::default()
+    };
+    let mut long = ParticleEmitter {
+        max_particles: 1,
+        spawn_rate: 1000.0,
+        lifetime: 10.0,
+        ..Default::default()
+    };
+    assert_eq!(sys.spawn_from_emitter(&mut short, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    assert_eq!(sys.spawn_from_emitter(&mut long, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    sys.tick(0.1); // only the short-lived particle dies
+    assert_eq!(
+        sys.spawn_from_emitter(&mut short, 0.01, Vec3::ZERO, Vec3::Y),
+        1,
+        "short emitter refills"
+    );
+    assert_eq!(
+        sys.spawn_from_emitter(&mut long, 0.01, Vec3::ZERO, Vec3::Y),
+        0,
+        "long emitter is still at budget"
+    );
+}
+
+#[test]
+fn spawn_debt_is_capped_at_max_particles() {
+    let mut buf = ParticleBuffer::with_capacity(1000);
+    let mut e = ParticleEmitter {
+        max_particles: 2,
+        spawn_rate: 1_000_000.0,
+        lifetime: 1.0,
+        ..Default::default()
+    };
+    let n = e.emit_into(&mut buf, 10.0, Vec3::ZERO, Vec3::Y);
+    assert_eq!(n, 2);
+    assert!(
+        e.accumulator <= 2.0,
+        "accumulated debt must stay capped, got {}",
+        e.accumulator
+    );
+}

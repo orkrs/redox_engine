@@ -4,7 +4,7 @@ RedOx is a Rust workspace of 33 crates (lockstep version `0.2.0+wgpu`, ADR 0024)
 
 Checked 2026-12-15 on Linux x86_64, Rust 1.96.0 (MSRV 1.95), NVIDIA RTX 4060 Ti, with lavapipe as a software fallback. Windows coverage is a whole-workspace `x86_64-pc-windows-gnu` cross-check (green); macOS is not verified (owner decision, see `docs/KNOWN_LIMITS.md`).
 
-<!-- tests-count: 2411 -->
+<!-- tests-count: 2445 -->
 
 ## Build and run
 

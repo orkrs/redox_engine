@@ -93,11 +93,10 @@ jobs:
           cargo test -p redox_core --features tracy dispatcher
 
   # EDT-C4 step 2 — headless editor path (validate → import → cook).
-  # Gated: `redox_cook validate`, `import`, and `cook` land with EDT-B8 / EDT-C1.
-  # Coordinator: set `if: true` (or drop the condition) after those slices merge.
+  # Enabled 2026-12-15 (audit D0/D2): the version parser accepts the engine's
+  # own `0.2.0+wgpu`, and the sample fixture carries its generated assets.
   editor-pipeline:
     name: editor-pipeline
-    if: false
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -112,7 +111,7 @@ jobs:
       - name: sample_project import
         run: cargo run -p redox_cook -- import "${{ env.SAMPLE_PROJECT }}"
       - name: sample_project cook (profile default)
-        run: cargo run -p redox_cook -- cook "${{ env.SAMPLE_PROJECT }}" --profile default --json "${{ env.SAMPLE_PROJECT }}/cook_report.json"
+        run: cargo run -p redox_cook -- cook "${{ env.SAMPLE_PROJECT }}" --profile default --json | Out-File -Encoding utf8 "${{ env.SAMPLE_PROJECT }}/cook_report.json"
       - name: sample_project_broken validate (expect failure)
         shell: pwsh
         run: |

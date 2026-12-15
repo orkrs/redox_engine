@@ -78,7 +78,11 @@ pub fn check_missing_and_broken_assets(ctx: &RuleContext<'_>) -> Vec<ValidationI
             if let Some(refs) = ctx.world.get_component::<AssetRefs>(entity) {
                 for asset_ref in &refs.0 {
                     if let Some(path) = asset_ref.path.as_deref() {
-                        if !root.join(path).exists() {
+                        // Handle path hints are project-relative ("assets/…");
+                        // accept existence under the assets root or its parent.
+                        let exists = root.join(path).exists()
+                            || root.parent().is_some_and(|p| p.join(path).exists());
+                        if !exists {
                             issues.push(ValidationIssue {
                                 rule: ValidationRule::MissingAsset,
                                 severity: Severity::Error,

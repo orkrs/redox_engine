@@ -321,6 +321,15 @@ pub enum AccessMismatch {
         /// Name of the resource.
         resource: &'static str,
     },
+    /// The pass touched a name the graph does not declare at all (neither a
+    /// texture nor a buffer) — a typo or a stale declaration, previously
+    /// dropped silently by the usage log.
+    Unknown {
+        /// Name of the pass.
+        pass: &'static str,
+        /// Name that was touched but never declared.
+        resource: &'static str,
+    },
 }
 
 /// A set of passes and resources to compile.
@@ -879,6 +888,14 @@ impl CompiledGraph {
     /// Name of a texture.
     pub fn texture_name(&self, tex: TexHandle) -> &'static str {
         self.resource_names[tex.0 as usize]
+    }
+
+    /// Buffer with the given name, if the graph declares it.
+    pub fn buffer_by_name(&self, name: &str) -> Option<BufHandle> {
+        self.resource_names
+            .iter()
+            .position(|&n| n == name)
+            .map(|i| BufHandle(i as u32))
     }
 
     /// Name of a buffer.

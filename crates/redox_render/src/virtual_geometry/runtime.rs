@@ -623,7 +623,18 @@ impl VGSystem {
         vis: &'a crate::pass::vg_resolve::VgVisPass,
         frame_bg: &'a wgpu::BindGroup,
     ) {
-        if self.indirect.count == 0 {
+        // R2: with MULTI_DRAW_INDIRECT_COUNT the GPU-side count from this
+        // frame's cull drives the draws directly — no stale CPU count, no
+        // readback in the path. The CPU-loop fallback keeps the readback count.
+        let counted = if self.config.gpu_cull
+            && self.active_instance_count() > 0
+            && self.gpu_cull.multi_draw_count()
+        {
+            Some((self.gpu_cull.cmd_count_buffer(), 0))
+        } else {
+            None
+        };
+        if counted.is_none() && self.indirect.count == 0 {
             return;
         }
         crate::pass::vg_resolve::bind_vis_draw_state(
@@ -634,7 +645,7 @@ impl VGSystem {
             &self.vertex_buffer,
             &self.index_buffer,
         );
-        self.indirect.issue_draws(pass);
+        self.indirect.issue_draws_counted(pass, counted);
     }
 
     /// Issue shadow-map indirect draws.
@@ -645,6 +656,14 @@ impl VGSystem {
         shadow_matrix_bg: &'a wgpu::BindGroup,
         instances_bg: &'a wgpu::BindGroup,
     ) {
+        let counted = if self.config.gpu_cull
+            && self.active_instance_count() > 0
+            && self.gpu_cull.multi_draw_count()
+        {
+            Some((self.gpu_cull.cmd_count_buffer(), 0))
+        } else {
+            None
+        };
         shadow.draw(
             pass,
             shadow_matrix_bg,
@@ -652,6 +671,7 @@ impl VGSystem {
             &self.vertex_buffer,
             &self.index_buffer,
             &self.indirect,
+            counted,
         );
     }
 
@@ -680,7 +700,15 @@ impl VGSystem {
     /// Must be called inside an active `RenderPass` configured for the same
     /// surface format and depth format used during construction.
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if self.indirect.count == 0 {
+        let counted = if self.config.gpu_cull
+            && self.active_instance_count() > 0
+            && self.gpu_cull.multi_draw_count()
+        {
+            Some((self.gpu_cull.cmd_count_buffer(), 0))
+        } else {
+            None
+        };
+        if counted.is_none() && self.indirect.count == 0 {
             return;
         }
 
@@ -691,7 +719,7 @@ impl VGSystem {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
-        self.indirect.issue_draws(pass);
+        self.indirect.issue_draws_counted(pass, counted);
     }
 
     /// Return statistics from the most recent `prepare_frame` call.

@@ -496,6 +496,7 @@ impl Loader<'_> {
         }
         if let Some(Some(path)) = value.as_handle_path()
             && !root.join(&path).exists()
+            && !root.parent().is_some_and(|p| p.join(&path).exists())
         {
             self.report.warnings.push(LoadWarning::MissingAsset {
                 entity: guid,

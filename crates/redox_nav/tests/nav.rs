@@ -1043,3 +1043,42 @@ fn a_lower_update_rate_still_reaches_the_goal() {
         "throttled needed {throttled_frames} frames against the reference {reference_frames}"
     );
 }
+
+#[test]
+fn superseded_path_request_is_dropped_without_a_result() {
+    use redox_ecs::World;
+
+    let (_d, w) = bake_world(&floor(10.0), 16.0);
+    let mut world = World::new();
+    let e = world.spawn();
+    let mut q = PathQueue::new();
+    let t1 = q.submit(e, p(1.0, 1.0), p(9.0, 1.0), AgentClass(0));
+    let t2 = q.submit(e, p(1.0, 1.0), p(9.0, 9.0), AgentClass(0));
+    assert!(q.is_pending(e));
+
+    let results = q.run(&w, 16);
+    assert_eq!(results.len(), 1, "only the latest request is answered");
+    assert_eq!(results[0].0, t2);
+    assert!(results[0].1.is_some());
+    assert!(q.take_owner(t1).is_none(), "superseded owner cleaned up by run");
+    assert!(q.is_pending(e), "t2 still untaken");
+    let (owner, goal) = q.take_owner(t2).unwrap();
+    assert_eq!(owner, e);
+    assert_eq!(goal, p(9.0, 9.0));
+    assert!(!q.is_pending(e));
+}
+
+#[test]
+fn cancel_entity_drops_queued_requests() {
+    use redox_ecs::World;
+
+    let (_d, w) = bake_world(&floor(10.0), 16.0);
+    let mut world = World::new();
+    let e = world.spawn();
+    let mut q = PathQueue::new();
+    let _ticket = q.submit(e, p(1.0, 1.0), p(9.0, 9.0), AgentClass(0));
+    assert_eq!(q.cancel_entity(e), 1);
+    assert!(q.is_empty());
+    assert!(!q.is_pending(e));
+    assert!(q.run(&w, 16).is_empty(), "cancelled requests are never searched");
+}

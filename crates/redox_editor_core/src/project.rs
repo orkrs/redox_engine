@@ -435,15 +435,114 @@ fn compare_engine_version(found: &str) -> Result<Ordering, ProjectError> {
     Ok(found_parts.cmp(&current))
 }
 
-fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = text.split('.').map(|part| part.parse::<u32>().ok());
-    let major = parts.next()??;
-    let minor = parts.next()??;
-    let patch = parts.next()??;
+/// A parsed SemVer version. Build metadata is validated but excluded from
+/// precedence (SemVer 2.0 §10); prerelease identifiers follow §11 ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    core: (u32, u32, u32),
+    pre: Vec<PreId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Str(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
+            (PreId::Num(_), PreId::Str(_)) => Ordering::Less,
+            (PreId::Str(_), PreId::Num(_)) => Ordering::Greater,
+            (PreId::Str(a), PreId::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core.cmp(&other.core).then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                    match a.cmp(b) {
+                        Ordering::Equal => continue,
+                        non_eq => return non_eq,
+                    }
+                }
+                self.pre.len().cmp(&other.pre.len())
+            }
+        })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_version(text: &str) -> Option<SemVer> {
+    let (core_pre, build) = match text.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (text, None),
+    };
+    if let Some(build) = build {
+        if build.is_empty()
+            || build
+                .split('.')
+                .any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return None;
+        }
+    }
+    let (core, pre) = match core_pre.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (core_pre, None),
+    };
+    let mut parts = core.split('.');
+    let mut nums = [0u32; 3];
+    for slot in &mut nums {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let mut pre_ids = Vec::new();
+    if let Some(pre) = pre {
+        for id in pre.split('.') {
+            if id.is_empty()
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                match id.parse::<u64>() {
+                    Ok(n) => pre_ids.push(PreId::Num(n)),
+                    Err(_) => pre_ids.push(PreId::Str(id.to_string())),
+                }
+            } else {
+                pre_ids.push(PreId::Str(id.to_string()));
+            }
+        }
+    }
+    Some(SemVer {
+        core: (nums[0], nums[1], nums[2]),
+        pre: pre_ids,
+    })
 }
 
 /// Keeps the first copy of the old manifest as `project.ron.bak-v<N>` and rewrites the manifest
@@ -519,5 +618,57 @@ fn io_error(path: &Path, source: std::io::Error) -> ProjectError {
     ProjectError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_version_with_build_metadata_is_accepted() {
+        assert_eq!(
+            compare_engine_version(ENGINE_VERSION).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(compare_engine_version("0.2.0").unwrap(), Ordering::Equal);
+        assert_eq!(
+            compare_engine_version("0.2.0+other-build").unwrap(),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn older_and_newer_numeric_versions_compare_as_before() {
+        assert_eq!(compare_engine_version("0.1.0").unwrap(), Ordering::Less);
+        assert_eq!(compare_engine_version("0.3.0").unwrap(), Ordering::Greater);
+        assert_eq!(
+            compare_engine_version("0.3.0+wgpu").unwrap(),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn prerelease_sorts_before_release() {
+        let alpha = parse_version("0.2.0-alpha").unwrap();
+        let release = parse_version("0.2.0").unwrap();
+        assert_eq!(alpha.cmp(&release), Ordering::Less);
+        let alpha1 = parse_version("0.2.0-alpha.1").unwrap();
+        let alpha_beta = parse_version("0.2.0-alpha.beta").unwrap();
+        assert_eq!(alpha1.cmp(&alpha_beta), Ordering::Less);
+        assert_eq!(
+            compare_engine_version("0.2.0-rc.1").unwrap(),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn malformed_versions_are_rejected() {
+        for bad in ["", "0.2", "0.2.0.1", "v0.2.0", "0.2.0-", "0.2.0+", "0.2.x", "0.2.0-alpha..1"] {
+            assert!(
+                compare_engine_version(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

@@ -60,6 +60,10 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
     let mut batch: Vec<Entry> = Vec::with_capacity(BATCH);
     let mut last_flush = Instant::now();
     let mut last_dropped_reported = 0u64;
+    // Lines buffered but not yet known to be persisted. Counted into
+    // `lines_written` only after a successful `write_all`, and into
+    // `lines_discarded` when the write (or the file) fails.
+    let mut pending_lines: u64 = 0;
     loop {
         batch.clear();
         let more = queue.pop_batch(&mut batch, BATCH);
@@ -75,6 +79,7 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
                 )
                 .as_bytes(),
             );
+            pending_lines += 1;
             dirty = true;
         }
         last_dropped_reported = dropped_now;
@@ -85,7 +90,7 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
             }
             buffer.extend_from_slice(file_line(entry).as_bytes());
             buffer.push(b'\n');
-            stats.lines_written.fetch_add(1, Ordering::Relaxed);
+            pending_lines += 1;
             dirty = true;
         }
         let mut failed_now = false;
@@ -93,6 +98,8 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
             if !buffer.is_empty() {
                 match f.write_all(&buffer) {
                     Ok(()) => {
+                        stats.lines_written.fetch_add(pending_lines, Ordering::Relaxed);
+                        pending_lines = 0;
                         stats
                             .bytes_written
                             .fetch_add(buffer.len() as u64, Ordering::Relaxed);
@@ -110,6 +117,10 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
             }
         }
         if failed_now {
+            if pending_lines > 0 {
+                stats.lines_discarded.fetch_add(pending_lines, Ordering::Relaxed);
+                pending_lines = 0;
+            }
             fail(&mut file, &stats);
         }
         if !more {
@@ -118,7 +129,17 @@ fn run(file: File, queue: Arc<DropOldestQueue>, stats: Arc<WriterStats>) {
     }
     if let Some(mut f) = file.take() {
         if !buffer.is_empty() {
-            let _ = f.write_all(&buffer);
+            match f.write_all(&buffer) {
+                Ok(()) => {
+                    stats.lines_written.fetch_add(pending_lines, Ordering::Relaxed);
+                    stats
+                        .bytes_written
+                        .fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    stats.lines_discarded.fetch_add(pending_lines, Ordering::Relaxed);
+                }
+            }
         }
         let _ = f.flush();
     }

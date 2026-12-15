@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -217,16 +218,24 @@ fn info_of(slot: &str, envelope: &Envelope) -> SlotInfo {
     }
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Writes `bytes` to a temporary file next to `path`, keeps the old file as `.bak`, and
-/// renames the temporary file over `path` (which replaces it in one step).
+/// renames the temporary file over `path` (which replaces it in one step). The temp
+/// name carries a process-wide sequence number so concurrent saves of the same
+/// slot never share a temp file; a failed backup copy aborts the write.
 fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}-{seq}", std::process::id()));
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::copy(path, path.with_extension("bak"));
+    if path.exists()
+        && let Err(e) = fs::copy(path, path.with_extension("bak"))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),

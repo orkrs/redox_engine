@@ -61,4 +61,27 @@ impl IndirectDrawBuffer {
             pass.draw_indexed_indirect(&self.buffer, i * stride);
         }
     }
+
+    /// Issue draws taking the command count from a GPU buffer (R2) when
+    /// `counted` is `Some((count_buffer, count_offset))` — the count produced
+    /// by this frame's cull, with no CPU readback in the path. Falls back to
+    /// the CPU-side [`Self::issue_draws`] loop otherwise.
+    pub fn issue_draws_counted<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        counted: Option<(&'a wgpu::Buffer, u64)>,
+    ) {
+        match counted {
+            Some((count_buffer, count_offset)) => {
+                pass.multi_draw_indexed_indirect_count(
+                    &self.buffer,
+                    0,
+                    count_buffer,
+                    count_offset,
+                    self.capacity as u32,
+                );
+            }
+            None => self.issue_draws(pass),
+        }
+    }
 }

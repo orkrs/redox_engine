@@ -3,12 +3,14 @@
 //! messages) live in `redox_net::replicate`; this module owns the `World` side.
 //!
 //! Flow per server tick: assign `NetId`s to `Replicate` entities, collect quantized
-//! component values, diff against each client's last *acknowledged* snapshot
-//! (clients AckTick every applied snapshot), send the delta on the snapshot channel
-//! within a byte budget (oldest-sent first, the rest next tick), and mirror
-//! spawn/despawn lifecycle on the reliable channel. Clients apply deltas, keep an
-//! 8-sample interpolation buffer per remote entity and render 3 ticks behind the
-//! server tick estimate.
+//! component values, diff against each client's last *acknowledged delivered*
+//! snapshot (clients AckTick every applied snapshot; the server tracks, per
+//! client and tick, the state that delta actually put on that client's wire),
+//! send the delta on the snapshot channel within a byte budget (oldest-sent
+//! first, the rest next tick), and mirror spawn/despawn lifecycle per client on
+//! the reliable channel (late joiners get a bootstrap spawn for every existing
+//! entity). Clients apply deltas, keep an 8-sample interpolation buffer per
+//! remote entity and render 3 ticks behind the server tick estimate.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,7 +42,7 @@ pub const TELEPORT_DISTANCE: f32 = 10.0;
 pub const MAX_EXTRAPOLATION_TICKS: u64 = 8;
 /// Per-tick snapshot budget in encoded bytes; overflow ages into the next tick.
 const SNAPSHOT_BUDGET_BYTES: usize = 8192;
-/// Baseline history kept for ack matching (ticks).
+/// Per-client delivered-state history kept for ack matching (ticks).
 const HISTORY_TICKS: usize = 256;
 /// Interpolation samples kept per remote entity.
 const BUFFER_SAMPLES: usize = 8;
@@ -116,9 +118,14 @@ impl ReplicationTypes {
 #[derive(Default)]
 pub struct ReplicationServerState {
     next_id: u32,
-    known: HashSet<u32>,
+    /// Net ids each client has been sent a `Spawn` for (NET-2: per-client, so a
+    /// late joiner bootstraps every existing entity instead of none).
+    known: HashMap<ClientId, HashSet<u32>>,
     baselines: HashMap<ClientId, HashMap<u32, HashMap<u16, Vec<u8>>>>,
-    history: VecDeque<(u64, HashMap<u32, HashMap<u16, Vec<u8>>>)>,
+    /// Per client, per tick: the entity state that tick's delta actually
+    /// delivered to that client (NET-3). An ack selects this state, never the
+    /// full server snapshot of that tick.
+    sent: HashMap<ClientId, HashMap<u64, HashMap<u32, HashMap<u16, Vec<u8>>>>>,
     last_sent: HashMap<u32, u64>,
 }
 
@@ -131,7 +138,7 @@ impl ReplicationServerState {
 /// Client-side replication state.
 #[derive(Default)]
 pub struct ReplicationClientState {
-    by_net: HashMap<u32, Entity>,
+    pub(crate) by_net: HashMap<u32, Entity>,
     buffers: HashMap<u32, VecDeque<(u64, Transform)>>,
     last_acked: u64,
 }
@@ -159,12 +166,15 @@ pub fn replication_send_system<T: Transport + Send + Sync + 'static>(world: &mut
                 break;
             };
             if let Ok(ack) = decode::<AckTickMsg>(&bytes) {
+                // Baseline = what that tick's delta actually delivered to this
+                // client. Unknown tick (evicted/never sent): empty baseline
+                // forces a full-state delta next round instead of pretending
+                // the client holds the full server snapshot.
                 let baseline = state
-                    .history
-                    .iter()
-                    .find(|(tick, _)| *tick == ack.tick)
-                    .map(|(_, values)| values.clone())
-                    .or_else(|| state.history.front().map(|(_, values)| values.clone()))
+                    .sent
+                    .get(&client)
+                    .and_then(|per_tick| per_tick.get(&ack.tick))
+                    .cloned()
                     .unwrap_or_default();
                 state.baselines.insert(client, baseline);
             }
@@ -213,39 +223,39 @@ pub fn replication_send_system<T: Transport + Send + Sync + 'static>(world: &mut
         }
 
         // Lifecycle on the reliable channel (a lost snapshot despawn would ghost forever).
+        // Per client: a late joiner receives a `Spawn` bootstrap for every net
+        // id that already exists (NET-2), and despawns go only to clients that
+        // actually knew the entity.
         let current_nets: HashSet<u32> = current.keys().copied().collect();
-        for net_id in &current_nets {
-            if !state.known.contains(net_id) {
-                let components: Vec<(u16, Vec<u8>)> = current[net_id]
-                    .iter()
-                    .map(|(type_id, bytes)| (*type_id, bytes.clone()))
-                    .collect();
-                let message = encode(&SpawnMsg {
-                    net_id: *net_id,
-                    components,
-                });
-                if let Ok(bytes) = message {
-                    for client in server.client_ids() {
-                        let _ = server.send(client, Channel::Reliable, &bytes);
+        let client_ids = server.client_ids();
+        state.known.retain(|c, _| client_ids.contains(c));
+        state.sent.retain(|c, _| client_ids.contains(c));
+        state.baselines.retain(|c, _| client_ids.contains(c));
+        for client in &client_ids {
+            let known_c = state.known.entry(*client).or_default();
+            for net_id in &current_nets {
+                if !known_c.contains(net_id) {
+                    let components: Vec<(u16, Vec<u8>)> = current[net_id]
+                        .iter()
+                        .map(|(type_id, bytes)| (*type_id, bytes.clone()))
+                        .collect();
+                    if let Ok(bytes) = encode(&SpawnMsg {
+                        net_id: *net_id,
+                        components,
+                    }) {
+                        let _ = server.send(*client, Channel::Reliable, &bytes);
                     }
                 }
             }
-        }
-        let despawned: Vec<u32> = state.known.difference(&current_nets).copied().collect();
-        for net_id in despawned {
-            if let Ok(bytes) = encode(&DespawnMsg { net_id }) {
-                for client in server.client_ids() {
-                    let _ = server.send(client, Channel::Reliable, &bytes);
+            let gone: Vec<u32> = known_c.difference(&current_nets).copied().collect();
+            for net_id in gone {
+                if let Ok(bytes) = encode(&DespawnMsg { net_id }) {
+                    let _ = server.send(*client, Channel::Reliable, &bytes);
                 }
             }
-            state.last_sent.remove(&net_id);
+            *known_c = current_nets.clone();
         }
-        state.known = current_nets;
-
-        state.history.push_back((tick, current.clone()));
-        while state.history.len() > HISTORY_TICKS {
-            state.history.pop_front();
-        }
+        state.last_sent.retain(|net_id, _| current_nets.contains(net_id));
 
         // Per-client deltas against the acked baseline, oldest-sent first within budget.
         for client in server.client_ids() {
@@ -280,6 +290,22 @@ pub fn replication_send_system<T: Transport + Send + Sync + 'static>(world: &mut
             }
             let sent_nets: Vec<u32> = chosen.iter().map(|(net_id, _, _)| net_id.0).collect();
             if !chosen.is_empty() {
+                // Record the state this delta puts on the client's wire, so a
+                // later ack advances the baseline only by what was delivered
+                // (NET-3), not by the full snapshot of that tick.
+                let mut applied = baseline.clone();
+                for (net_id, type_id, bytes) in &chosen {
+                    applied
+                        .entry(net_id.0)
+                        .or_default()
+                        .insert(*type_id, bytes.clone());
+                }
+                let per_tick = state.sent.entry(client).or_default();
+                per_tick.insert(tick, applied);
+                while per_tick.len() > HISTORY_TICKS {
+                    let oldest = *per_tick.keys().min().expect("non-empty while pruning");
+                    per_tick.remove(&oldest);
+                }
                 let delta = SnapshotDelta {
                     tick,
                     changes: chosen,

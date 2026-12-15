@@ -302,6 +302,7 @@ impl AssetManager {
             .unwrap_or_else(|| Arc::new(DirSource::new(&self.base_path)));
         let options = self.stream_options;
         let rel = path.to_owned();
+        let generation = self.generations.get(&id).copied().unwrap_or(1);
         let tx = self.complete_tx.clone();
         self.push_job(priority, id, move || {
             let result = StreamedTexture::open(source, &rel, options)
@@ -312,6 +313,7 @@ impl AssetManager {
                 id,
                 path: full,
                 is_reload: false,
+                generation,
                 result,
             });
         });

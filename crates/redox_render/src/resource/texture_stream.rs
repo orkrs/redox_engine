@@ -39,6 +39,13 @@ pub struct StreamConfig {
     /// A texture keeps a sharp mip this many updates after it was last needed before it is
     /// demoted (stops flicker when an object moves in and out of view).
     pub demote_after_frames: u64,
+    /// Texture rebuilds (promotions/demotions) allowed per `update` at most; the rest
+    /// defer to the next frame, so a scene-wide demand change cannot burst-submit
+    /// hundreds of texture copies in one frame.
+    pub max_rebuilds_per_frame: usize,
+    /// Bytes of new texture storage created by rebuilds per `update` at most
+    /// (the first rebuild of a frame always runs, so progress never stalls).
+    pub max_rebuild_bytes_per_frame: usize,
 }
 
 impl Default for StreamConfig {
@@ -48,6 +55,8 @@ impl Default for StreamConfig {
             texture_budget_bytes: 512 << 20,
             floor_edge: 64,
             demote_after_frames: 120,
+            max_rebuilds_per_frame: 8,
+            max_rebuild_bytes_per_frame: 128 << 20,
         }
     }
 }
@@ -366,12 +375,37 @@ impl TextureStreamer {
     }
 
     /// One streaming step: open textures, receive and upload mips, promote, demote, request.
+    ///
+    /// Rebuilds are budgeted per frame (count and bytes; see
+    /// [`StreamConfig::max_rebuilds_per_frame`]) and their GPU copies share one
+    /// submit, so a burst of promotions cannot stall the frame with hundreds
+    /// of per-texture submissions.
     pub fn update(&mut self, renderer: &mut Renderer, assets: &mut AssetManager) {
         self.open_ready_textures(renderer, assets);
         self.receive_mips(renderer, assets);
         let targets = self.plan_targets();
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("texture_stream_rebuilds"),
+            });
+        let mut rebuilds_left = self.config.max_rebuilds_per_frame.max(1);
+        let mut rebuild_bytes_left = self.config.max_rebuild_bytes_per_frame;
+        let mut any_rebuild = false;
         for (index, target) in targets.into_iter().enumerate() {
-            self.apply_target(renderer, assets, index, target);
+            let cost = self.states[index]
+                .info
+                .map_or(0, |info| info.bytes_from(target));
+            let allowed = rebuilds_left > 0
+                && (cost <= rebuild_bytes_left || !any_rebuild);
+            if self.apply_target(renderer, assets, index, target, allowed, &mut encoder) {
+                rebuilds_left -= 1;
+                rebuild_bytes_left = rebuild_bytes_left.saturating_sub(cost);
+                any_rebuild = true;
+            }
+        }
+        if any_rebuild {
+            renderer.queue.submit(Some(encoder.finish()));
         }
         self.frame += 1;
     }
@@ -524,13 +558,15 @@ impl TextureStreamer {
         assets: &mut AssetManager,
         index: usize,
         target: u32,
-    ) {
+        rebuild_allowed: bool,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
         let state = &mut self.states[index];
         let Some((info, slot)) = state.ready() else {
-            return;
+            return false;
         };
         if state.failed {
-            return;
+            return false;
         }
         // The resident floor mips come first so a texture is never left blank.
         for mip in state.floor..info.mips {
@@ -555,22 +591,34 @@ impl TextureStreamer {
                     state.inflight.insert(mip);
                 }
             }
-            if (target..state.base).all(|m| state.pending.contains_key(&m)) {
-                rebuild(renderer, state, &info, target);
+            if rebuild_allowed
+                && (target..state.base).all(|m| state.pending.contains_key(&m))
+            {
+                rebuild(renderer, state, &info, target, encoder);
                 renderer.refresh_materials_using_texture(slot);
                 self.rebuilds += 1;
+                return true;
             }
-        } else if target > state.base {
-            rebuild(renderer, state, &info, target);
+        } else if target > state.base && rebuild_allowed {
+            rebuild(renderer, state, &info, target, encoder);
             renderer.refresh_materials_using_texture(slot);
             self.rebuilds += 1;
+            return true;
         }
+        false
     }
 }
 
 /// Replaces the GPU texture of `state` by one whose top level is mip `new_base`: the levels both
-/// share are copied on the GPU, received mips fill the new sharper ones.
-fn rebuild(renderer: &mut Renderer, state: &mut State, info: &StreamInfo, new_base: u32) {
+/// share are copied on the GPU into the shared `encoder` (one submit per streaming
+/// update, see [`TextureStreamer::update`]), received mips fill the new sharper ones.
+fn rebuild(
+    renderer: &mut Renderer,
+    state: &mut State,
+    info: &StreamInfo,
+    new_base: u32,
+    encoder: &mut wgpu::CommandEncoder,
+) {
     let old_base = state.base;
     let ktx = shell(info, new_base);
     let storage = Texture::create_ktx2_storage(&renderer.device, &ktx, "streamed_texture");
@@ -579,11 +627,6 @@ fn rebuild(renderer: &mut Renderer, state: &mut State, info: &StreamInfo, new_ba
     };
     let (_, block, _) = info.format.descriptor().block_extent();
     let block = block.max(1);
-    let mut encoder = renderer
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("texture_stream_rebuild"),
-        });
     for mip in old_base.max(new_base)..info.mips {
         let (w, h) = info.mip_size(mip);
         encoder.copy_texture_to_texture(
@@ -606,7 +649,6 @@ fn rebuild(renderer: &mut Renderer, state: &mut State, info: &StreamInfo, new_ba
             },
         );
     }
-    renderer.queue.submit(Some(encoder.finish()));
     for mip in new_base..old_base {
         if let Some(data) = state.pending.remove(&mip) {
             upload_mip(&renderer.queue, &storage, info, new_base, mip, data);

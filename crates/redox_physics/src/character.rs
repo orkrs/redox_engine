@@ -53,11 +53,15 @@ fn yaw_of(rotation: Quat) -> f32 {
 
 /// Current pose of the body that owns the collider `handle`.
 ///
-/// Reads the rigid body, not the collider: `sync_to_physics` writes the platform's new transform
-/// into the body right before the step, but the collider only takes that pose inside
-/// `PhysicsPipeline::step`. Reading the collider here gave the character the platform one tick
-/// stale (PHY-06: the carry lagged the platform by a tick). Colliders without a parent body fall
-/// back to their own pose.
+/// Reads the rigid body's **next** position, not the collider:
+/// `sync_to_physics` writes the platform's new transform as the pending
+/// kinematic position (PHYS-3) right before the step, but the collider and the
+/// body position only take that pose inside `PhysicsPipeline::step`. Reading
+/// the collider here gave the character the platform one tick stale (PHY-06:
+/// the carry lagged the platform by a tick). `next_position` is the pending
+/// pose for kinematic bodies and equals the current position otherwise, so it
+/// is the right pre-step read in both cases. Colliders without a parent body
+/// fall back to their own pose.
 fn platform_pose(
     colliders: &ColliderSet,
     bodies: &RigidBodySet,
@@ -67,7 +71,7 @@ fn platform_pose(
     let pose = collider
         .parent()
         .and_then(|body| bodies.get(body))
-        .map_or(*collider.position(), |body| *body.position());
+        .map_or(*collider.position(), |body| *body.next_position());
     Some((pose.translation, pose.rotation))
 }
 

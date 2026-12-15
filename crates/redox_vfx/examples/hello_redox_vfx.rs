@@ -19,6 +19,7 @@ fn main() {
         spread: 0.4,
         accumulator: 0.0,
         alive: 0,
+        owner_id: 0,
     };
     let spawned = system.spawn_from_emitter(&mut emitter, 0.5, Vec3::ZERO, Vec3::Y);
     system.tick(1.0 / 60.0);

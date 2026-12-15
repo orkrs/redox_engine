@@ -4,15 +4,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use redox_asset::guid::AssetStatus;
 use redox_asset::{
-    AssetEvent, AssetGuid, AssetRegistry, DependentRef, HotReloadWatcher, RegistryChange,
-    RegistryError, ScanReport,
+    AssetEvent, AssetGuid, AssetLoader, AssetRegistry, DependentRef, HotReloadWatcher,
+    RegistryChange, RegistryError, ScanReport,
 };
 
 use crate::browser_model::AssetKind;
-use crate::import::ImporterRegistry;
+use crate::import::{
+    AssetImporter, CancelToken, ImportError, ImportJob, ImportOutput, ImportReport,
+    ImporterRegistry,
+};
 use crate::import_log::ImportLogModel;
 use crate::import_queue::{ImportEvent, ImportQueue, default_worker_count};
 use crate::import_settings::{
@@ -236,6 +240,57 @@ fn looks_linear(path: &Path) -> bool {
     .any(|marker| name.contains(marker))
 }
 
+/// Import-queue job that encodes one PNG/JPG to a sibling `.ktx2` (EDIT-1).
+///
+/// Runs on an import worker (decode + Basis encode are heavy and must not block
+/// the UI thread). The encoded bytes are validated by loading them back before
+/// anything is written, cancellation is honored before the write, and the
+/// sibling is replaced atomically — a failed or cancelled encode leaves any
+/// existing `.ktx2` untouched.
+struct Ktx2EncodeImporter;
+
+impl AssetImporter for Ktx2EncodeImporter {
+    fn name(&self) -> &str {
+        "ktx2-encode"
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["png", "jpg", "jpeg"]
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn import(&self, job: &ImportJob, cancel: &CancelToken) -> Result<ImportOutput, ImportError> {
+        let image = image::open(&job.path)
+            .map_err(|e| ImportError::Failed(format!("{}: {e}", job.path.display())))?;
+        let bytes = redox_asset::encode_ktx2(
+            &[image],
+            redox_asset::EncodeOptions {
+                srgb: !looks_linear(&job.path),
+                ..redox_asset::EncodeOptions::default()
+            },
+        )
+        .map_err(|e| ImportError::Failed(format!("{}: {e}", job.path.display())))?;
+        redox_asset::Ktx2Loader::default()
+            .load(&bytes)
+            .map_err(|e| ImportError::Failed(format!("encoded KTX2 does not validate: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(ImportError::Cancelled);
+        }
+        let out = job.path.with_extension("ktx2");
+        redox_scene::write_atomic(&out, &bytes)
+            .map_err(|e| ImportError::Failed(format!("cannot write {}: {e}", out.display())))?;
+        Ok(ImportOutput {
+            report: ImportReport {
+                info: vec![format!("encoded {} bytes -> {}", bytes.len(), out.display())],
+                warnings: Vec::new(),
+            },
+        })
+    }
+}
+
 impl AssetService {
     /// Opens the assets root with default import settings.
     pub fn open(assets_root: impl Into<PathBuf>) -> Result<Self, AssetServiceError> {
@@ -425,42 +480,43 @@ impl AssetService {
         }
     }
 
-    /// Encodes a registered PNG/JPG texture to a sibling `.ktx2` file (F9-01): UASTC with
-    /// mips via `redox_asset::encode_ktx2`, sRGB unless the file name looks like a data
-    /// texture (the same heuristic as `redox_cook::texture::encode_for_pack`; this crate
-    /// cannot depend on `redox_cook`, which depends on it). An existing sibling is replaced
-    /// — the button is the consent. Returns the written path relative to the assets root.
+    /// Queues a KTX2 encode of a registered PNG/JPG texture to a sibling
+    /// `.ktx2` file (F9-01, EDIT-1): UASTC with mips via
+    /// `redox_asset::encode_ktx2`, sRGB unless the file name looks like a data
+    /// texture (the same heuristic as `redox_cook::texture::encode_for_pack`;
+    /// this crate cannot depend on `redox_cook`, which depends on it). The
+    /// encode runs on an import worker; the sibling is replaced atomically
+    /// only after the encoded bytes validate, so a failed or cancelled job
+    /// leaves any existing `.ktx2` readable. Completion and failure arrive as
+    /// import events through [`tick`](Self::tick); the watcher picks the new
+    /// file up as an ordinary added asset. Returns the target path relative
+    /// to the assets root.
     ///
     /// # Errors
     ///
-    /// Returns `Err` when the asset is unknown, is not a convertible image, or encoding or
-    /// writing fails; on error nothing is written. Encoding runs on the calling thread
-    /// (Basis compression is internally parallel); the service watcher picks the new file up
-    /// as an ordinary added asset.
+    /// Returns `Err` when the asset is unknown, is not a convertible image, or
+    /// an encode job for it is already queued.
     pub fn encode_ktx2(&self, path: &str) -> Result<String, String> {
         let abs = self.registry.root().join(path);
-        if self.registry.guid_of(path).is_none() {
+        let Some(guid) = self.registry.guid_of(path) else {
             return Err(format!("unknown asset: {path}"));
-        }
+        };
         if !is_convertible_image(&abs) {
             return Err(format!("{path} is not a PNG/JPG image"));
         }
-        let image = image::open(&abs).map_err(|e| format!("{}: {e}", abs.display()))?;
-        let bytes = redox_asset::encode_ktx2(
-            &[image],
-            redox_asset::EncodeOptions {
-                srgb: !looks_linear(&abs),
-                ..redox_asset::EncodeOptions::default()
-            },
-        )
-        .map_err(|e| format!("{}: {e}", abs.display()))?;
         let out_abs = abs.with_extension("ktx2");
-        std::fs::write(&out_abs, &bytes)
-            .map_err(|e| format!("cannot write {}: {e}", out_abs.display()))?;
         let rel = out_abs
             .strip_prefix(self.registry.root())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_owned());
+        if !self.queue.submit_custom(
+            abs,
+            guid,
+            Arc::new(Ktx2EncodeImporter),
+            out_abs.clone(),
+        ) {
+            return Err(format!("KTX2 encode of {path} is already queued"));
+        }
         Ok(rel)
     }
 

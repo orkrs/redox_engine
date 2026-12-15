@@ -83,6 +83,26 @@ impl Table {
         }
     }
 
+    /// Like [`Self::push_component_raw`] but stamps the row with preserved
+    /// change/added ticks (archetype migration of an existing value).
+    ///
+    /// # Safety
+    /// Same contract as [`Self::push_component_raw`].
+    pub unsafe fn push_component_raw_with_ticks(
+        &mut self,
+        type_id: TypeId,
+        ptr: *const u8,
+        changed_tick: u32,
+        added_tick: u32,
+    ) {
+        if let Some(col) = self.columns.get_mut(&type_id) {
+            // SAFETY: forwarded caller contract (`ptr` valid, type matches the column).
+            unsafe {
+                col.push_with_ticks(ptr, changed_tick, added_tick);
+            }
+        }
+    }
+
     /// Returns a raw pointer to the component of type `type_id` at `row`.
     ///
     /// # Safety

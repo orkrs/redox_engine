@@ -226,6 +226,12 @@ impl PhysicsContext {
         body_builder: RigidBodyBuilder,
         collider_builders: Vec<ColliderBuilder>,
     ) -> Result<(RigidBodyHandle, Vec<ColliderHandle>), PhysicsError> {
+        if self.entity_to_body.contains_key(&entity) {
+            // Re-adding replaces the previous body entirely (PHYS-1): without
+            // this, the old body and its colliders stay orphaned in the Rapier
+            // world with no ECS owner after the mapping is overwritten below.
+            let _ = self.remove_rigid_body(entity);
+        }
         let body_handle = self.rigid_bodies.insert(body_builder);
         let mut col_handles = Vec::with_capacity(collider_builders.len());
 
@@ -300,7 +306,10 @@ impl PhysicsContext {
         self.entity_to_body.get(&entity).map(|(h, _)| *h)
     }
 
-    /// Teleports the body to the given pose and wakes it.
+    /// Teleports the body to the given pose and wakes it. This is an explicit
+    /// teleport: for per-tick kinematic motion use
+    /// [`PhysicsContext::set_rigid_body_next_transform`] so Rapier derives the
+    /// kinematic velocity from the pose change (PHYS-3).
     pub fn set_rigid_body_transform(
         &mut self,
         handle: RigidBodyHandle,
@@ -317,6 +326,34 @@ impl PhysicsContext {
         if let Some(body) = self.rigid_bodies.get_mut(handle) {
             body.set_linvel(linvel, true);
             body.set_angvel(angvel, true);
+        }
+    }
+
+    /// Returns the body's current linear and angular velocity.
+    pub fn rigid_body_velocity(&self, handle: RigidBodyHandle) -> Option<(Vec3, Vec3)> {
+        self.rigid_bodies
+            .get(handle)
+            .map(|body| (body.linvel(), body.angvel()))
+    }
+
+    /// Moves a body toward the given pose on the next step. For
+    /// position-based kinematic bodies this uses
+    /// `set_next_kinematic_position`, so Rapier derives the kinematic velocity
+    /// from the pose change instead of treating the move as a teleport
+    /// (PHYS-3); other body types are positioned immediately.
+    pub fn set_rigid_body_next_transform(
+        &mut self,
+        handle: RigidBodyHandle,
+        translation: Vec3,
+        rotation: Quat,
+    ) {
+        if let Some(body) = self.rigid_bodies.get_mut(handle) {
+            if body.body_type() == rapier3d::dynamics::RigidBodyType::KinematicPositionBased {
+                let pose = Pose::from_parts(translation, rotation);
+                body.set_next_kinematic_position(pose);
+            } else {
+                body.set_position(Pose::from_parts(translation, rotation), true);
+            }
         }
     }
 
@@ -353,6 +390,7 @@ impl PhysicsContext {
                     request_id: req.request_id,
                     hit: true,
                     entity,
+                    callback_entity: req.callback_entity,
                     point: hit_point,
                     normal,
                     distance: intersection.time_of_impact,
@@ -362,6 +400,7 @@ impl PhysicsContext {
                     request_id: req.request_id,
                     hit: false,
                     entity: None,
+                    callback_entity: req.callback_entity,
                     point: req.origin,
                     normal: Vec3::ZERO,
                     distance: req.max_distance,

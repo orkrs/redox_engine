@@ -48,7 +48,7 @@ pub use ragdoll::{
     RagdollShape, RagdollTemplate, bone_world_from_body,
 };
 pub use rapier3d::prelude::{ColliderHandle, RigidBodyHandle};
-pub use raycast::{RaycastRequest, RaycastResult};
+pub use raycast::{RaycastRequest, RaycastResult, raycast_system};
 pub use shapes::{ClosestPoint, CollisionLayers, QueryShape, ShapeHit};
 pub use sync::{step_physics, sync_from_physics, sync_to_physics, tick_physics};
 pub use trigger::{TriggerEnter, TriggerExit};

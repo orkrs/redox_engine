@@ -6,7 +6,8 @@
 //! GPU traversal and its draw path, next to the flat meshlet path (mixed scenes are allowed).
 //!
 //! v1 limits: instances are culled against the frustum on the CPU and seeded with their roots on
-//! the CPU (no `vg_instance_cull` shader); the draw count is read one frame late, like the flat path.
+//! the CPU (no `vg_instance_cull` shader); draws take the GPU count directly when
+//! `MULTI_DRAW_INDIRECT_COUNT` is available (R2), else the one-frame-late readback count.
 //! Capacities are constants below, because `VGConfig` is outside this change.
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use crate::mesh::{CompressedVertex, bounds_vectors, compress_vertices};
 use crate::virtual_geometry::culling::{Frustum, max_scale, transform_point};
 use crate::virtual_geometry::dag::{ClusterDag, DagInstance, VGDagAsset};
-use crate::virtual_geometry::dag_gpu::{DagFrame, DagTraversal, MAX_STREAM_PAGES};
+use crate::virtual_geometry::dag_gpu::{COUNTER_CMD, DagFrame, DagTraversal, MAX_STREAM_PAGES};
 use crate::virtual_geometry::gpu_cull::CullParamsUniform;
 use crate::virtual_geometry::indirect::IndirectDrawBuffer;
 use crate::virtual_geometry::meshlet::{MeshletDescriptor, VGInstanceData};
@@ -681,7 +682,18 @@ impl VGSystem {
         vis: &'a crate::pass::vg_resolve::VgVisPass,
         frame_bg: &'a wgpu::BindGroup,
     ) {
-        if !self.config.dag_traverse || self.dag.indirect.count == 0 {
+        if !self.config.dag_traverse {
+            return;
+        }
+        let counted = if self.dag.traversal.multi_draw_count() {
+            Some((
+                self.dag.traversal.counters_buffer(),
+                (COUNTER_CMD * 4) as u64,
+            ))
+        } else {
+            None
+        };
+        if counted.is_none() && self.dag.indirect.count == 0 {
             return;
         }
         crate::pass::vg_resolve::bind_vis_draw_state(
@@ -692,7 +704,7 @@ impl VGSystem {
             &self.vertex_buffer,
             &self.index_buffer,
         );
-        self.dag.indirect.issue_draws(pass);
+        self.dag.indirect.issue_draws_counted(pass, counted);
     }
 
     /// One entry per slot of `instance_data`: live DAG instances that meet the frustum, the rest

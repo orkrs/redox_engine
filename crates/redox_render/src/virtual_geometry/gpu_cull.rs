@@ -46,6 +46,10 @@ pub struct VgGpuCull {
     readback_pending: bool,
     map_requested: bool,
     map_ready: Arc<AtomicBool>,
+    map_ok: Arc<AtomicBool>,
+    /// `MULTI_DRAW_INDIRECT_COUNT` present on the device (R2): draws can take
+    /// the GPU-side count buffer directly instead of the readback count.
+    multi_draw_count: bool,
 }
 
 impl VgGpuCull {
@@ -96,9 +100,12 @@ impl VgGpuCull {
             compilation_options: Default::default(),
         });
 
+        // Two phase slots (R1): phase 1 and phase 2 are recorded into the same
+        // submit, and `Queue::write_buffer` uploads all land before the submit
+        // executes — one shared slot would make phase 1 read phase 2's params.
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vg_cull_params"),
-            size: std::mem::size_of::<CullParamsUniform>() as u64,
+            size: 2 * std::mem::size_of::<CullParamsUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -108,7 +115,8 @@ impl VgGpuCull {
             size: 4,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
 
@@ -145,6 +153,10 @@ impl VgGpuCull {
             readback_pending: false,
             map_requested: false,
             map_ready: Arc::new(AtomicBool::new(false)),
+            map_ok: Arc::new(AtomicBool::new(false)),
+            multi_draw_count: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
         }
     }
 
@@ -166,7 +178,9 @@ impl VgGpuCull {
         hiz_sampler: &wgpu::Sampler,
         reset_counters: bool,
     ) {
-        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
+        let params_size = std::mem::size_of::<CullParamsUniform>() as u64;
+        let slot_offset = u64::from(params.cull_mode) * params_size;
+        queue.write_buffer(&self.params_buffer, slot_offset, bytemuck::bytes_of(params));
         if reset_counters {
             queue.write_buffer(&self.cmd_count_buffer, 0, &0u32.to_le_bytes());
             queue.write_buffer(&self.reject_count_buffer, 0, &0u32.to_le_bytes());
@@ -178,7 +192,11 @@ impl VgGpuCull {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.params_buffer,
+                        offset: slot_offset,
+                        size: std::num::NonZeroU64::new(params_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -240,8 +258,20 @@ impl VgGpuCull {
         self.reject_capacity
     }
 
-    /// Consume last frame's GPU draw count. Maps staging, waits, then unmaps
-    /// immediately so later `Queue::submit` calls (egui, etc.) stay valid.
+    /// Whether this device supports counted indirect draws (`MULTI_DRAW_INDIRECT_COUNT`).
+    pub fn multi_draw_count(&self) -> bool {
+        self.multi_draw_count
+    }
+
+    /// GPU-side draw-command count buffer for counted indirect draws.
+    pub fn cmd_count_buffer(&self) -> &wgpu::Buffer {
+        &self.cmd_count_buffer
+    }
+
+    /// Consume last frame's GPU draw count without ever blocking (R2): if the
+    /// mapping has not completed yet, the readback is retried on the next poll
+    /// and the previous count stays in place. A failed mapping is reported and
+    /// also keeps the previous count instead of reading unmapped memory.
     pub fn poll_readback(&mut self, device: &wgpu::Device, indirect: &mut IndirectDrawBuffer) {
         if self.map_requested {
             self.finish_mapped_read(device, indirect);
@@ -252,20 +282,27 @@ impl VgGpuCull {
         }
         self.map_requested = true;
         self.map_ready.store(false, Ordering::Release);
+        self.map_ok.store(false, Ordering::Release);
         let ready = Arc::clone(&self.map_ready);
+        let ok = Arc::clone(&self.map_ok);
         self.count_staging
             .slice(..)
-            .map_async(wgpu::MapMode::Read, move |_| {
+            .map_async(wgpu::MapMode::Read, move |result| {
+                ok.store(result.is_ok(), Ordering::Release);
                 ready.store(true, Ordering::Release);
             });
         self.finish_mapped_read(device, indirect);
     }
 
-    fn finish_mapped_read(&mut self, device: &wgpu::Device, indirect: &mut IndirectDrawBuffer) {
+    fn finish_mapped_read(&mut self, _device: &wgpu::Device, indirect: &mut IndirectDrawBuffer) {
         if !self.map_ready.load(Ordering::Acquire) {
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            return; // Not ready yet: retry next poll instead of stalling the frame.
         }
-        if !self.map_ready.load(Ordering::Acquire) {
+        self.map_ready.store(false, Ordering::Release);
+        self.map_requested = false;
+        self.readback_pending = false;
+        if !self.map_ok.load(Ordering::Acquire) {
+            log::warn!("vg cull count readback failed; keeping previous count");
             return;
         }
         let slice = self.count_staging.slice(..);
@@ -276,9 +313,6 @@ impl VgGpuCull {
         drop(mapped);
         self.count_staging.unmap();
         indirect.count = count.min(indirect.capacity as u32);
-        self.readback_pending = false;
-        self.map_requested = false;
-        self.map_ready.store(false, Ordering::Release);
     }
 
     /// Copy draw count to staging for readback at the start of the next frame.

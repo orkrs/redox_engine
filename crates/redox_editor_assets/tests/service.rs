@@ -321,6 +321,17 @@ fn fix_reassigns_a_missing_reference_to_an_existing_asset() {
     assert!(service.missing_refs().is_empty());
 }
 
+fn wait_for_ktx2(service: &mut AssetService, path: &Path) {
+    for _ in 0..500 {
+        service.tick();
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("ktx2 did not appear at {}", path.display());
+}
+
 #[test]
 fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
     use redox_asset::{AssetLoader, Ktx2Loader};
@@ -334,10 +345,11 @@ fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
     .save(&png)
     .expect("write png");
     write(root.path(), "notes.txt", b"hello");
-    let service = AssetService::open(root.path()).expect("open");
+    let mut service = AssetService::open(root.path()).expect("open");
 
     let out = service.encode_ktx2("tex/rock.png").expect("encode");
     assert_eq!(out, "tex/rock.ktx2");
+    wait_for_ktx2(&mut service, &root.path().join("tex/rock.ktx2"));
     let bytes = fs::read(root.path().join("tex/rock.ktx2")).expect("read ktx2");
     let tex = Ktx2Loader::default().load(&bytes).expect("loadable ktx2");
     assert_eq!(tex.width, 16);
@@ -349,6 +361,37 @@ fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
         "nothing written on error"
     );
     assert!(service.encode_ktx2("missing.png").is_err(), "unknown asset");
+}
+
+#[test]
+fn failed_ktx2_encode_keeps_existing_sibling() {
+    let root = TempRoot::new("encode_ktx2_failure");
+    let png = root.path().join("tex/rock.png");
+    fs::create_dir_all(png.parent().expect("parent")).expect("mkdir");
+    image::RgbaImage::from_fn(16, 16, |x, y| {
+        image::Rgba([x as u8 * 16, y as u8 * 16, 7, 255])
+    })
+    .save(&png)
+    .expect("write png");
+    let mut service = AssetService::open(root.path()).expect("open");
+    service.encode_ktx2("tex/rock.png").expect("queued");
+    let ktx2 = root.path().join("tex/rock.ktx2");
+    wait_for_ktx2(&mut service, &ktx2);
+    let good = fs::read(&ktx2).expect("read good ktx2");
+
+    // Corrupt the source and encode again: the worker fails to decode, and the
+    // previously encoded sibling must survive byte-for-byte.
+    fs::write(&png, b"not a png").expect("corrupt png");
+    service.encode_ktx2("tex/rock.png").expect("queued again");
+    for _ in 0..200 {
+        service.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read(&ktx2).expect("read ktx2 after failed encode"),
+        good,
+        "failed encode must not touch the existing sibling"
+    );
 }
 
 #[cfg(feature = "catalog-sqlite")]

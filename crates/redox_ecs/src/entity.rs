@@ -78,6 +78,13 @@ impl EntityAllocator {
         Entity { id, generation }
     }
 
+    /// Whether `entity` is currently allocated (its generation matches the
+    /// allocator's record). Despawned and stale handles return `false`.
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        let gens = self.generations.read();
+        gens.get(entity.id as usize).is_some_and(|g| *g == entity.generation)
+    }
+
     /// Deallocates an entity, allowing its ID to be reused.
     ///
     /// Returns `true` if the entity was valid and deallocated, `false` otherwise.

@@ -124,6 +124,7 @@ pub fn build(world: &World, index: &GuidIndex, error_guids: &HashSet<EntityGuid>
         );
     }
 
+    let cyclic = cycle_members(&raw_parent);
     for (&guid, &parent) in &raw_parent {
         let parent = match parent {
             None => {
@@ -140,7 +141,7 @@ pub fn build(world: &World, index: &GuidIndex, error_guids: &HashSet<EntityGuid>
             model.roots.push(guid);
             continue;
         }
-        if parent == guid || parent_chain_cycle(&raw_parent, guid, parent) {
+        if parent == guid || cyclic.contains(&guid) {
             model.warnings.push(OutlinerWarning {
                 guid,
                 message: "parent cycle; placed at root".into(),
@@ -169,23 +170,38 @@ pub fn build(world: &World, index: &GuidIndex, error_guids: &HashSet<EntityGuid>
     model
 }
 
-fn parent_chain_cycle(
-    raw: &HashMap<EntityGuid, Option<EntityGuid>>,
-    child: EntityGuid,
-    mut current: EntityGuid,
-) -> bool {
-    let mut seen = HashSet::new();
-    seen.insert(child);
-    while let Some(&Some(parent)) = raw.get(&current) {
-        if parent == child {
-            return true;
+/// Guids that sit on a parent cycle, found once for the whole model by Kahn
+/// elimination on the functional graph (each node has at most one parent):
+/// repeatedly peel nodes nobody points to; whoever remains is on a cycle.
+/// This replaces a per-node chain walk with a fresh set (O(n·depth) with an
+/// allocation per node) by one linear pass.
+fn cycle_members(raw: &HashMap<EntityGuid, Option<EntityGuid>>) -> HashSet<EntityGuid> {
+    let mut children: HashMap<EntityGuid, usize> = HashMap::new();
+    for parent in raw.values() {
+        if let Some(p) = parent {
+            *children.entry(*p).or_insert(0) += 1;
         }
-        if !seen.insert(parent) {
-            return true;
-        }
-        current = parent;
     }
-    false
+    let mut queue: VecDeque<EntityGuid> = raw
+        .keys()
+        .copied()
+        .filter(|g| children.get(g).copied().unwrap_or(0) == 0)
+        .collect();
+    let mut peeled: HashSet<EntityGuid> = HashSet::new();
+    while let Some(node) = queue.pop_front() {
+        if !peeled.insert(node) {
+            continue;
+        }
+        if let Some(Some(parent)) = raw.get(&node) {
+            if let Some(count) = children.get_mut(parent) {
+                *count -= 1;
+                if *count == 0 {
+                    queue.push_back(*parent);
+                }
+            }
+        }
+    }
+    raw.keys().copied().filter(|g| !peeled.contains(g)).collect()
 }
 
 /// Depth-first visible rows with filters and expansion.
@@ -571,8 +587,10 @@ mod tests {
         world.add_component(e2, g2);
         world.add_component(e1, Name("One".into()));
         world.add_component(e2, Name("Two".into()));
-        redox_ecs::hierarchy::set_parent(&mut world, e1, e2);
-        redox_ecs::hierarchy::set_parent(&mut world, e2, e1);
+        // Direct Parent writes bypass set_parent's cycle rejection on purpose:
+        // the model must still survive a cyclic hierarchy found in the wild.
+        world.add_component(e1, Parent(e2));
+        world.add_component(e2, Parent(e1));
         let mut index = GuidIndex::new();
         index.rebuild(&world);
         let model = build(&world, &index, &HashSet::new());

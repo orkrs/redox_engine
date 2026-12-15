@@ -17,7 +17,7 @@
 //! finished loads over frames so streaming does not stall a frame.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -40,6 +40,9 @@ pub(crate) struct LoadTask {
     id: AssetId,
     path: PathBuf,
     is_reload: bool,
+    /// Request generation for `id` (ASSET-1): completions from older
+    /// generations are dropped instead of overwriting a newer reload.
+    generation: u64,
     /// Alternative byte source and the path inside it (`None`: read the file system).
     pub(crate) source: Option<(Arc<dyn AssetSource>, String)>,
     /// A closure to run instead of reading a file (streaming reads); the other fields are unused.
@@ -52,6 +55,7 @@ pub(crate) struct LoadComplete {
     pub(crate) id: AssetId,
     pub(crate) path: PathBuf,
     pub(crate) is_reload: bool,
+    pub(crate) generation: u64,
     pub(crate) result: Result<Box<dyn Any + Send + Sync>, String>,
 }
 
@@ -121,6 +125,7 @@ fn worker_loop(
                     id: task.id,
                     path: task.path,
                     is_reload: task.is_reload,
+                    generation: task.generation,
                     result: Err(format!("{:?}", e)),
                 });
                 continue;
@@ -136,6 +141,7 @@ fn worker_loop(
                         id: task.id,
                         path: task.path.clone(),
                         is_reload: task.is_reload,
+                        generation: task.generation,
                         result: Err("registry lock failed".to_string()),
                     });
                     continue;
@@ -152,6 +158,7 @@ fn worker_loop(
                         id: task.id,
                         path: task.path.clone(),
                         is_reload: task.is_reload,
+                        generation: task.generation,
                         result: Err("no loader for type".to_string()),
                     });
                     continue;
@@ -163,6 +170,7 @@ fn worker_loop(
             id: task.id,
             path: task.path,
             is_reload: task.is_reload,
+            generation: task.generation,
             result,
         });
     }
@@ -196,6 +204,9 @@ pub struct AssetManager {
     pub(crate) refs: HashMap<AssetId, u32>,
     /// Asset type per live id (needed to unload by id).
     pub(crate) kinds: HashMap<AssetId, TypeId>,
+    /// Current request generation per live id (ASSET-1); bumped on every
+    /// reload so late completions from older requests are dropped.
+    pub(crate) generations: HashMap<AssetId, u64>,
     /// parent -> assets it keeps alive.
     deps: HashMap<AssetId, Vec<AssetId>>,
     /// Type-erased storage removal.
@@ -260,6 +271,7 @@ impl AssetManager {
             watcher: None,
             refs: HashMap::new(),
             kinds: HashMap::new(),
+            generations: HashMap::new(),
             deps: HashMap::new(),
             removers: HashMap::new(),
             statusers: HashMap::new(),
@@ -456,6 +468,7 @@ impl AssetManager {
                 id,
                 path,
                 is_reload: false,
+                generation: self.generations.get(&id).copied().unwrap_or(1),
                 source,
                 job: None,
             },
@@ -465,7 +478,12 @@ impl AssetManager {
     }
 
     /// Queues a reload for an already-known path (e.g. from hot-reload). Reuses the same handle.
+    /// Bumps the request generation: completions from the previous request are
+    /// dropped when they eventually arrive (ASSET-1).
     pub fn reload_async(&mut self, path: PathBuf, type_id: TypeId, id: AssetId) {
+        let generation = self.generations.entry(id).or_insert(1);
+        *generation += 1;
+        let generation = *generation;
         self.queue.push(
             Priority::NORMAL,
             id,
@@ -474,6 +492,7 @@ impl AssetManager {
                 id,
                 path,
                 is_reload: true,
+                generation,
                 source: None,
                 job: None,
             },
@@ -499,6 +518,18 @@ impl AssetManager {
             if !self.kinds.contains_key(&item.id) {
                 // Unloaded while the load was in flight: drop the result.
                 self.load_diag.on_failed(item.id);
+                continue;
+            }
+            let current_generation = self.generations.get(&item.id).copied().unwrap_or(0);
+            if item.generation != current_generation {
+                // A newer request superseded this one (ASSET-1): publishing
+                // it would resurrect stale bytes over the current value.
+                log::trace!(
+                    "dropping stale completion for {:?} (generation {}, current {})",
+                    item.id,
+                    item.generation,
+                    current_generation
+                );
                 continue;
             }
             match item.result {
@@ -576,6 +607,7 @@ impl AssetManager {
         let complete_tx = self.complete_tx.clone();
         let id = handle.id;
         let type_id = TypeId::of::<T>();
+        let generation = self.generations.get(&id).copied().unwrap_or(1);
         std::thread::spawn(move || {
             let result = loader_fn().map(|a| Box::new(a) as Box<dyn Any + Send + Sync>);
             let _ = complete_tx.send(LoadComplete {
@@ -583,6 +615,7 @@ impl AssetManager {
                 id,
                 path: PathBuf::new(),
                 is_reload: false,
+                generation,
                 result,
             });
         });
@@ -596,6 +629,7 @@ impl AssetManager {
     pub(crate) fn track(&mut self, id: AssetId, type_id: TypeId) {
         self.kinds.insert(id, type_id);
         self.refs.insert(id, 1);
+        self.generations.entry(id).or_insert(1);
     }
 
     /// Number of owners of the asset (0 for unknown or unloaded ids).
@@ -616,18 +650,44 @@ impl AssetManager {
     }
 
     /// Declares that `parent` needs `child`: `child` gains an owner now and loses it when
-    /// `parent` is unloaded. Returns `false` (and does nothing) for unknown ids.
+    /// `parent` is unloaded. Returns `false` (and does nothing) for unknown ids and for
+    /// edges that would close a dependency cycle (ASSET-2).
     pub fn add_dependency(&mut self, parent: AssetId, child: AssetId) -> bool {
         if parent == child || !self.refs.contains_key(&parent) || !self.refs.contains_key(&child) {
             return false;
         }
-        let list = self.deps.entry(parent).or_default();
-        if list.contains(&child) {
+        if self
+            .deps
+            .get(&parent)
+            .is_some_and(|list| list.contains(&child))
+        {
             return true;
         }
-        list.push(child);
+        if self.reaches(child, parent) {
+            log::warn!(
+                "rejecting dependency edge {parent:?} -> {child:?}: would close a cycle"
+            );
+            return false;
+        }
+        self.deps.entry(parent).or_default().push(child);
         *self.refs.entry(child).or_insert(0) += 1;
         true
+    }
+
+    /// Whether `target` is reachable from `from` following dependency edges.
+    fn reaches(&self, from: AssetId, target: AssetId) -> bool {
+        let mut stack = vec![from];
+        let mut seen = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if current == target {
+                return true;
+            }
+            if !seen.insert(current) {
+                continue;
+            }
+            stack.extend_from_slice(self.dependencies(current));
+        }
+        false
     }
 
     /// Direct dependencies of an asset.
@@ -685,6 +745,7 @@ impl AssetManager {
     fn unload_id(&mut self, id: AssetId) {
         self.load_diag.on_unload(id);
         self.refs.remove(&id);
+        self.generations.remove(&id);
         self.priorities.remove(&id);
         // A load nobody wants any more must not occupy a worker.
         self.queue.cancel(id);
@@ -732,6 +793,7 @@ impl AssetManager {
                 id: key,
                 path: PathBuf::new(),
                 is_reload: false,
+                generation: 0,
                 source: None,
                 job: Some(Box::new(job)),
             },
@@ -815,5 +877,95 @@ mod tests {
         let handle = Handle::<String>::new(AssetId::next());
         assert_eq!(mgr.status(handle), AssetStatus::Failed);
         assert!(mgr.get(handle).is_none());
+    }
+
+    struct StringLoader;
+
+    impl AssetLoader for StringLoader {
+        type Asset = String;
+
+        fn load(&self, bytes: &[u8]) -> Result<Self::Asset, AssetError> {
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+
+        fn extensions(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn stale_completion_is_dropped_and_failed_reload_keeps_last_good() {
+        let mut mgr = AssetManager::new(".");
+        mgr.register_loader::<String, _>(StringLoader);
+        let handle = mgr.insert("old".to_string());
+        // Simulate the generation bump `reload_async` performs.
+        mgr.generations.insert(handle.id, 2);
+        let mut world = World::new();
+
+        // A late completion from generation 1 must not overwrite anything.
+        mgr.complete_tx
+            .send(LoadComplete {
+                type_id: TypeId::of::<String>(),
+                id: handle.id,
+                path: PathBuf::new(),
+                is_reload: false,
+                generation: 1,
+                result: Ok(Box::new("stale".to_string())),
+            })
+            .unwrap();
+        mgr.update(&mut world);
+        assert_eq!(mgr.get(handle).unwrap(), "old");
+
+        // A failed reload at the current generation keeps the last-good value.
+        mgr.complete_tx
+            .send(LoadComplete {
+                type_id: TypeId::of::<String>(),
+                id: handle.id,
+                path: PathBuf::new(),
+                is_reload: true,
+                generation: 2,
+                result: Err("boom".to_string()),
+            })
+            .unwrap();
+        mgr.update(&mut world);
+        assert_eq!(mgr.status(handle), AssetStatus::Ready);
+        assert_eq!(mgr.get(handle).unwrap(), "old");
+
+        // A current-generation success publishes normally.
+        mgr.complete_tx
+            .send(LoadComplete {
+                type_id: TypeId::of::<String>(),
+                id: handle.id,
+                path: PathBuf::new(),
+                is_reload: true,
+                generation: 2,
+                result: Ok(Box::new("new".to_string())),
+            })
+            .unwrap();
+        mgr.update(&mut world);
+        assert_eq!(mgr.get(handle).unwrap(), "new");
+    }
+
+    #[test]
+    fn dependency_cycle_is_rejected() {
+        let mut mgr = AssetManager::new(".");
+        let a = mgr.insert("a".to_string());
+        let b = mgr.insert("b".to_string());
+        let c = mgr.insert("c".to_string());
+        let d = mgr.insert("d".to_string());
+
+        assert!(mgr.add_dependency(a.id, b.id));
+        assert!(mgr.add_dependency(b.id, c.id));
+        assert!(!mgr.add_dependency(c.id, a.id));
+        assert!(mgr.dependencies(c.id).is_empty());
+
+        // Diamond sharing is fine; closing it back to the root is not.
+        assert!(mgr.add_dependency(b.id, d.id));
+        assert!(mgr.add_dependency(c.id, d.id));
+        assert!(!mgr.add_dependency(d.id, a.id));
+
+        assert!(!mgr.add_dependency(a.id, a.id));
+        assert!(mgr.add_dependency(a.id, b.id));
     }
 }

@@ -102,8 +102,20 @@ impl InputState {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.on_mouse_wheel(delta);
             }
+            WindowEvent::Focused(false) => {
+                self.on_focus_lost();
+            }
             _ => {}
         }
+    }
+
+    /// Window lost focus: release everything held and drop any IME preedit.
+    /// Without this, keys/buttons held at focus loss stay pressed forever
+    /// (their release events go to the newly focused window).
+    pub fn on_focus_lost(&mut self) {
+        self.keyboard.release_all();
+        self.mouse.release_all();
+        self.text.set_preedit("", None);
     }
 
     /// One physical key press or release. Split out of [`Self::process_window_event`] because
@@ -493,5 +505,31 @@ mod tests {
                 "just past {value} of travel must be active"
             );
         }
+    }
+
+    #[test]
+    fn focus_loss_releases_held_key_button_and_preedit() {
+        use winit::event::{ElementState, MouseButton as WinitButton};
+
+        let mut input = InputState::new();
+        input.on_key(
+            &winit::keyboard::PhysicalKey::Code(KeyCode::KeyW),
+            ElementState::Pressed,
+        );
+        input.on_mouse_button(ElementState::Pressed, WinitButton::Left);
+        input.text.set_wants_text(true);
+        input.text.set_preedit("に", None);
+        assert!(input.keyboard.is_pressed(KeyCode::KeyW));
+        assert!(input.mouse.is_pressed(MouseButton::Left));
+        assert!(input.text.preedit().is_some());
+
+        input.process_window_event(&WindowEvent::Focused(false));
+        assert!(!input.keyboard.is_pressed(KeyCode::KeyW));
+        assert!(!input.mouse.is_pressed(MouseButton::Left));
+        assert!(input.text.preedit().is_none());
+
+        input.begin_frame();
+        assert!(!input.keyboard.is_pressed(KeyCode::KeyW), "must not stick across frames");
+        assert!(!input.mouse.is_pressed(MouseButton::Left));
     }
 }

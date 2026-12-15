@@ -32,6 +32,10 @@
 
 use bytemuck::{Pod, Zeroable};
 use redox_math::Vec3;
+use std::collections::HashMap;
+
+/// Owner tag for particles pushed without an emitter (direct buffer use).
+const UNOWNED_OWNER: u32 = u32::MAX;
 
 /// Per-particle GPU record (64 bytes). Upload as a storage buffer as-is.
 #[repr(C)]
@@ -89,6 +93,10 @@ impl GpuParticle {
 #[derive(Clone, Debug)]
 pub struct ParticleBuffer {
     particles: Vec<GpuParticle>,
+    /// Emitter owner per slot (parallel to `particles`, CPU-only bookkeeping —
+    /// never uploaded). Compaction moves owners with their particles so deaths
+    /// can be credited back to the owning emitter (FX-1).
+    owners: Vec<u32>,
     alive_count: usize,
 }
 
@@ -99,6 +107,7 @@ impl ParticleBuffer {
         particles.resize(capacity, GpuParticle::default());
         Self {
             particles,
+            owners: vec![UNOWNED_OWNER; capacity],
             alive_count: 0,
         }
     }
@@ -140,22 +149,43 @@ impl ParticleBuffer {
 
     /// Tries to append a particle. Returns `false` if at capacity.
     pub fn push(&mut self, particle: GpuParticle) -> bool {
+        self.push_owned(particle, UNOWNED_OWNER)
+    }
+
+    /// Tries to append a particle owned by `owner` (an emitter id), so its
+    /// death can later be credited back to that emitter. Returns `false` if
+    /// at capacity.
+    pub fn push_owned(&mut self, particle: GpuParticle, owner: u32) -> bool {
         if self.alive_count >= self.particles.len() {
             return false;
         }
         self.particles[self.alive_count] = particle;
+        self.owners[self.alive_count] = owner;
         self.alive_count += 1;
         true
     }
 
     /// Integrate velocity / life and compact dead particles in-place.
     pub fn tick(&mut self, delta_time: f32, gravity: Vec3) {
+        let _ = self.tick_counting(delta_time, gravity);
+    }
+
+    /// Like [`Self::tick`], but returns how many particles died per owner id
+    /// as `(owner, count)` pairs (unowned particles included under
+    /// `u32::MAX`), so [`ParticleSystem`] can retire emitter budgets (FX-1).
+    pub fn tick_counting(&mut self, delta_time: f32, gravity: Vec3) -> Vec<(u32, u32)> {
         let dt = delta_time.max(0.0);
+        let mut died: Vec<(u32, u32)> = Vec::new();
         let mut write = 0usize;
         for read in 0..self.alive_count {
             let mut p = self.particles[read];
+            let owner = self.owners[read];
             p.life -= dt;
             if p.life <= 0.0 {
+                match died.iter_mut().find(|(o, _)| *o == owner) {
+                    Some((_, n)) => *n += 1,
+                    None => died.push((owner, 1)),
+                }
                 continue;
             }
             p.velocity[0] += gravity.x * dt;
@@ -166,9 +196,11 @@ impl ParticleBuffer {
             p.position[2] += p.velocity[2] * dt;
             // Fade alpha with remaining life fraction stored in color.w if size>0.
             self.particles[write] = p;
+            self.owners[write] = owner;
             write += 1;
         }
         self.alive_count = write;
+        died
     }
 
     /// Marks every particle dead.
@@ -227,6 +259,10 @@ pub struct ParticleEmitter {
     pub accumulator: f32,
     /// Particles this emitter currently has alive.
     pub alive: u32,
+    /// Owner id assigned by [`ParticleSystem::spawn_from_emitter`] on first
+    /// use (0 = unassigned). Deaths of this emitter's particles are credited
+    /// back to `alive` under this id (FX-1).
+    pub owner_id: u32,
 }
 
 impl Default for ParticleEmitter {
@@ -241,6 +277,7 @@ impl Default for ParticleEmitter {
             spread: 0.35,
             accumulator: 0.0,
             alive: 0,
+            owner_id: 0,
         }
     }
 }
@@ -286,19 +323,25 @@ impl ParticleEmitter {
             let up = dir.cross(right);
             let vel_dir = (dir * cp * cy + right * sy + up * sp).normalize_or_zero();
             let vel = vel_dir * self.initial_speed;
-            if out.push(GpuParticle::from_spawn(
-                origin,
-                vel,
-                self.color,
-                self.lifetime,
-                self.size,
-            )) {
+            if out.push_owned(
+                GpuParticle::from_spawn(
+                    origin,
+                    vel,
+                    self.color,
+                    self.lifetime,
+                    self.size,
+                ),
+                self.owner_id,
+            ) {
                 self.alive += 1;
                 spawned += 1;
             } else {
                 break;
             }
         }
+        // Cap accumulated spawn debt so a long-blocked emitter cannot burst
+        // an unbounded backlog the frame it unblocks (FX-1).
+        self.accumulator = self.accumulator.min(self.max_particles.max(1) as f32);
         spawned
     }
 
@@ -324,6 +367,13 @@ impl ParticleEmitter {
 pub struct ParticleSystem {
     buffer: ParticleBuffer,
     gravity: Vec3,
+    /// Next owner id to hand out in `spawn_from_emitter` (ids start at 1;
+    /// 0 = unassigned, `u32::MAX` = unowned).
+    next_owner: u32,
+    /// Deaths per owner collected by `tick`, credited to the emitter's
+    /// `alive` budget at its next spawn (FX-1) — emitters live outside the
+    /// system, so the credit cannot be applied at compaction time.
+    died_pending: HashMap<u32, u32>,
 }
 
 impl ParticleSystem {
@@ -332,6 +382,8 @@ impl ParticleSystem {
         Self {
             buffer: ParticleBuffer::with_capacity(capacity),
             gravity: Vec3::new(0.0, -9.8, 0.0),
+            next_owner: 0,
+            died_pending: HashMap::new(),
         }
     }
 
@@ -363,6 +415,13 @@ impl ParticleSystem {
         origin: Vec3,
         direction: Vec3,
     ) -> u32 {
+        if emitter.owner_id == 0 {
+            self.next_owner = self.next_owner.wrapping_add(1).max(1);
+            emitter.owner_id = self.next_owner;
+        }
+        if let Some(died) = self.died_pending.remove(&emitter.owner_id) {
+            emitter.retire(died);
+        }
         let before = self.buffer.alive_count();
         let spawned = emitter.emit_into(&mut self.buffer, delta_time, origin, direction);
         // Retire budget when buffer rejected spawns due to global capacity.
@@ -374,10 +433,14 @@ impl ParticleSystem {
     }
 
     /// Advances the simulation by `delta_time` seconds with the stored gravity.
+    /// Deaths are credited per owner and applied to each emitter's budget at
+    /// its next [`Self::spawn_from_emitter`] call (FX-1).
     pub fn tick(&mut self, delta_time: f32) {
-        let before = self.buffer.alive_count();
-        self.buffer.tick(delta_time, self.gravity);
-        let _died = before.saturating_sub(self.buffer.alive_count());
+        for (owner, died) in self.buffer.tick_counting(delta_time, self.gravity) {
+            if owner != UNOWNED_OWNER {
+                *self.died_pending.entry(owner).or_insert(0) += died;
+            }
+        }
     }
 
     /// Sets the gravity, then advances the simulation.

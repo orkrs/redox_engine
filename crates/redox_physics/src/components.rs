@@ -17,6 +17,12 @@ pub struct Collider {
 }
 
 /// Component to control or read the linear and angular velocity of a rigid body.
+///
+/// For dynamic bodies Rapier owns the velocity: `sync_from_physics` publishes
+/// the body's actual velocity here every tick, and `sync_to_physics` only
+/// applies the component when it changed during the frame (a one-shot command,
+/// PHYS-2). Writing it every frame therefore acts as a continuous target;
+/// impulses applied directly to Rapier are no longer erased by a stale zero.
 #[derive(Debug, Clone, Copy, Default, redox_reflect::Reflect)]
 #[reflect(
     category = "Physics",

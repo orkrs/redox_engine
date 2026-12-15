@@ -72,6 +72,10 @@ pub enum ImportEvent {
 
 struct Pending {
     path: PathBuf,
+    /// Dedup key for the pending/active slots; usually the source `path`, but
+    /// one-off jobs may key on a different file (e.g. a KTX2 encode keyed by
+    /// its `.ktx2` output so it does not collide with the source's import).
+    dedup_key: PathBuf,
     guid: AssetGuid,
     importer: Arc<dyn AssetImporter>,
     settings: String,
@@ -82,7 +86,9 @@ struct Pending {
 struct State {
     pending: Vec<Pending>,
     active: HashMap<PathBuf, CancelToken>,
-    known: HashMap<PathBuf, AssetGuid>,
+    /// Path -> (guid, settings) of every submit, so `retry` re-runs the job
+    /// with the settings it originally carried instead of an empty blob.
+    known: HashMap<PathBuf, (AssetGuid, String)>,
     open: Option<PathBuf>,
     seq: u64,
     shutdown: bool,
@@ -142,18 +148,44 @@ impl ImportQueue {
         let Some(importer) = self.importers.for_path(&path) else {
             return false;
         };
+        self.submit_inner(path.clone(), guid, importer, settings, path)
+    }
+
+    /// Queues a job with an explicit importer instead of the registry one for
+    /// the extension (one-off jobs such as KTX2 sibling encodes). `dedup_key`
+    /// is the queue slot the job occupies; pass the job's output path when the
+    /// source file may already have a regular import queued or running.
+    pub fn submit_custom(
+        &self,
+        path: PathBuf,
+        guid: AssetGuid,
+        importer: Arc<dyn AssetImporter>,
+        dedup_key: PathBuf,
+    ) -> bool {
+        self.submit_inner(path, guid, importer, String::new(), dedup_key)
+    }
+
+    fn submit_inner(
+        &self,
+        path: PathBuf,
+        guid: AssetGuid,
+        importer: Arc<dyn AssetImporter>,
+        settings: String,
+        dedup_key: PathBuf,
+    ) -> bool {
         let mut state = lock(&self.shared);
         if state.shutdown
-            || state.active.contains_key(&path)
-            || state.pending.iter().any(|p| p.path == path)
+            || state.active.contains_key(&dedup_key)
+            || state.pending.iter().any(|p| p.dedup_key == dedup_key)
         {
             return false;
         }
         state.seq += 1;
         let seq = state.seq;
-        state.known.insert(path.clone(), guid);
+        state.known.insert(path.clone(), (guid, settings.clone()));
         state.pending.push(Pending {
             path,
+            dedup_key,
             guid,
             importer,
             settings,
@@ -164,11 +196,12 @@ impl ImportQueue {
         true
     }
 
-    /// Queues again a file whose last import failed or was cancelled.
+    /// Queues again a file whose last import failed or was cancelled, with the
+    /// per-asset settings its original submit carried.
     pub fn retry(&self, path: &Path) -> bool {
-        let guid = lock(&self.shared).known.get(path).copied();
-        match guid {
-            Some(guid) => self.submit(path.to_path_buf(), guid),
+        let known = lock(&self.shared).known.get(path).cloned();
+        match known {
+            Some((guid, settings)) => self.submit_with_settings(path.to_path_buf(), guid, settings),
             None => false,
         }
     }
@@ -241,7 +274,7 @@ fn next_job(shared: &Shared) -> Option<(Pending, CancelToken)> {
         if let Some(index) = pick(&state) {
             let job = state.pending.remove(index);
             let token = CancelToken::new();
-            state.active.insert(job.path.clone(), token.clone());
+            state.active.insert(job.dedup_key.clone(), token.clone());
             return Some((job, token));
         }
         state = shared
@@ -274,6 +307,7 @@ fn run_job(
 ) {
     let Pending {
         path,
+        dedup_key,
         guid,
         importer,
         settings,
@@ -322,7 +356,7 @@ fn run_job(
             }
         }
     };
-    lock(shared).active.remove(&path);
+    lock(shared).active.remove(&dedup_key);
     let _ = events.send(event);
 }
 

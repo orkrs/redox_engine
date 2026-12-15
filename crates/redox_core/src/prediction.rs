@@ -440,9 +440,11 @@ pub fn prediction_server_system<T: Transport + Send + Sync + 'static>(world: &mu
     }
 
     let due = server.take_due_ticks();
+    let end_tick = server.tick_number();
+    let first_tick = end_tick + 1 - u64::from(due);
     let players: Vec<(ClientId, Entity)> = state.players.iter().map(|(c, e)| (*c, *e)).collect();
-    for _ in 0..due {
-        let tick = server.tick_number();
+    for offset in 0..due {
+        let tick = first_tick + u64::from(offset);
         for (client, entity) in &players {
             let client = *client;
             let entity = *entity;

@@ -114,6 +114,7 @@ pub fn device_with_bc(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Qu
         | wgpu::Features::TEXTURE_COMPRESSION_BC
         | wgpu::Features::PIPELINE_CACHE
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | redox_render::profiler::PROFILER_FEATURES;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: adapter.features() & wanted,

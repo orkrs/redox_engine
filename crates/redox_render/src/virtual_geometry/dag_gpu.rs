@@ -20,6 +20,8 @@
 //! - Capacities (`max_clusters`, `max_child_ids`, `queue_capacity`) are fixed at construction.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -235,13 +237,21 @@ pub struct DagTraversal {
     dispatch_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
     pass_params: [wgpu::Buffer; 2],
-    cull_params: wgpu::Buffer,
+    /// Cull uniforms per phase (R1): slot 0 = traversal, slot 1 = retest.
+    /// One shared buffer race made the traversal read the retest's params,
+    /// because both `queue.write_buffer` uploads land before the submit.
+    cull_params: [wgpu::Buffer; 2],
     instances: wgpu::Buffer,
     rejects: wgpu::Buffer,
     clusters: wgpu::Buffer,
     child_ids: wgpu::Buffer,
     count_staging: wgpu::Buffer,
     count_pending: bool,
+    count_map_requested: bool,
+    count_ready: Arc<AtomicBool>,
+    count_ok: Arc<AtomicBool>,
+    /// `MULTI_DRAW_INDIRECT_COUNT` present on the device (R2).
+    multi_draw_count: bool,
     /// Streamed-page residency flags and GPU request counters (spec F3-01 step 4).
     page_resident: wgpu::Buffer,
     page_requests: wgpu::Buffer,
@@ -348,7 +358,7 @@ impl DagTraversal {
                 device,
                 "vg_dag_counters",
                 COUNTER_COUNT * 4,
-                storage | wgpu::BufferUsages::COPY_SRC,
+                storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::INDIRECT,
             ),
             dispatch_args: create_buffer(
                 device,
@@ -376,12 +386,20 @@ impl DagTraversal {
                     uniform,
                 ),
             ],
-            cull_params: create_buffer(
-                device,
-                "vg_dag_cull_params",
-                std::mem::size_of::<CullParamsUniform>() as u64,
-                uniform,
-            ),
+            cull_params: [
+                create_buffer(
+                    device,
+                    "vg_dag_cull_params_traverse",
+                    std::mem::size_of::<CullParamsUniform>() as u64,
+                    uniform,
+                ),
+                create_buffer(
+                    device,
+                    "vg_dag_cull_params_retest",
+                    std::mem::size_of::<CullParamsUniform>() as u64,
+                    uniform,
+                ),
+            ],
             instances: create_buffer(
                 device,
                 "vg_dag_instances",
@@ -408,6 +426,12 @@ impl DagTraversal {
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             ),
             count_pending: false,
+            count_map_requested: false,
+            count_ready: Arc::new(AtomicBool::new(false)),
+            count_ok: Arc::new(AtomicBool::new(false)),
+            multi_draw_count: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
             page_resident: create_buffer(
                 device,
                 "vg_dag_page_resident",
@@ -546,8 +570,8 @@ impl DagTraversal {
 
         let prepare_bg = self.prepare_bind_group(device);
         let traverse_bg = [
-            self.traverse_bind_group(device, 0, hiz, commands),
-            self.traverse_bind_group(device, 1, hiz, commands),
+            self.traverse_bind_group(device, 0, 0, hiz, commands),
+            self.traverse_bind_group(device, 1, 0, hiz, commands),
         ];
 
         self.dispatch_prepare(encoder, &prepare_bg);
@@ -570,9 +594,10 @@ impl DagTraversal {
             }
             self.dispatch_prepare(encoder, &prepare_bg);
         }
-        self.copy_command_count(encoder);
+        if self.copy_command_count(encoder) {
+            self.count_pending = true;
+        }
         self.copy_page_requests(encoder);
-        self.count_pending = true;
         self.request_pending = true;
         passes
     }
@@ -592,8 +617,8 @@ impl DagTraversal {
         if self.scene.is_none() {
             return;
         }
-        queue.write_buffer(&self.cull_params, 0, bytemuck::bytes_of(cull));
-        let bind_group = self.traverse_bind_group(device, 0, hiz, commands);
+        queue.write_buffer(&self.cull_params[1], 0, bytemuck::bytes_of(cull));
+        let bind_group = self.traverse_bind_group(device, 0, 1, hiz, commands);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vg_dag_retest"),
@@ -603,37 +628,57 @@ impl DagTraversal {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(self.queue_capacity.div_ceil(64), 1, 1);
         }
-        self.copy_command_count(encoder);
+        if self.copy_command_count(encoder) {
+            self.count_pending = true;
+        }
         self.copy_page_requests(encoder);
-        self.count_pending = true;
         self.request_pending = true;
     }
 
     /// Reads the draw-command count written by the last recorded frame, one frame late, as the
-    /// flat path does. Returns `None` when no copy is pending.
-    pub fn poll_command_count(&mut self, device: &wgpu::Device) -> Option<u32> {
+    /// flat path does. Non-blocking (R2): returns `None` while the mapping is still
+    /// in flight (retried next poll) or when no copy is pending.
+    pub fn poll_command_count(&mut self, _device: &wgpu::Device) -> Option<u32> {
         if !self.count_pending {
             return None;
         }
-        let slice = self.count_staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let mapped = matches!(rx.try_recv(), Ok(Ok(())));
-        let count = if mapped {
-            slice
-                .get_mapped_range()
-                .ok()
-                .and_then(|data| <[u8; 4]>::try_from(&data[0..4]).ok())
-                .map(u32::from_le_bytes)
-        } else {
-            None
-        };
-        self.count_staging.unmap();
+        if !self.count_map_requested {
+            self.count_map_requested = true;
+            self.count_ready.store(false, Ordering::Release);
+            self.count_ok.store(false, Ordering::Release);
+            let ready = Arc::clone(&self.count_ready);
+            let ok = Arc::clone(&self.count_ok);
+            self.count_staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    ok.store(result.is_ok(), Ordering::Release);
+                    ready.store(true, Ordering::Release);
+                });
+        }
+        if !self.count_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.count_ready.store(false, Ordering::Release);
+        self.count_map_requested = false;
         self.count_pending = false;
+        if !self.count_ok.load(Ordering::Acquire) {
+            log::warn!("vg dag count readback failed; keeping previous count");
+            return None;
+        }
+        let slice = self.count_staging.slice(..);
+        let count = slice.get_mapped_range().ok().and_then(|data| {
+            <[u8; 4]>::try_from(&data[0..4])
+                .ok()
+                .map(u32::from_le_bytes)
+        });
+        drop(slice);
+        self.count_staging.unmap();
         count
+    }
+
+    /// Whether this device supports counted indirect draws (`MULTI_DRAW_INDIRECT_COUNT`).
+    pub fn multi_draw_count(&self) -> bool {
+        self.multi_draw_count
     }
 
     /// Writes the per-frame uniforms, the instance array and the queue seeds.
@@ -693,7 +738,7 @@ impl DagTraversal {
         // Queue A holds the seeds; the other counters start at 0 for this frame.
         let counters: [u32; COUNTER_COUNT as usize] = [seeds.len() as u32, 0, 0, 0, 0];
         queue.write_buffer(&self.counters, 0, bytemuck::cast_slice(&counters));
-        queue.write_buffer(&self.cull_params, 0, bytemuck::bytes_of(cull));
+        queue.write_buffer(&self.cull_params[0], 0, bytemuck::bytes_of(cull));
 
         let pass = |src: u32, dst: u32| DagPassParams {
             pixels_per_unit: frame.pixels_per_unit,
@@ -713,7 +758,15 @@ impl DagTraversal {
         queue.write_buffer(&self.prepare_params, 0, bytemuck::bytes_of(&prepare));
     }
 
-    fn copy_command_count(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// Copies the draw count into the staging buffer for the next poll.
+    /// Returns `false` (and copies nothing) while a previous mapping is still
+    /// in flight — submitting a copy into a mapped staging buffer is a
+    /// validation error, and the non-blocking poll (R2) no longer guarantees
+    /// the map finished before this frame's recording.
+    fn copy_command_count(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if self.count_map_requested {
+            return false;
+        }
         encoder.copy_buffer_to_buffer(
             &self.counters,
             (COUNTER_CMD * 4) as u64,
@@ -721,6 +774,7 @@ impl DagTraversal {
             0,
             4,
         );
+        true
     }
 
     fn copy_page_requests(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -830,11 +884,12 @@ impl DagTraversal {
     }
 
     /// Bind group of the pass that reads queue `src` (0 = A, 1 = B) and writes the other one.
-    /// The phase-2 retest uses the group with `src = 0`; it reads only the reject list.
+    /// The phase-2 retest uses the group with `src = 0` and cull slot 1; it reads only the reject list.
     fn traverse_bind_group(
         &self,
         device: &wgpu::Device,
         src: usize,
+        cull_slot: usize,
         hiz: (&wgpu::TextureView, &wgpu::Sampler),
         commands: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
@@ -849,7 +904,7 @@ impl DagTraversal {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.cull_params.as_entire_binding(),
+                    resource: self.cull_params[cull_slot].as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
