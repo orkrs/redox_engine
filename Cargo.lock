@@ -4484,6 +4484,7 @@ dependencies = [
 name = "redox_cook"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "gltf",
  "image",
  "ktx2",

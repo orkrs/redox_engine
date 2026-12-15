@@ -14,6 +14,11 @@ workspace = true
 [features]
 # `bake-ibl`: GPU convolution of an HDR sky into KTX2 maps.
 bake = ["dep:wgpu", "dep:pollster"]
+# `bake-fbx`: FBX import through the vendored ufbx loader (C, via cc; build.rs in this crate).
+fbx = []
+
+[build-dependencies]
+cc = "1.11"
 
 [dependencies]
 redox_editor_assets = { path = "../redox_editor_assets" }

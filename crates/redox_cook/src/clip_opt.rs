@@ -132,16 +132,28 @@ pub fn bake_clips(
     if models.is_empty() {
         return Err(format!("no skinned models in {}", input.display()));
     }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("model")
         .to_string();
+    bake_models(&models, out_dir, &stem, options)
+}
+
+/// Decimates and writes every clip of `models` as `<stem>.<clip>.rclip` under `out_dir`
+/// (shared by `bake-clips` for glTF and `bake-fbx` for FBX).
+pub fn bake_models(
+    models: &[redox_anim::SkinnedModel],
+    out_dir: &Path,
+    stem: &str,
+    options: &ClipOptions,
+) -> Result<Vec<ClipOptReport>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let stem = stem.to_string();
 
     let mut reports = Vec::new();
-    for model in &models {
+    for model in models {
         for clip in &model.clips {
             let outcome = decimate_clip(&model.skeleton, clip, options);
             let (encoded, _stats) = encode_clip(

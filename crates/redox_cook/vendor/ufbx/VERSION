@@ -1,0 +1,7 @@
+ufbx upstream: https://github.com/ufbx/ufbx
+commit: 29903ab594e6c569e41ec1bf683aff23a5356116 (2026-12-13)
+license: MIT OR Unlicense (see LICENSE)
+ufbx.c   sha256 fec0fc4fc19b5448bda73107a55ad3a64f84a05db87137f00d1cb06e77216f97
+ufbx.h   sha256 8143498efaf5d79b78366e1c5017cf6a43302b0d3f80837d051530571ba9ce65
+shim.c / shim.h: project-owned flattening shim (not upstream).
+Build defines UFBX_REAL_IS_FLOAT=1 so ufbx_real is f32 end to end.

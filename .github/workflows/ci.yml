@@ -81,6 +81,10 @@ jobs:
           tar -xjf /tmp/ktx.tar.bz2 -C /tmp
           REDOX_KTX_BIN=/tmp/KTX-Software-4.4.2-Linux-x86_64/bin/ktx cargo run -p redox_cook -- texture /tmp/tiny16.ktx2 crates/redox_cook/tests/data/tiny16.png --via-ktx
           cargo run -p redox_cook -- texture-info /tmp/tiny16.ktx2 | grep -q "supercompression Zstandard"
+      - name: bake-fbx gate (F9-05)
+        run: |
+          cargo run -p redox_cook --features fbx -- bake-fbx crates/redox_cook/tests/data/cube_anim.fbx /tmp/fbx_out
+          test -f /tmp/fbx_out/cube_anim.rvg && ls /tmp/fbx_out/*.rclip >/dev/null
 
   # EDT-C4 step 2 — headless editor path (validate → import → cook).
   # Gated: `redox_cook validate`, `import`, and `cook` land with EDT-B8 / EDT-C1.

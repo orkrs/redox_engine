@@ -36,10 +36,9 @@
 
 mod audio_check;
 mod audit;
-mod external;
 #[cfg(feature = "bake")]
 mod bake;
-mod clip_opt;
+mod external;
 mod hlod_bake;
 mod lightmap;
 mod nav;
@@ -53,9 +52,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use redox_asset::{AssetRegistry, PakCompression, PakReader, PakWriter};
+use redox_cook::clip_opt;
 
 const USAGE: &str = "usage:\n  redox_cook scan <assets-dir>\n  redox_cook pack <assets-dir> <out.pak> [--compress|--codec stored|lz4|zstd] [--zstd-level N] [--incremental] [--textures]\n  redox_cook validate <project-root> [--json <out>]\n  redox_cook import <project-root> [--path <file>]\n  redox_cook cook <project-root> [--profile <name>] [--json]\n  redox_cook texture <out.ktx2> <images...> [--etc1s] [--linear] [--no-mips] [--no-zstd] [--array|--cube]\n  redox_cook list <file.pak>\n  redox_cook verify <file.pak>\n  redox_cook texture-info <file.ktx2>\n  redox_cook shader-check <files.spv...>\n  redox_cook bake-ibl <sky.hdr> <out-dir>\n  redox_cook bake-hlod <world.bin> <out-dir> [--triangles 2000] [--kinds actor_kinds.ron]
-  redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]\n  redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]";
+  redox_cook bake-navmesh <in.glb> <out.nav> [--tile 16] [--radius 0.4] [--height 1.8] [--step 0.4] [--slope 45]\n  redox_cook audio-check <assets-dir> [--cues cues.ron] [--target-lufs -16] [--target-lufs-sfx -18] [--tolerance 3] [--json]\n  redox_cook bake-clips <in.glb> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json]\n  redox_cook bake-fbx <in.fbx> <out-dir> [--tol-mm 1.0] [--quat-bits 12] [--tol bone=mm] [--json] (feature fbx)";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq)]
@@ -103,6 +103,11 @@ enum Command {
         options: hlod_bake::RvgOptions,
     },
     BakeClips {
+        input: PathBuf,
+        out: PathBuf,
+        options: clip_opt::ClipOptions,
+    },
+    BakeFbx {
         input: PathBuf,
         out: PathBuf,
         options: clip_opt::ClipOptions,
@@ -226,6 +231,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             out: out.into(),
             options: clip_opt::parse_options(flags)?,
         }),
+        ["bake-fbx", input, out, flags @ ..] => Ok(Command::BakeFbx {
+            input: input.into(),
+            out: out.into(),
+            options: clip_opt::parse_options(flags)?,
+        }),
         ["bake-navmesh", args @ ..] => nav::parse_bake_navmesh(args).map(Command::BakeNavmesh),
         ["audio-check", args @ ..] => audio_check::parse_audio_check(args).map(Command::AudioCheck),
         ["validate", args @ ..] => project_validate::parse_validate(args).map(Command::Validate),
@@ -247,6 +257,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "bake-sdf",
                 "bake-rvg",
                 "bake-clips",
+                "bake-fbx",
                 "bake-navmesh",
                 "audio-check",
                 "audit",
@@ -417,6 +428,24 @@ fn run(command: Command) -> Result<u8, String> {
             }
             Ok(0)
         }
+        Command::BakeFbx {
+            input,
+            out,
+            options,
+        } => {
+            #[cfg(not(feature = "fbx"))]
+            {
+                let _ = (&input, &out, &options);
+                Err(
+                    "redox_cook was built without the `fbx` feature (rebuild with --features fbx)"
+                        .into(),
+                )
+            }
+            #[cfg(feature = "fbx")]
+            {
+                run_bake_fbx(&input, &out, &options)
+            }
+        }
         Command::BakeNavmesh(job) => {
             nav::run(&job)?;
             Ok(0)
@@ -565,6 +594,77 @@ fn add_cooked(writer: &mut PakWriter, dir: &Path, textures: bool) -> Result<(), 
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(feature = "fbx")]
+fn run_bake_fbx(input: &Path, out: &Path, options: &clip_opt::ClipOptions) -> Result<u8, String> {
+    let models = redox_cook::fbx::load_fbx(input)?;
+    let Some(model) = models.first() else {
+        return Err(format!("no skinned models in {}", input.display()));
+    };
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let reports = clip_opt::bake_models(&models, out, &stem, options)?;
+    // Static bind-pose geometry egress for inspection/preview as <stem>.rvg. There is no
+    // whole-model serializer yet: skinning itself lives in the .rclip-bound skeleton.
+    let vertices: Vec<redox_render::mesh::Vertex> = model
+        .geometry
+        .positions
+        .iter()
+        .zip(&model.geometry.normals)
+        .zip(&model.geometry.uvs)
+        .zip(&model.geometry.tangents)
+        .map(
+            |(((position, normal), uv), tangent)| redox_render::mesh::Vertex {
+                position: *position,
+                normal: *normal,
+                uv: *uv,
+                uv2: [0.0, 0.0],
+                tangent: *tangent,
+            },
+        )
+        .collect();
+    let mesh = redox_render::mesh::Mesh::new(vertices, model.geometry.indices.clone());
+    let bytes = redox_render::virtual_geometry::rvg::build_rvg_bytes(
+        &mesh,
+        &redox_render::virtual_geometry::DagParams::default(),
+        0,
+        256 * 1024,
+    )
+    .map_err(|e| format!("{}: {e}", input.display()))?;
+    let rvg_path = out.join(format!("{stem}.rvg"));
+    std::fs::write(&rvg_path, &bytes)
+        .map_err(|e| format!("cannot write {}: {e}", rvg_path.display()))?;
+
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).map_err(|e| format!("report json: {e}"))?
+        );
+    } else {
+        for report in &reports {
+            println!(
+                "{}: {} -> {} keys, {} -> {} bytes, max err {:.3} mm, px@2m {:.2}",
+                report.clip,
+                report.input_keys,
+                report.output_keys,
+                report.input_bytes_est,
+                report.output_bytes,
+                report.max_world_error_m * 1000.0,
+                report.px_error_at_2m_1080p60
+            );
+        }
+        println!(
+            "wrote {} .rclip file(s) and {} to {}",
+            reports.len(),
+            rvg_path.display(),
+            out.display()
+        );
+    }
+    Ok(0)
 }
 
 fn main() -> ExitCode {
