@@ -1,4 +1,8 @@
 //! `texture`: encode images to KTX2 (UASTC or ETC1S with mips), and the `pack --textures` step.
+//!
+//! `--via-ktx` (F9-06) encodes through the external KTX-Software `ktx` tool instead of the
+//! in-tree Basis encoder (pinned v4.4.2, resolved by `crate::external`); the output is
+//! validated with our own KTX2 loader before it is kept. `pack --textures` stays in-tree.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +23,8 @@ pub struct TextureJob {
     pub no_mips: bool,
     /// Skip Zstandard on UASTC.
     pub no_zstd: bool,
+    /// Encode through the external `ktx` tool (v4.x) instead of the in-tree encoder.
+    pub via_ktx: bool,
     /// Shape of several inputs.
     pub shape: Shape,
 }
@@ -44,6 +50,7 @@ pub fn parse_texture(args: &[&str]) -> Result<TextureJob, String> {
         linear: false,
         no_mips: false,
         no_zstd: false,
+        via_ktx: false,
         shape: Shape::Flat,
     };
     for arg in rest {
@@ -53,6 +60,7 @@ pub fn parse_texture(args: &[&str]) -> Result<TextureJob, String> {
             "--linear" => job.linear = true,
             "--no-mips" => job.no_mips = true,
             "--no-zstd" => job.no_zstd = true,
+            "--via-ktx" => job.via_ktx = true,
             "--array" => job.shape = Shape::Array,
             "--cube" => job.shape = Shape::Cube,
             flag if flag.starts_with("--") => return Err(format!("unknown option: {flag}")),
@@ -92,6 +100,9 @@ fn read_image(path: &Path) -> Result<image::DynamicImage, String> {
 
 /// Runs a `texture` job; returns the size of the written file.
 pub fn run_texture(job: &TextureJob) -> Result<usize, String> {
+    if job.via_ktx {
+        return run_texture_via_ktx(job);
+    }
     let images = job
         .inputs
         .iter()
@@ -99,6 +110,75 @@ pub fn run_texture(job: &TextureJob) -> Result<usize, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let bytes = encode_ktx2(&images, options(job)).map_err(|e| e.to_string())?;
     std::fs::write(&job.out, &bytes).map_err(|e| format!("{}: {e}", job.out.display()))?;
+    Ok(bytes.len())
+}
+
+/// Zstandard level used on the external path (the in-tree encoder's UASTC default class).
+const KTX_ZSTD_LEVEL: &str = "19";
+
+/// Argument vector for `ktx create` implementing `job` (pure; verified against the pinned
+/// KTX-Software v4.4.2 `--help`). Inputs come last-but-one, the output file is last.
+pub fn ktx_create_args(job: &TextureJob) -> Vec<String> {
+    let mut args = vec!["create".to_owned()];
+    args.push("--format".into());
+    args.push(
+        if job.linear {
+            "R8G8B8A8_UNORM"
+        } else {
+            "R8G8B8A8_SRGB"
+        }
+        .into(),
+    );
+    args.push("--encode".into());
+    args.push(if job.etc1s { "basis-lz" } else { "uastc" }.into());
+    if job.shape == Shape::Cube {
+        args.push("--cubemap".into());
+    } else if job.shape == Shape::Array {
+        args.push("--layers".into());
+        args.push(job.inputs.len().to_string());
+    }
+    if !job.no_mips {
+        args.push("--generate-mipmap".into());
+    }
+    // ktx refuses --zstd with BasisLZ; ETC1S supercompression is internal to Basis.
+    if !job.no_zstd && !job.etc1s {
+        args.push("--zstd".into());
+        args.push(KTX_ZSTD_LEVEL.into());
+    }
+    args.push("--testrun".into());
+    args.extend(job.inputs.iter().map(|p| p.to_string_lossy().into_owned()));
+    args.push(job.out.to_string_lossy().into_owned());
+    args
+}
+
+/// Encodes through the pinned external `ktx` tool and validates the result with our own
+/// KTX2 loader before keeping it; a failed validation deletes the output.
+fn run_texture_via_ktx(job: &TextureJob) -> Result<usize, String> {
+    use redox_asset::{AssetLoader, Ktx2Loader};
+
+    for input in &job.inputs {
+        read_image(input)?;
+    }
+    let tool = crate::external::check_tool(&crate::external::KTX)?;
+    let args = ktx_create_args(job);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = crate::external::run_tool(&tool, &refs)?;
+    if !output.status.success() {
+        return Err(format!(
+            "ktx create failed ({}): {}",
+            output.status,
+            crate::external::output_text(&output).trim()
+        ));
+    }
+    let bytes =
+        std::fs::read(&job.out).map_err(|e| format!("cannot read {}: {e}", job.out.display()))?;
+    if let Err(e) = Ktx2Loader::default().load(&bytes) {
+        let _ = std::fs::remove_file(&job.out);
+        return Err(format!(
+            "ktx output {} does not load in redox: {e}",
+            job.out.display()
+        ));
+    }
     Ok(bytes.len())
 }
 
@@ -167,6 +247,39 @@ mod tests {
     }
 
     #[test]
+    fn ktx_create_args_map_the_job() {
+        let flat = parse_texture(&["o.ktx2", "a.png", "--via-ktx"]).unwrap();
+        assert!(flat.via_ktx);
+        assert_eq!(
+            ktx_create_args(&flat),
+            [
+                "create",
+                "--format",
+                "R8G8B8A8_SRGB",
+                "--encode",
+                "uastc",
+                "--generate-mipmap",
+                "--zstd",
+                "19",
+                "--testrun",
+                "a.png",
+                "o.ktx2"
+            ]
+        );
+
+        let etc1s =
+            parse_texture(&["o.ktx2", "a.png", "--etc1s", "--linear", "--no-mips"]).unwrap();
+        let args = ktx_create_args(&etc1s);
+        assert!(args.contains(&"basis-lz".to_owned()));
+        assert!(args.contains(&"R8G8B8A8_UNORM".to_owned()));
+        assert!(
+            !args.iter().any(|a| a == "--zstd"),
+            "no zstd with basis-lz: {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--generate-mipmap"));
+    }
+
+    #[test]
     fn a_texture_job_writes_a_loadable_file() {
         use redox_asset::{AssetLoader, Ktx2Loader};
 
@@ -186,6 +299,7 @@ mod tests {
             linear: false,
             no_mips: false,
             no_zstd: false,
+            via_ktx: false,
             shape: Shape::Flat,
         };
         let size = run_texture(&job).unwrap();

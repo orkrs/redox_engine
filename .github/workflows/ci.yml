@@ -74,6 +74,13 @@ jobs:
         env:
           # apt spirv-tools lags the pinned v2026.4; the gate itself still runs fully.
           REDOX_EXTERNAL_TOOLS_UNPINNED: "1"
+      - name: ktx tool encode (F9-06)
+        run: |
+          curl -sL -o /tmp/ktx.tar.bz2 https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Linux-x86_64.tar.bz2
+          echo "c6b08c817f8c8dd299deccae4f2fbb8d55e9acd2  /tmp/ktx.tar.bz2" | sha1sum -c -
+          tar -xjf /tmp/ktx.tar.bz2 -C /tmp
+          REDOX_KTX_BIN=/tmp/KTX-Software-4.4.2-Linux-x86_64/bin/ktx cargo run -p redox_cook -- texture /tmp/tiny16.ktx2 crates/redox_cook/tests/data/tiny16.png --via-ktx
+          cargo run -p redox_cook -- texture-info /tmp/tiny16.ktx2 | grep -q "supercompression Zstandard"
 
   # EDT-C4 step 2 — headless editor path (validate → import → cook).
   # Gated: `redox_cook validate`, `import`, and `cook` land with EDT-B8 / EDT-C1.

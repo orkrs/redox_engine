@@ -32,6 +32,15 @@ pub const SPIRV_OPT: ToolSpec = ToolSpec {
     pinned_version: "v2026.4",
 };
 
+/// KTX-Software `ktx` v4.4.2 (Linux x86_64 tarball SHA1
+/// `c6b08c817f8c8dd299deccae4f2fbb8d55e9acd2`; the CLI is used as an external tool only,
+/// libktx is never linked).
+pub const KTX: ToolSpec = ToolSpec {
+    env_var: "REDOX_KTX_BIN",
+    name: "ktx",
+    pinned_version: "v4.4.2",
+};
+
 /// Resolves the binary path for `spec`: the env override when set and non-empty, else the
 /// program name (resolved through `PATH` by the OS at spawn time).
 pub fn resolve_tool(spec: &ToolSpec) -> PathBuf {

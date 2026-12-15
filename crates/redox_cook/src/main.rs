@@ -36,6 +36,7 @@
 
 mod audio_check;
 mod audit;
+mod external;
 #[cfg(feature = "bake")]
 mod bake;
 mod clip_opt;
