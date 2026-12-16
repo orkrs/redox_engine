@@ -274,6 +274,18 @@ pub trait Reflect: Send + Sync + 'static {
 }
 
 type InsertFn = fn(&mut World, Entity, &ReflectValue) -> Result<(), ReflectError>;
+
+/// A validated, owned component waiting to be added to an entity.
+pub struct PreparedComponent(Box<dyn FnOnce(&mut World, Entity) + Send + Sync>);
+
+impl PreparedComponent {
+    /// Inserts the validated component without decoding it again.
+    pub fn insert_into(self, world: &mut World, entity: Entity) {
+        (self.0)(world, entity);
+    }
+}
+
+type PrepareFn = fn(&ReflectValue) -> Result<PreparedComponent, ReflectError>;
 type ApplyFn = fn(&mut World, Entity, &ReflectValue) -> Result<(), ReflectError>;
 type ReadFn = fn(&World, Entity) -> Option<ReflectValue>;
 type HasFn = fn(&World, Entity) -> bool;
@@ -288,6 +300,7 @@ struct Registration {
     #[allow(dead_code)]
     type_id: TypeId,
     insert: InsertFn,
+    prepare: PrepareFn,
     /// Writes the fields present in a partial value into an existing component.
     apply_existing: ApplyFn,
     read: ReadFn,
@@ -319,6 +332,7 @@ impl TypeRegistry {
             type_name: T::type_name(),
             type_id: TypeId::of::<T>(),
             insert: insert_typed::<T>,
+            prepare: prepare_typed::<T>,
             apply_existing: apply_existing_typed::<T>,
             read: read_typed::<T>,
             has: has_typed::<T>,
@@ -452,6 +466,21 @@ impl TypeRegistry {
         (reg.insert)(world, entity, value)
     }
 
+    /// Decodes a registered component without touching a world.
+    pub fn prepare_component(
+        &self,
+        value: &ReflectValue,
+    ) -> Result<PreparedComponent, ReflectError> {
+        let ReflectValue::Struct { type_name, .. } = value else {
+            return Err(ReflectError::msg("expected struct ReflectValue"));
+        };
+        let reg = self
+            .by_name
+            .get(type_name.as_str())
+            .ok_or_else(|| ReflectError::msg(format!("unregistered type {type_name}")))?;
+        (reg.prepare)(value)
+    }
+
     /// Removes the entity's component of the given registered type; returns whether one was removed.
     /// An unregistered type name removes nothing and returns `false`.
     pub fn remove_component(&self, world: &mut World, entity: Entity, type_name: &str) -> bool {
@@ -544,6 +573,16 @@ fn insert_typed<T: Reflect + Default>(
     c.apply(value)?;
     world.add_component(entity, c);
     Ok(())
+}
+
+fn prepare_typed<T: Reflect + Default>(
+    value: &ReflectValue,
+) -> Result<PreparedComponent, ReflectError> {
+    let mut component = T::default();
+    component.apply(value)?;
+    Ok(PreparedComponent(Box::new(move |world, entity| {
+        world.add_component(entity, component);
+    })))
 }
 
 fn apply_existing_typed<T: Reflect>(

@@ -67,6 +67,8 @@ pub struct ResolvedViewportMesh {
     pub material_slot: usize,
     pub local_bounds: Aabb,
     pub source_path: PathBuf,
+    /// Content key for a pre-baked opaque cluster DAG.
+    pub vg_dag_key: Option<u64>,
     /// CPU mesh (for wireframe overlays).
     pub cpu_mesh: Mesh,
 }
@@ -173,12 +175,21 @@ fn load_and_upload(renderer: &mut Renderer, path: &Path) -> Result<ResolvedViewp
     let mesh_slot = renderer.upload_mesh(&mesh);
     let mat_index = mesh_data.material.unwrap_or(0);
     let material_slot = material_from_gltf(renderer, &scene, mat_index);
+    let eligible = scene
+        .materials
+        .get(mat_index)
+        .is_none_or(|m| m.alpha_mode == redox_asset::GltfAlphaMode::Opaque && !m.double_sided);
+    let vg_dag_key = eligible.then(|| {
+        use redox_render::virtual_geometry::{DagParams, cache};
+        cache::dag_cache_key(&mesh, &DagParams::default(), 0)
+    });
     Ok(ResolvedViewportMesh {
         mesh_slot,
         material_slot,
         local_bounds: mesh.aabb,
         source_path: path.to_path_buf(),
         cpu_mesh: mesh,
+        vg_dag_key,
     })
 }
 

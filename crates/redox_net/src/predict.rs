@@ -48,35 +48,34 @@ impl<S, I> PredictionBuffer<S, I> {
     /// Reconciles the server's authoritative state after input `tick`.
     ///
     /// Returns:
-    /// - `None` when the tick is unknown (already dropped, or never sent) — buffer
-    ///   unchanged — or when the predicted state matches (`eq`): history up to and
-    ///   including `tick` is dropped either way in the match case.
-    /// - `Some(inputs)` on mismatch: history up to `tick` is dropped and the inputs
-    ///   after it are returned for replay from `server_state`.
+    /// - `None` for an unknown tick (history unchanged), or when the predicted
+    ///   state matches (only the acknowledged prefix is dropped).
+    /// - `Some(inputs)` on mismatch: the old history is removed and the remaining
+    ///   inputs are returned in order. The caller must replay them from
+    ///   `server_state` and record their corrected states with [`Self::push`].
     pub fn reconcile(
         &mut self,
         tick: u64,
         server_state: &S,
         eq: impl Fn(&S, &S) -> bool,
-    ) -> Option<Vec<(u64, I)>>
-    where
-        I: Clone,
-    {
-        // `position` in the closure must not be named `pos` shadowing logic below;
-        // find the entry by tick first.
+    ) -> Option<Vec<(u64, I)>> {
         let found = self
             .entries
             .iter()
             .position(|(entry_tick, _, _)| *entry_tick == tick)?;
         let matches = eq(&self.entries[found].2, server_state);
-        let replay: Vec<(u64, I)> = self
-            .entries
-            .iter()
-            .skip(found + 1)
-            .map(|(entry_tick, input, _)| (*entry_tick, input.clone()))
-            .collect();
         self.entries.drain(..=found);
-        if matches { None } else { Some(replay) }
+        if matches {
+            return None;
+        }
+        // Move inputs out of the ring: the old states must not coexist with
+        // the corrected states the caller will record for the same ticks.
+        Some(
+            self.entries
+                .drain(..)
+                .map(|(tick, input, _)| (tick, input))
+                .collect(),
+        )
     }
 }
 
@@ -132,7 +131,7 @@ mod tests {
         let mut buffer = buffer_with(10);
         let replay = buffer.reconcile(6, &999, |a, b| a == b).unwrap();
         assert_eq!(replay, vec![(7, 7), (8, 8), (9, 9), (10, 10)]);
-        assert_eq!(buffer.unacked(), 4);
+        assert_eq!(buffer.unacked(), 0);
     }
 
     #[test]
@@ -167,27 +166,26 @@ mod tests {
     }
 
     #[test]
-    fn replaying_inputs_from_the_server_state_reproduces_the_prediction_without_error() {
-        // Toy model: state += input each tick. Replaying the tail from a matching
-        // server state must land exactly on the predicted state.
-        let mut buffer = PredictionBuffer::new(128);
-        let mut state = 0i64;
-        for tick in 1..=10u64 {
-            state += tick as i64;
-            buffer.push(tick, tick as i64, state);
+    fn consecutive_acks_compare_with_corrected_states_and_keep_unique_inputs() {
+        let mut buffer = PredictionBuffer::new(8);
+        buffer.push(1, 3, 3);
+        buffer.push(2, 5, 8);
+        buffer.push(3, 7, 15);
+        let mut corrected = 4;
+        let replay = buffer
+            .reconcile(1, &corrected, |a, b| a == b)
+            .expect("first ack disagrees with prediction");
+        for (tick, input) in replay {
+            corrected += input;
+            buffer.push(tick, input, corrected);
         }
-        let server_state = *buffer.state_at(6).unwrap();
-        let replay = buffer.reconcile(6, &server_state, |a, b| a == b);
-        assert!(replay.is_none() || replay == Some(vec![]));
-        // A mismatch at tick 6 replays 7..=10 back to the same endpoint.
-        let mut buffer = buffer_with(10);
-        let mut replayed = 60i64; // sum 1..=6, but server says something else below
-        let tail = buffer.reconcile(6, &999, |a, b| a == b).unwrap();
-        for (_, input) in tail {
-            replayed += input;
-        }
-        // Server state replaces the first 6 ticks; replaying the tail from it lands
-        // on server_state + (7+8+9+10) by construction of the toy model.
-        assert_eq!(replayed, 60 - 60 + 999 - 999 + 94);
+        assert_eq!(buffer.state_at(2), Some(&9));
+        assert_eq!(buffer.state_at(3), Some(&16));
+        assert_eq!(buffer.recent_inputs(8), vec![(2, 5), (3, 7)]);
+
+        assert!(buffer.reconcile(2, &9, |a, b| a == b).is_none());
+        assert_eq!(buffer.recent_inputs(8), vec![(3, 7)]);
+        assert!(buffer.reconcile(3, &16, |a, b| a == b).is_none());
+        assert_eq!(buffer.unacked(), 0);
     }
 }

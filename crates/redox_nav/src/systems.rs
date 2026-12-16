@@ -1,6 +1,8 @@
 //! Per-frame systems: answering path requests, walking agents along their paths, and local
 //! avoidance with movement.
 
+use std::collections::HashMap;
+
 use redox_ecs::{Entity, Events, Inactive, World};
 use redox_math::{Transform, Vec3};
 use redox_physics::CharacterController;
@@ -217,7 +219,8 @@ pub(crate) struct NavSystemScratch {
     pub(crate) reached: Vec<Entity>,
     pub(crate) failed: Vec<Entity>,
     pub(crate) new_agents: Vec<(Entity, NavAgent, Vec3)>,
-    pub(crate) orphans: Vec<(Entity, NavHandle)>,
+    // Only agents created by the ECS system are owned by it.
+    ecs_agents: HashMap<Entity, NavAgentId>,
     pub(crate) plan: Vec<Move>,
 }
 
@@ -237,8 +240,13 @@ pub fn nav_avoid_system(world: &mut World, dt: f32) {
     // Scratch is taken out for the call so backend methods can borrow the
     // world freely; capacities go back in before reinsertion (F12-06).
     let mut scratch = std::mem::take(&mut nav.scratch);
-    add_missing_agents(world, &mut nav, &mut scratch.new_agents);
-    remove_orphan_agents(world, &mut nav, &mut scratch.orphans);
+    remove_orphan_agents(world, &mut nav, &mut scratch.ecs_agents);
+    add_missing_agents(
+        world,
+        &mut nav,
+        &mut scratch.new_agents,
+        &mut scratch.ecs_agents,
+    );
     avoidance_entries(world, &mut scratch.entries);
     for (entity, id, _) in &scratch.entries {
         let goal = world
@@ -288,6 +296,7 @@ fn add_missing_agents(
     world: &mut World,
     nav: &mut NavWorld,
     new_agents: &mut Vec<(Entity, NavAgent, Vec3)>,
+    ecs_agents: &mut HashMap<Entity, NavAgentId>,
 ) {
     new_agents.clear();
     new_agents.extend(
@@ -304,30 +313,40 @@ fn add_missing_agents(
             agent.speed,
             AvoidanceParams::default(),
         ) {
-            Ok(id) => world.add_component(entity, NavHandle(id)),
+            Ok(id) => {
+                world.add_component(entity, NavHandle(id));
+                ecs_agents.insert(entity, id);
+            }
             Err(error) => log::warn!("agent {entity:?} is not in avoidance: {error}"),
         }
     }
 }
 
-/// Removes the avoidance agent of every entity whose [`NavAgent`] was removed.
+/// Retires system-owned agents no longer represented by a complete ECS entity.
 fn remove_orphan_agents(
     world: &mut World,
     nav: &mut NavWorld,
-    orphans: &mut Vec<(Entity, NavHandle)>,
+    ecs_agents: &mut HashMap<Entity, NavAgentId>,
 ) {
-    orphans.clear();
-    orphans.extend(
-        world
-            .query::<(Entity, &NavHandle)>()
-            .iter(world)
-            .filter(|(entity, _)| world.get_component::<NavAgent>(*entity).is_none())
-            .map(|(entity, handle)| (entity, *handle)),
-    );
-    for (entity, handle) in orphans.drain(..) {
-        nav.remove_agent(handle.0);
-        world.remove_component::<NavHandle>(entity);
-    }
+    ecs_agents.retain(|&entity, &mut id| {
+        let handle = world.get_component::<NavHandle>(entity).copied();
+        let same_handle = handle == Some(NavHandle(id));
+        if same_handle
+            && world.get_component::<NavAgent>(entity).is_some()
+            && world.get_component::<Transform>(entity).is_some()
+            && nav.agent_status(id).is_some()
+        {
+            return true;
+        }
+
+        nav.remove_agent(id);
+        if same_handle {
+            world.remove_component::<NavHandle>(entity);
+        }
+        // A replacement handle (if manually supplied) will be updated below.
+        world.remove_component::<NavDesiredVelocity>(entity);
+        false
+    });
 }
 
 /// Entity, avoidance id and (position, velocity) of every agent with a handle.

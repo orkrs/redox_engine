@@ -29,14 +29,25 @@ pub enum ValidateProjectError {
 ///
 /// This is the public entry point for `redox_cook validate` (EDT-B8).
 pub fn validate_project(root: impl AsRef<Path>) -> Result<ValidationReport, ValidateProjectError> {
-    let root = root.as_ref();
-    let project = ProjectContext::open(root)?;
-    let assets_rel = project.manifest().assets_root.clone();
-    let assets_root = root.join(&assets_rel);
-    let (mut asset_registry, _) = AssetRegistry::scan(&assets_root)?;
+    let project = ProjectContext::open_read_only(root)?;
+    let assets_root = project.root().join(&project.manifest().assets_root);
+    let (mut asset_registry, _) = AssetRegistry::scan_read_only(&assets_root)?;
     let mut reference_index = ReferenceIndex::default();
     let _ = reference_index.rebuild(&mut asset_registry);
+    validate_project_with_registry(&project, &asset_registry, &reference_index)
+}
 
+/// Validates the scenes using an already opened project and asset scan.
+///
+/// This lets callers combine project-wide diagnostics with scene rules without
+/// rescanning the asset tree or relying on editor repair operations.
+pub fn validate_project_with_registry(
+    project: &ProjectContext,
+    asset_registry: &AssetRegistry,
+    reference_index: &ReferenceIndex,
+) -> Result<ValidationReport, ValidateProjectError> {
+    let root = project.root();
+    let assets_root = asset_registry.root();
     let mut registry = TypeRegistry::new();
     register_scene_components(&mut registry);
 
@@ -46,9 +57,9 @@ pub fn validate_project(root: impl AsRef<Path>) -> Result<ValidationReport, Vali
     let textures = super::rules::check_texture_mips(&super::rules::RuleContext {
         world: &World::new(),
         registry: &registry,
-        assets_root: Some(assets_root.as_path()),
-        asset_registry: Some(&asset_registry),
-        reference_index: Some(&reference_index),
+        assets_root: Some(assets_root),
+        asset_registry: Some(asset_registry),
+        reference_index: Some(reference_index),
         scene_path: None,
         settings: &settings,
         load_report: None,
@@ -66,14 +77,14 @@ pub fn validate_project(root: impl AsRef<Path>) -> Result<ValidationReport, Vali
         }
         let mut world = World::new();
         let (_, load_report) =
-            Level::open_with_assets(&scene_path, &registry, &mut world, Some(&assets_root))?;
+            Level::open_with_assets(&scene_path, &registry, &mut world, Some(assets_root))?;
         let level_report = validate_level(
             &world,
             &registry,
             ValidateLevelOptions {
-                assets_root: Some(&assets_root),
-                asset_registry: Some(&asset_registry),
-                reference_index: Some(&reference_index),
+                assets_root: Some(assets_root),
+                asset_registry: Some(asset_registry),
+                reference_index: Some(reference_index),
                 scene_path: Some(&rel),
                 settings,
                 load_report: Some(&load_report),

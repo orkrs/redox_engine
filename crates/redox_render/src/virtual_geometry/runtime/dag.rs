@@ -584,6 +584,10 @@ impl VGSystem {
         self.dag.indirect.count
     }
 
+    pub(super) fn has_counted_dag(&self) -> bool {
+        self.dag.traversal.multi_draw_count()
+    }
+
     /// Number of live DAG instances (the frame runs the traversal only when there are some).
     pub fn dag_instance_count(&self) -> usize {
         self.dag.instances.len()
@@ -682,7 +686,7 @@ impl VGSystem {
         vis: &'a crate::pass::vg_resolve::VgVisPass,
         frame_bg: &'a wgpu::BindGroup,
     ) {
-        if !self.config.dag_traverse {
+        if !self.config.dag_traverse || self.dag.instances.is_empty() {
             return;
         }
         let counted = if self.dag.traversal.multi_draw_count() {

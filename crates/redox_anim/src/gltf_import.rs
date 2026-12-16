@@ -446,9 +446,11 @@ fn hermite_weights(a: &CubicKey<Vec<f32>>, b: &CubicKey<Vec<f32>>, u: f32) -> Ve
         .collect()
 }
 
-/// Adaptive cubic densification: doubles the per-segment subdivision until
-/// the Hermite curve stays within `tolerance` of the linear chord at every
-/// interior sample (cap 64 subdivisions per segment). Deterministic.
+/// Adaptive cubic densification: test the quarter points and midpoint
+/// against each local chord, then split only where curvature requires it.
+/// Midpoint-only testing misses cubic segments with an inflection centred
+/// on the sampled interval. The error bound is sampled, not analytic;
+/// at most 64 intervals per authored segment.
 fn densify_cubic<T: Clone>(
     keys: &[CubicKey<T>],
     eval_cubic: &(dyn Fn(&CubicKey<T>, &CubicKey<T>, f32) -> T + '_),
@@ -456,35 +458,71 @@ fn densify_cubic<T: Clone>(
     deviation: &(dyn Fn(&T, &T) -> f32 + '_),
     tolerance: f32,
 ) -> Vec<(f32, T)> {
-    if keys.len() < 2 {
-        return keys.iter().map(|k| (k.time, k.value.clone())).collect();
+    fn append_segment<T: Clone>(
+        left: (f32, &T),
+        right: (f32, &T),
+        depth: u8,
+        sample: &impl Fn(f32) -> T,
+        within_tolerance: &impl Fn(&T, &T, &T, f32) -> bool,
+        append: &mut impl FnMut(f32, T),
+    ) {
+        let (u0, a) = left;
+        let (u1, b) = right;
+        const MAX_DEPTH: u8 = 6;
+        if depth == MAX_DEPTH {
+            append(u1, b.clone());
+            return;
+        }
+
+        let span = u1 - u0;
+        let mid_u = u0 + 0.5 * span;
+        let mid = sample(mid_u);
+        if within_tolerance(&mid, a, b, 0.5)
+            && within_tolerance(&sample(u0 + 0.25 * span), a, b, 0.25)
+            && within_tolerance(&sample(u0 + 0.75 * span), a, b, 0.75)
+        {
+            append(u1, b.clone());
+        } else {
+            append_segment(
+                left,
+                (mid_u, &mid),
+                depth + 1,
+                sample,
+                within_tolerance,
+                append,
+            );
+            append_segment(
+                (mid_u, &mid),
+                (u1, b),
+                depth + 1,
+                sample,
+                within_tolerance,
+                append,
+            );
+        }
     }
-    let mut out = vec![(keys[0].time, keys[0].value.clone())];
+
+    let Some(first) = keys.first() else {
+        return Vec::new();
+    };
+    let mut out = vec![(first.time, first.value.clone())];
     for pair in keys.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        // Start at 2 subdivisions so the midpoint deviation is always measured.
-        let mut n = 2usize;
-        loop {
-            let mut max_dev = 0.0f32;
-            for i in 1..n {
-                let u = i as f32 / n as f32;
-                let cubic = eval_cubic(a, b, u);
-                let linear = eval_linear(&a.value, &b.value, u);
-                max_dev = max_dev.max(deviation(&cubic, &linear));
-            }
-            if max_dev <= tolerance || n >= 64 {
-                for i in 1..=n {
-                    if i == n {
-                        out.push((b.time, b.value.clone()));
-                    } else {
-                        let u = i as f32 / n as f32;
-                        out.push((a.time + (b.time - a.time) * u, eval_cubic(a, b, u)));
-                    }
-                }
-                break;
-            }
-            n *= 2;
-        }
+        append_segment(
+            (0.0, &a.value),
+            (1.0, &b.value),
+            0,
+            &|u| eval_cubic(a, b, u),
+            &|cubic, start, end, u| deviation(cubic, &eval_linear(start, end, u)) <= tolerance,
+            &mut |u, value| {
+                let time = if u == 1.0 {
+                    b.time
+                } else {
+                    a.time + (b.time - a.time) * u
+                };
+                out.push((time, value));
+            },
+        );
     }
     out
 }
@@ -1106,6 +1144,56 @@ mod tests {
         assert!(
             (x - 1.0).abs() < 0.05,
             "hermite midpoint should be x=1.0 (linear would be 0.5), got {x}"
+        );
+    }
+
+    #[test]
+    fn cubic_translation_preserves_both_lobes_at_a_centred_inflection() {
+        let outputs = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // key 0: in, value, out
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // key 1: in, value, out
+        ];
+        let bytes = animated_glb(
+            NODES_PLAIN,
+            2,
+            2,
+            "CUBICSPLINE",
+            "translation",
+            &[0.0, 1.0],
+            &outputs,
+        );
+        let model = load_glb(&bytes).expect("cubic GLB loads").remove(0);
+        let clip = &model.clips[0];
+        for (t, expected) in [(0.25, 0.09375), (0.5, 0.0), (0.75, -0.09375)] {
+            let actual = clip.sample(&model.skeleton, t, false).bones[1]
+                .translation
+                .x;
+            assert!(
+                (actual - expected).abs() <= 1e-4,
+                "t={t}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn straight_cubic_channel_keeps_only_the_authored_keys() {
+        let keys = [
+            CubicKey {
+                time: 0.0,
+                value: Vec3::ZERO,
+                in_tangent: Vec3::ZERO,
+                out_tangent: Vec3::X,
+            },
+            CubicKey {
+                time: 1.0,
+                value: Vec3::X,
+                in_tangent: Vec3::X,
+                out_tangent: Vec3::ZERO,
+            },
+        ];
+        assert_eq!(
+            densify_vec3(&Channel::Cubic(keys.to_vec())),
+            vec![(0.0, Vec3::ZERO), (1.0, Vec3::X)]
         );
     }
 

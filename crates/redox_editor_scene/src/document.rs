@@ -5,13 +5,13 @@
 //! components are kept and written back, and every problem found while loading is reported
 //! instead of being dropped silently.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use redox_ecs::{Entity, Parent, World, set_parent};
 use redox_editor_core::editor_only::EditorOnly;
-use redox_reflect::{Reflect, ReflectValue, TypeRegistry};
+use redox_reflect::{PreparedComponent, Reflect, ReflectValue, TypeRegistry};
 use redox_scene::{AssetRefs, EntityGuid, ParentRef, write_atomic};
 
 use crate::format::{SCENE_FORMAT_VERSION, SceneEntity, SceneFile, migrate};
@@ -162,6 +162,7 @@ impl SceneDocument {
     /// Opens a scene file into `world` without checking asset references.
     ///
     /// Returns the document and the load report. The file is only read; nothing is written.
+    /// A returned error leaves `world` unchanged.
     pub fn open(
         path: impl AsRef<Path>,
         registry: &TypeRegistry,
@@ -183,7 +184,7 @@ impl SceneDocument {
 
     /// Like [`Self::open_with_assets`], but asset references are reconciled through `resolve`
     /// when it is given (GUID-first, path fallback, path hint refresh). References are never
-    /// cleared when an asset is missing.
+    /// cleared when an asset is missing. A returned error leaves `world` unchanged.
     pub fn open_with_resolver(
         path: impl AsRef<Path>,
         registry: &TypeRegistry,
@@ -347,29 +348,91 @@ struct Loader<'a> {
     unknown: HashMap<EntityGuid, Vec<ReflectValue>>,
 }
 
+enum PreparedValue {
+    Parent(EntityGuid),
+    Component {
+        decoded: PreparedComponent,
+        handle: Option<(&'static str, ReflectValue)>,
+    },
+    Unknown,
+}
+
+struct PreparedEntity {
+    guid: EntityGuid,
+    parent: Option<EntityGuid>,
+    components: Vec<PreparedValue>,
+}
+
 impl Loader<'_> {
-    /// Spawns every entity of `file`, then links the parents. Returns the report and the
-    /// unknown components per entity.
+    /// Validates and decodes the whole file before firing any ECS hooks or reserving IDs.
+    /// On success, inserts the decoded components and links parents in a second pass.
     fn run(
         mut self,
         file: &SceneFile,
         world: &mut World,
     ) -> Result<(LoadReport, HashMap<EntityGuid, Vec<ReflectValue>>), SceneError> {
-        let mut pending = Vec::new();
+        let mut prepared = Vec::with_capacity(file.entities.len());
+        let mut seen = HashSet::with_capacity(file.entities.len());
         for (position, entry) in file.entities.iter().enumerate() {
-            if let Some(link) = self.spawn_entity(entry, position, world)? {
-                pending.push(link);
+            let guid = self.guid_of_entry(entry, position);
+            if !seen.insert(guid) {
+                return Err(SceneError::Invalid {
+                    reason: format!("two entities share the guid {guid}"),
+                });
             }
+            let mut parent = None;
+            let mut components = Vec::new();
+            for value in entry.components.iter().chain(&entry.unknown_components) {
+                match self.prepare_value(value, guid)? {
+                    PreparedValue::Parent(found) => parent = Some(found),
+                    component @ PreparedValue::Component { .. } => components.push(component),
+                    PreparedValue::Unknown => {}
+                }
+            }
+            prepared.push(PreparedEntity {
+                guid,
+                parent,
+                components,
+            });
+        }
+
+        let mut pending = Vec::new();
+        let mut inserted = Vec::with_capacity(prepared.len());
+        for PreparedEntity {
+            guid,
+            parent,
+            components,
+        } in prepared
+        {
+            let entity = world.spawn(); // undo: init
+            world.add_component(entity, guid); // undo: init
+            self.index.insert(guid, entity);
+            for component in components {
+                if let PreparedValue::Component { decoded, handle } = component {
+                    decoded.insert_into(world, entity); // undo: init
+                    if let Some((type_name, value)) = handle {
+                        store_ref(world, entity, type_name, &value);
+                    }
+                }
+            }
+            if let Some(parent) = parent {
+                pending.push(PendingParent {
+                    entity,
+                    guid,
+                    parent,
+                });
+            }
+            inserted.push(entity);
         }
         for link in pending {
             self.link(link, world);
         }
-        self.sync_asset_refs(world);
+        self.sync_asset_refs(world, inserted);
         Ok((self.report, self.unknown))
     }
 
-    fn sync_asset_refs(&self, world: &mut World) {
-        for entity in world.all_entities().collect::<Vec<_>>() {
+    fn sync_asset_refs(&self, world: &mut World, entities: Vec<Entity>) {
+        for entity in entities {
             for type_name in HANDLE_TYPES {
                 let Some(value) = self.registry.read_component(world, entity, type_name) else {
                     continue;
@@ -379,51 +442,18 @@ impl Loader<'_> {
         }
     }
 
-    fn spawn_entity(
-        &mut self,
-        entry: &SceneEntity,
-        position: usize,
-        world: &mut World,
-    ) -> Result<Option<PendingParent>, SceneError> {
-        let guid = self.guid_of_entry(entry, position);
-        if self.index.get(guid).is_some() {
-            return Err(SceneError::Invalid {
-                reason: format!("two entities share the guid {guid}"),
-            });
-        }
-        let entity = world.spawn(); // undo: init
-        world.add_component(entity, guid); // undo: init
-        self.index.insert(guid, entity);
-
-        let mut parent = None;
-        for value in entry.components.iter().chain(&entry.unknown_components) {
-            if let Some(found) = self.load_value(value, guid, entity, world)? {
-                parent = Some(found);
-            }
-        }
-        Ok(parent.map(|parent| PendingParent {
-            entity,
-            guid,
-            parent,
-        }))
-    }
-
-    /// Applies one reflected value. Returns the parent guid for a `ParentRef` value.
-    fn load_value(
+    fn prepare_value(
         &mut self,
         value: &ReflectValue,
         guid: EntityGuid,
-        entity: Entity,
-        world: &mut World,
-    ) -> Result<Option<EntityGuid>, SceneError> {
+    ) -> Result<PreparedValue, SceneError> {
         let type_name = struct_type_name(value)?;
         if type_name == <ParentRef as Reflect>::type_name() {
-            return match ParentRef::from_value(value) {
-                Some(parent) => Ok(Some(parent.0)),
-                None => Err(SceneError::Invalid {
+            return ParentRef::from_value(value)
+                .map(|parent| PreparedValue::Parent(parent.0))
+                .ok_or_else(|| SceneError::Invalid {
                     reason: format!("entity {guid} has a broken parent reference"),
-                }),
-            };
+                });
         }
         if self.registry.schema(type_name).is_none() {
             self.report.warnings.push(LoadWarning::UnknownComponent {
@@ -431,23 +461,19 @@ impl Loader<'_> {
                 type_name: type_name.to_owned(),
             });
             self.unknown.entry(guid).or_default().push(value.clone());
-            return Ok(None);
+            return Ok(PreparedValue::Unknown);
         }
-        let loaded = if HANDLE_TYPES.contains(&type_name) {
-            self.normalize_handle(type_name, value, guid)
-        } else {
-            value.clone()
-        };
-        self.check_asset(type_name, &loaded, guid);
-        self.registry
-            .insert_component(world, entity, &loaded) // undo: init
-            .map_err(|err| SceneError::Invalid {
-                reason: err.to_string(),
-            })?;
-        if HANDLE_TYPES.contains(&type_name) {
-            store_ref(world, entity, type_name, &loaded);
-        }
-        Ok(None)
+        let handle_type = HANDLE_TYPES.into_iter().find(|name| *name == type_name);
+        let handle = handle_type.map(|name| (name, self.normalize_handle(name, value, guid)));
+        let input = handle.as_ref().map_or(value, |(_, loaded)| loaded);
+        self.check_asset(type_name, input, guid);
+        let decoded =
+            self.registry
+                .prepare_component(input)
+                .map_err(|err| SceneError::Invalid {
+                    reason: format!("entity {guid}, component {type_name}: {err}"),
+                })?;
+        Ok(PreparedValue::Component { decoded, handle })
     }
 
     /// Reconciles a handle value with the project registry and keeps missing references intact.

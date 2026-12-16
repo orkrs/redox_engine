@@ -8,7 +8,7 @@ pub mod settings;
 
 pub use actions::{IssueUserAction, ValidationActionResult, apply_fix, apply_issue_action};
 pub use issue::{Severity, ValidationFix, ValidationIssue, ValidationReport, ValidationRule};
-pub use project::{ValidateProjectError, validate_project};
+pub use project::{ValidateProjectError, validate_project, validate_project_with_registry};
 pub use rules::RuleContext;
 pub use settings::ValidationSettings;
 

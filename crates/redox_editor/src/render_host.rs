@@ -18,7 +18,7 @@
 //! - Reflection probes: [`apply_editor_reflection_probes`] runs before the frame draw (same rules as RFL-02).
 //! - IBL: loads project HDR / baked `.redox/ibl` when present; otherwise dummy + overlay.
 //! - Mesh path: glTF via [`ViewportMeshCache`]; proxy cube only when asset missing.
-//! - VG: meshlet bakes register on [`VGSystem`] via [`Self::register_meshlet_bake`].
+//! - VG: previously baked cluster DAGs replace eligible opaque draws in the lit viewport.
 //! - Shading modes: all of Lit/Unlit/Normals/Roughness/Depth/Wireframe are wired to the
 //!   engine debug views (F5-05); Wireframe additionally draws mesh-edge lines in Single
 //!   layout (not in Quad panes).
@@ -29,19 +29,14 @@ use redox_editor_viewport::{
     EditorCamera, EditorViewport, ViewportDrawItem, ViewportMeshCache, ViewportRuntimeSettings,
     ViewportShading, ViewportShadingPlan, ViewportStatsOverlay, apply_shading_plan,
     apply_viewport_runtime, mesh_wireframe_lines, quad_pane_cameras, screenshot_texture_to_png,
-    vg_supported,
 };
 use redox_math::{Mat4, Transform, Vec3};
 use redox_render::light::LightScene;
 use redox_render::sdf::global::SdfBox;
 use redox_render::{
-    Material, RenderObject, Renderer,
-    mesh::primitive::create_cube,
-    resource::ibl::IBLResource,
+    Material, RenderObject, Renderer, mesh::primitive::create_cube, resource::ibl::IBLResource,
     resource::texture::Texture,
-    virtual_geometry::{VGAssetId, VGInstanceHandle, cache as vg_cache},
 };
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -55,11 +50,11 @@ const IBL_KTX2_FILES: [&str; 4] = [
     "brdf_lut.ktx2",
 ];
 
-struct VgBakeRecord {
-    asset_id: VGAssetId,
-    instance: VGInstanceHandle,
-    entity_id: Option<u32>,
-}
+#[path = "render_host/vg.rs"]
+mod vg;
+#[cfg(test)]
+#[path = "render_host/vg_tests.rs"]
+mod vg_tests;
 
 /// Adapter features required by the engine HDR MSAA / Sharp AA path.
 pub fn engine_required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -78,7 +73,8 @@ pub fn engine_required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     required |= adapter.features()
         & (wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::PIPELINE_CACHE
-            | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
     required
 }
 
@@ -187,7 +183,7 @@ pub struct RenderHost {
     pub wireframe_overlay: Vec<(Vec3, Vec3, [f32; 4])>,
     vg_adapter_ok: bool,
     project_ibl_attempted: bool,
-    vg_bakes: HashMap<u64, VgBakeRecord>,
+    editor_vg: vg::EditorVg,
     gi_scene_fingerprint: u64,
     editor_probe_dirty: [bool; 4],
     /// Rebuilds the passes of WGSL files edited while the editor runs (`shader-hot-reload`).
@@ -235,6 +231,10 @@ impl RenderHost {
         renderer.set_exposure(1.1);
         renderer.set_rcas_sharpness(0.45);
         renderer.vg_use_vis_path = false;
+        let vg_adapter_ok = vg::supported(&renderer.device);
+        if let Some(vg) = renderer.vg_system.as_mut() {
+            vg.config.dag_traverse = vg_adapter_ok;
+        }
 
         let cube_mesh = renderer.upload_mesh(&create_cube());
         let default_mat = renderer.add_material({
@@ -280,9 +280,9 @@ impl RenderHost {
             runtime: ViewportRuntimeSettings::default(),
             last_stats: ViewportStatsOverlay::default(),
             wireframe_overlay: Vec::new(),
-            vg_adapter_ok: vg_supported(adapter),
+            vg_adapter_ok,
             project_ibl_attempted: false,
-            vg_bakes: HashMap::new(),
+            editor_vg: vg::EditorVg::default(),
             gi_scene_fingerprint: 0,
             editor_probe_dirty: [true; 4],
             #[cfg(feature = "shader-hot-reload")]
@@ -291,59 +291,18 @@ impl RenderHost {
         }
     }
 
-    /// Registers a CPU meshlet bake on the viewport [`VGSystem`] (idempotent per cache key).
+    /// Rechecks the baked cache when this mesh next appears in a lit viewport.
     pub fn register_meshlet_bake(
         &mut self,
-        outcome: &MeshletBakeOutcome,
-        transform: Mat4,
-        entity_id: Option<u32>,
+        _outcome: &MeshletBakeOutcome,
+        _transform: Mat4,
+        _entity_id: Option<u32>,
     ) -> String {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return "gpu_register: FAIL no renderer".into();
-        };
-        let Some(vg) = renderer.vg_system.as_mut() else {
-            return "gpu_register: FAIL no VGSystem".into();
-        };
-        if let Some(existing) = self.vg_bakes.get(&outcome.cache_key) {
-            return format!("gpu_register: ok {}", existing.asset_id.0);
-        }
-        let Some(data) = vg_cache::load_cached(outcome.cache_key) else {
-            return "gpu_register: FAIL cache missing".into();
-        };
-        let Some(id) = vg.register_asset(data, &renderer.queue) else {
-            return "gpu_register: FAIL register_asset".into();
-        };
-        let transform_cols = transform.to_cols_array_2d();
-        let Some(handle) = vg.spawn_instance(id, transform_cols) else {
-            return "gpu_register: FAIL spawn_instance".into();
-        };
-        self.vg_bakes.insert(
-            outcome.cache_key,
-            VgBakeRecord {
-                asset_id: id,
-                instance: handle,
-                entity_id,
-            },
-        );
-        format!("gpu_register: ok {}", id.0)
-    }
-
-    fn sync_vg_instance_transforms(&mut self, draws: &[ViewportDrawItem]) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        let Some(vg) = renderer.vg_system.as_mut() else {
-            return;
-        };
-        for record in self.vg_bakes.values() {
-            let Some(entity_id) = record.entity_id else {
-                continue;
-            };
-            let Some(item) = draws.iter().find(|d| d.entity_id == entity_id) else {
-                continue;
-            };
-            let transform = item.transform.matrix().to_cols_array_2d();
-            vg.update_instance_transform(record.instance, transform);
+        self.editor_vg.refresh_bakes();
+        if self.vg_adapter_ok {
+            "gpu_register: pending eligible lit viewport draw".into()
+        } else {
+            "gpu_register: classic fallback; device lacks counted VG capability".into()
         }
     }
 
@@ -523,12 +482,20 @@ impl RenderHost {
         self.poll_shader_edits();
 
         self.ensure_project_ibl(project_root, assets_root);
-        self.sync_vg_instance_transforms(draws);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
 
-        let toggle_hints = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+        let mut toggle_hints = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+        renderer.vg_use_vis_path = false;
+        self.editor_vg.begin(
+            self.runtime.vg_enabled
+                && self.vg_adapter_ok
+                && shading == ViewportShading::Lit
+                && camera.ortho_half.is_none()
+                && !self.runtime.fog_enabled
+                && !renderer.forward_gpu_cull,
+        );
         apply_editor_camera(renderer, camera);
         let plan = ViewportShadingPlan::resolve(shading);
         apply_shading_plan(renderer, &plan);
@@ -548,6 +515,7 @@ impl RenderHost {
             self.selected_mat,
             &plan,
             &mut self.wireframe_overlay,
+            Some(&mut self.editor_vg),
         );
 
         seed_editor_gi_static_scene(
@@ -564,7 +532,33 @@ impl RenderHost {
             &mut self.editor_probe_dirty,
         );
 
-        let _ = renderer.render_frame_into(&self.object_scratch, target);
+        let replacements = self.editor_vg.end(renderer);
+        renderer.vg_use_vis_path = !replacements.is_empty();
+        // The visibility buffer and classic depth must share a single-sample
+        // target. Leave the regular Sharp AA path for classic-only views.
+        if self.runtime.fog_enabled {
+            if !renderer.taa_enabled {
+                renderer.enable_taa(true);
+            }
+        } else if renderer.aa_sharp == renderer.vg_use_vis_path {
+            renderer.set_aa_sharp(!renderer.vg_use_vis_path);
+        }
+        if self.runtime.vg_enabled && self.vg_adapter_ok {
+            toggle_hints.vg = if renderer.vg_use_vis_path {
+                "VG: baked cluster DAG (opaque); VSM uses source-mesh casters"
+            } else if self.runtime.fog_enabled {
+                "VG: classic mesh with the temporal fog path"
+            } else if shading != ViewportShading::Lit || camera.ortho_half.is_some() {
+                "VG: classic mesh in debug or orthographic view"
+            } else {
+                "VG: classic mesh; no eligible baked DAG in this view"
+            };
+        }
+        let _ = renderer.render_frame_into_with_vg_replacements(
+            &self.object_scratch,
+            replacements,
+            target,
+        );
         self.last_stats.toggle_hints = toggle_hints
             .overlay_lines()
             .into_iter()
@@ -597,7 +591,22 @@ impl RenderHost {
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
             };
-            let _ = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+            let mut toggle_hints =
+                apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+            if self.runtime.vg_enabled && self.vg_adapter_ok {
+                toggle_hints.vg = "VG: classic meshes in quad views";
+            }
+            self.last_stats.toggle_hints = toggle_hints
+                .overlay_lines()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            renderer.vg_use_vis_path = false;
+            self.editor_vg.begin(false);
+            self.editor_vg.end(renderer);
+            if !self.runtime.fog_enabled && !renderer.aa_sharp {
+                renderer.set_aa_sharp(true);
+            }
             self.mesh_cache.clear_missing();
             self.wireframe_overlay.clear();
             push_draw_items(
@@ -612,6 +621,7 @@ impl RenderHost {
                 self.selected_mat,
                 &plan,
                 &mut self.wireframe_overlay,
+                None,
             );
             seed_editor_gi_static_scene(
                 renderer,
@@ -936,6 +946,7 @@ fn push_draw_items(
     selected_mat: usize,
     plan: &ViewportShadingPlan,
     wire_lines: &mut Vec<(Vec3, Vec3, [f32; 4])>,
+    mut editor_vg: Option<&mut vg::EditorVg>,
 ) {
     let wire_color = [0.35, 0.95, 1.0, 1.0];
     for item in draws {
@@ -959,6 +970,12 @@ fn push_draw_items(
             } else {
                 renderer.material_slot_with_overrides(r.material_slot, &item.material_overrides)
             };
+            if selected_id != Some(item.entity_id)
+                && item.material_overrides.is_empty()
+                && let Some(vg) = editor_vg.as_deref_mut()
+            {
+                vg.observe(renderer, &r, item.entity_id, material_slot, model);
+            }
             (r.mesh_slot, material_slot, r.local_bounds.transform(model))
         } else {
             let mat = if selected_id == Some(item.entity_id) {

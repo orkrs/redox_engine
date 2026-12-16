@@ -13,14 +13,13 @@
 //!   primitives they are suffixed `.p{index}` for uniqueness.
 //! - Node transforms are stored exactly as authored (local TRS); composing
 //!   world matrices from the hierarchy is the consumer's job.
-//! - `GltfMaterialData::base_color_texture_path` is only populated for
-//!   external URI textures; embedded textures are exposed positionally
-//!   through [`GltfSceneData::textures`] (document image order). Linking
-//!   embedded textures to materials is deferred to the render-side bridge.
-//! - External file references (separate `.bin` buffers, external image
-//!   files) are resolved by [`load_scene_from_path`] / [`AssetLoader::load_from_path`]
-//!   relative to the `.gltf` directory. Byte-only [`load_scene_from_bytes`] still
-//!   requires embedded `data:` URIs or a `.glb`.
+//! - Textures are exposed through [`GltfSceneData::textures`] in document
+//!   image order, with indices in the material slots. The legacy texture
+//!   path is not returned for source-backed loads.
+//! - External references resolve relative to the model's directory: loose
+//!   files use the filesystem, while [`AssetLoader::load_from_source`] reads
+//!   them only from the same asset source. Byte-only [`load_scene_from_bytes`]
+//!   cannot resolve sibling files.
 //! - Double-sided materials (`doubleSided: true`, MAT-08): triangle primitives get
 //!   back faces duplicated at load (reversed winding, negated normals/tangents), so
 //!   every render pass (prepass, shadows, velocity, VG) sees both sides without
@@ -39,6 +38,9 @@ use crate::loader::AssetLoader;
 
 mod materials;
 mod normalize;
+mod source;
+
+pub use source::gltf_dependency_path;
 
 use materials::convert_material;
 
@@ -183,6 +185,22 @@ impl AssetLoader for GltfLoader {
             Ok(scene) => Ok(scene),
             Err(_) => load_scene_from_bytes(bytes),
         }
+    }
+
+    fn load_from_source(
+        &self,
+        logical_path: &str,
+        bytes: &[u8],
+        source: &dyn crate::pak::AssetSource,
+    ) -> Result<Self::Asset, AssetError> {
+        let (document, buffers, images) = self::source::import(logical_path, bytes, source)?;
+        let mut scene = assemble_scene(document, buffers, images, None)?;
+        // This legacy compatibility field describes a filesystem path. A
+        // source-backed model already contains pixels and image-slot indices.
+        for material in &mut scene.materials {
+            material.base_color_texture_path = None;
+        }
+        Ok(scene)
     }
 
     fn extensions(&self) -> Vec<&'static str> {

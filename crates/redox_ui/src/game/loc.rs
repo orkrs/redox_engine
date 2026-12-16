@@ -26,10 +26,11 @@ impl Localization {
     }
 
     /// Adds the lines of `text` (`key = value`, `#` comments, `\n` for a line break) to a
-    /// language and returns how many entries were read. A malformed line is an error that names it.
+    /// language and returns how many entries were read. A malformed line is an error that names it
+    /// and leaves the existing tables unchanged.
     pub fn add_language(&mut self, language: &str, text: &str) -> Result<usize, String> {
         let mut count = 0;
-        let table = self.tables.entry(language.into()).or_default();
+        let mut pending = HashMap::new();
         for (number, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -42,9 +43,13 @@ impl Localization {
             if key.is_empty() {
                 return Err(format!("line {}: empty key", number + 1));
             }
-            table.insert(key.into(), value.trim().replace("\\n", "\n"));
+            pending.insert(key.to_owned(), value.trim().replace("\\n", "\n"));
             count += 1;
         }
+        self.tables
+            .entry(language.into())
+            .or_default()
+            .extend(pending);
         Ok(count)
     }
 
@@ -99,27 +104,41 @@ impl Localization {
     /// The translation with `{name}` replaced by the matching argument. A missing key gives the
     /// key itself, so untranslated text is visible instead of blank.
     pub fn format(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut text = self.get(key).unwrap_or(key).to_string();
-        for (name, value) in args {
-            text = text.replace(&format!("{{{name}}}"), value);
-        }
-        text
+        substitute(self.get(key).unwrap_or(key), args)
     }
 
-    /// A counted phrase: picks `key.one` / `key.few` / `key.many` / `key.other` by the current
-    /// language's rules and fills `{n}`.
+    /// Picks a plural form using the rules of the language supplying the translation.
+    /// Each language tries its count-specific form and then `key.other` before falling back.
     pub fn plural(&self, key: &str, n: i64, args: &[(&str, &str)]) -> String {
-        let category = plural_category(&self.current, n);
-        let chosen = [category, "other"]
+        let other_key = format!("{key}.other");
+        let text = self
+            .chain()
             .into_iter()
-            .map(|c| format!("{key}.{c}"))
-            .find(|k| self.get(k).is_some())
-            .unwrap_or_else(|| key.to_string());
+            .find_map(|lang| {
+                let table = self.tables.get(lang)?;
+                let category = plural_category(lang, n);
+                let specific = (category != "other").then(|| format!("{key}.{category}"));
+                specific
+                    .as_ref()
+                    .and_then(|candidate| table.get(candidate))
+                    .or_else(|| table.get(&other_key))
+                    .map(String::as_str)
+            })
+            .or_else(|| self.get(key))
+            .unwrap_or(key);
         let n_text = n.to_string();
         let mut all = vec![("n", n_text.as_str())];
         all.extend_from_slice(args);
-        self.format(&chosen, &all)
+        substitute(text, &all)
     }
+}
+
+fn substitute(text: &str, args: &[(&str, &str)]) -> String {
+    let mut text = text.to_owned();
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
 }
 
 /// Language code without a region suffix: `en-US` -&gt; `en`, `ru` -&gt; `ru`.
@@ -131,7 +150,7 @@ fn base_language(code: &str) -> &str {
 }
 
 fn plural_category(language: &str, n: i64) -> &'static str {
-    let n = n.abs();
+    let n = n.unsigned_abs();
     match base_language(language) {
         "ru" | "uk" | "be" => match (n % 10, n % 100) {
             (1, r) if r != 11 => "one",
@@ -243,5 +262,44 @@ mod tests {
         assert!(loc.add_language("en", " = x").is_err());
         assert_eq!(loc.add_language("en", "multi = one\\ntwo").unwrap(), 1);
         assert_eq!(loc.get("multi"), Some("one\ntwo"));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn plural_category_follows_the_translation_language() {
+        let mut loc = Localization::new("en");
+        loc.add_language("en", "coin.one = {n} coin\ncoin.other = {n} coins")
+            .unwrap();
+        loc.add_language("ru", "unrelated = значение").unwrap();
+        assert!(loc.set_language("ru-RU"));
+        assert_eq!(loc.plural("coin", 21, &[]), "21 coins");
+        assert_eq!(loc.plural("coin", 1, &[]), "1 coin");
+
+        loc.add_language("ru", "coin.other = {n} монет").unwrap();
+        assert_eq!(loc.plural("coin", 21, &[]), "21 монет");
+    }
+
+    #[test]
+    fn malformed_reload_does_not_change_any_dictionary() {
+        let mut loc = Localization::new("en");
+        loc.add_language("en", "play = Play").unwrap();
+        assert!(loc.add_language("en", "play = Wrong\nmalformed").is_err());
+        assert_eq!(loc.get("play"), Some("Play"));
+        assert!(loc.add_language("ru", "play = Играть\nmalformed").is_err());
+        assert!(!loc.set_language("ru"));
+    }
+
+    #[test]
+    fn plural_handles_the_full_signed_input_domain() {
+        let mut loc = Localization::new("en");
+        loc.add_language("en", "coin.other = {n} coins").unwrap();
+        assert_eq!(
+            loc.plural("coin", i64::MIN, &[]),
+            "-9223372036854775808 coins"
+        );
     }
 }

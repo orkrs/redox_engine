@@ -7,7 +7,9 @@ use redox_math::Vec3;
 use redox_render::mesh::Mesh;
 use redox_render::mesh::primitive::create_cube;
 use redox_render::sdf::{SdfBrick, SdfBrickAtlas, bake_mesh};
-use redox_render::virtual_geometry::{LodChainConfig, build_vg_asset, cache as vg_cache};
+use redox_render::virtual_geometry::{
+    DagParams, LodChainConfig, build_vg_asset, build_vg_dag_asset, cache as vg_cache,
+};
 use redox_scene::{
     CELLS_DIR, PcgKind, PcgParams, generate_to, load_cell_actors, load_manifest, parse_cell_dir,
 };
@@ -300,6 +302,18 @@ impl PackagerPanel {
         }
         let tri_count = asset.triangle_count();
         vg_cache::store_cached(key, &asset);
+        // The visibility path consumes the same hierarchy used by the engine's
+        // standalone renderer. Retain the flat meshlet cache for existing tools.
+        let params = DagParams::default();
+        let dag_key = vg_cache::dag_cache_key(mesh, &params, 0);
+        let dag_status = match build_vg_dag_asset(mesh, &params, 0) {
+            Ok(dag) => {
+                let clusters = dag.dag.clusters.len();
+                vg_cache::store_cached_dag(dag_key, &dag);
+                format!("{clusters} clusters ({dag_key:016x}.rdag)")
+            }
+            Err(error) => format!("classic fallback ({error})"),
+        };
 
         let cache_path = PathBuf::from(".cache")
             .join("vg")
@@ -319,6 +333,7 @@ impl PackagerPanel {
              meshlets: {meshlet_count}\n\
              triangles: {tri_count}\n\
              lod_levels: {}\n\
+             cluster_dag: {dag_status}\n\
              {gpu_register_line}\n",
             unix_timestamp(),
             source.display(),

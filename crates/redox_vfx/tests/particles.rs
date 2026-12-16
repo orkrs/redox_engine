@@ -129,8 +129,14 @@ fn two_emitters_have_independent_budgets() {
         lifetime: 10.0,
         ..Default::default()
     };
-    assert_eq!(sys.spawn_from_emitter(&mut short, 0.01, Vec3::ZERO, Vec3::Y), 1);
-    assert_eq!(sys.spawn_from_emitter(&mut long, 0.01, Vec3::ZERO, Vec3::Y), 1);
+    assert_eq!(
+        sys.spawn_from_emitter(&mut short, 0.01, Vec3::ZERO, Vec3::Y),
+        1
+    );
+    assert_eq!(
+        sys.spawn_from_emitter(&mut long, 0.01, Vec3::ZERO, Vec3::Y),
+        1
+    );
     sys.tick(0.1); // only the short-lived particle dies
     assert_eq!(
         sys.spawn_from_emitter(&mut short, 0.01, Vec3::ZERO, Vec3::Y),
@@ -212,4 +218,41 @@ fn forget_emitter_drops_its_pending_credit() {
     // Clean slate: a fresh budget, no double credit.
     assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 1);
     assert_eq!(sys.spawn_from_emitter(&mut e, 0.01, Vec3::ZERO, Vec3::Y), 0);
+}
+
+#[test]
+fn invalid_particle_timesteps_are_noops_and_do_not_reduce_next_spawn() {
+    let invalid = [-0.75, -0.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let mut system = ParticleSystem::with_capacity(8);
+    let mut emitter = ParticleEmitter {
+        spawn_rate: 2.0,
+        accumulator: 0.5,
+        ..Default::default()
+    };
+
+    for dt in invalid {
+        assert_eq!(
+            system.spawn_from_emitter(&mut emitter, dt, Vec3::ZERO, Vec3::Y),
+            0
+        );
+        assert_eq!(emitter.owner_id, 0);
+        assert_eq!(emitter.accumulator, 0.5);
+        assert_eq!(
+            emitter.emit_into(system.buffer_mut(), dt, Vec3::ZERO, Vec3::Y),
+            0
+        );
+        assert_eq!(emitter.accumulator, 0.5);
+    }
+    assert_eq!(
+        system.spawn_from_emitter(&mut emitter, 0.25, Vec3::ZERO, Vec3::Y),
+        1
+    );
+
+    let before = system.buffer().upload_bytes().to_vec();
+    for dt in invalid {
+        system.tick(dt);
+        assert_eq!(system.buffer().upload_bytes(), before.as_slice());
+    }
+    system.tick(0.125);
+    assert_ne!(system.buffer().upload_bytes(), before.as_slice());
 }

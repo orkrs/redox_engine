@@ -1,0 +1,47 @@
+name: Engine regression gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hardening-regressions-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  headless-regressions:
+    name: Headless regressions (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Native Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libasound2-dev libdbus-1-dev libudev-dev libopus-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: headless-regressions
+      - name: Scene open and read-only project validation
+        run: cargo test --locked -p redox_editor_scene -p redox_editor_build --test scene_document --test validate_read_only
+      - name: Build, animation, navigation and prediction
+        run: cargo test --locked -p redox_editor_build -p redox_anim -p redox_nav -p redox_net --lib
+      - name: Source-native glTF from PAK
+        run: cargo test --locked -p redox_asset --test gltf_sources
+      - name: Navigation ECS lifecycle
+        run: cargo test --locked -p redox_nav --test nav_ecs
+      - name: Localization
+        run: cargo test --locked -p redox_ui --lib game::loc
+      - name: Particle simulation
+        run: cargo test --locked -p redox_vfx --test particles

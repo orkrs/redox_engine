@@ -21,6 +21,11 @@ pub fn apply_viewport_runtime(
     vg_adapter_ok: bool,
 ) -> ViewportToggleStatus {
     let mut status = ViewportToggleStatus::default();
+    // This viewport deliberately does not enable TSR, including with fog's
+    // temporal resolve: keep the internal and output resolutions identical.
+    if renderer.render_scale != 1.0 {
+        renderer.set_render_scale(1.0);
+    }
 
     if cfg.procedural_sky {
         renderer.set_sky_mode(SkyMode::Procedural);
@@ -44,7 +49,9 @@ pub fn apply_viewport_runtime(
     }
 
     if cfg.fog_enabled {
-        renderer.enable_taa(true);
+        if !renderer.taa_enabled {
+            renderer.enable_taa(true);
+        }
         renderer.set_fog(Some(FogSettings::default()));
         renderer.set_fog_froxel(true);
         if !renderer.taa_enabled {
@@ -53,6 +60,9 @@ pub fn apply_viewport_runtime(
     } else {
         renderer.set_fog(None);
         renderer.set_fog_froxel(false);
+        if renderer.taa_enabled {
+            renderer.enable_taa(false);
+        }
     }
 
     if cfg.sdf_debug {
@@ -62,10 +72,8 @@ pub fn apply_viewport_runtime(
         renderer.set_gi_debug(GiDebug::Off);
     }
 
-    let want_vg = cfg.vg_enabled && vg_adapter_ok;
-    renderer.vg_use_vis_path = want_vg;
     if cfg.vg_enabled && !vg_adapter_ok {
-        status.vg = "VG: adapter lacks INDIRECT_FIRST_INSTANCE or PRIMITIVE_INDEX";
+        status.vg = "VG: classic mesh; device lacks counted indirect draws or required VG limits";
     }
     status
 }

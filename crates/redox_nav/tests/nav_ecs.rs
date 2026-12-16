@@ -174,3 +174,52 @@ fn an_inactive_agent_gets_no_path_until_it_is_activated() {
     nav_path_system(&mut world);
     assert!(world.get_component::<NavPath>(e).is_some());
 }
+
+#[test]
+fn avoidance_retires_despawned_ecs_agent_but_keeps_manual_agent() {
+    use redox_nav::{AvoidanceParams, NavHandle, nav_avoid_system};
+
+    let mut world = world(3);
+    let manual = world
+        .get_resource_mut::<NavWorld>()
+        .unwrap()
+        .add_agent(
+            Vec3::new(1.0, 0.0, 1.0),
+            0.4,
+            3.0,
+            AvoidanceParams::default(),
+        )
+        .unwrap();
+    let entity = agent(&mut world, Vec3::new(1.5, 0.0, 1.5), None);
+    nav_avoid_system(&mut world, 0.02);
+    assert!(world.get_component::<NavHandle>(entity).is_some());
+    assert_eq!(world.get_resource::<NavWorld>().unwrap().agent_count(), 2);
+
+    world.despawn(entity);
+    nav_avoid_system(&mut world, 0.02);
+    let nav = world.get_resource::<NavWorld>().unwrap();
+    assert_eq!(nav.agent_count(), 1);
+    assert!(nav.agent_status(manual).is_some());
+}
+
+#[test]
+fn avoidance_retires_agent_when_transform_is_removed_and_reregisters_it() {
+    use redox_nav::{NavDesiredVelocity, NavHandle, nav_avoid_system};
+
+    let mut world = world(3);
+    let entity = agent(&mut world, Vec3::new(1.0, 0.0, 1.0), None);
+    nav_avoid_system(&mut world, 0.02);
+    let first = *world.get_component::<NavHandle>(entity).unwrap();
+    assert!(world.get_component::<NavDesiredVelocity>(entity).is_some());
+
+    assert!(world.remove_component::<Transform>(entity));
+    nav_avoid_system(&mut world, 0.02);
+    assert_eq!(world.get_resource::<NavWorld>().unwrap().agent_count(), 0);
+    assert!(world.get_component::<NavHandle>(entity).is_none());
+    assert!(world.get_component::<NavDesiredVelocity>(entity).is_none());
+
+    world.add_component(entity, Transform::from_translation(Vec3::ONE));
+    nav_avoid_system(&mut world, 0.02);
+    assert_ne!(*world.get_component::<NavHandle>(entity).unwrap(), first);
+    assert_eq!(world.get_resource::<NavWorld>().unwrap().agent_count(), 1);
+}
