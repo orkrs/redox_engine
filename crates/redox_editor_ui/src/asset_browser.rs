@@ -10,6 +10,20 @@ pub use redox_editor_assets::AssetKind;
 use redox_editor_assets::{AssetAction, BrowserEntry, BrowserModel, StatusFilter, actions_for};
 
 use crate::material_editor::MaterialOpenRequest;
+use redox_editor_assets::folder_move::GltfFolderMovePreview;
+
+/// A confirmed folder plan is bound to the exact active assets root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedFolderMove {
+    /// Canonical assets root when the check ran.
+    pub root: PathBuf,
+    /// Relative source directory.
+    pub from: String,
+    /// Proposed relative directory.
+    pub to: String,
+    /// Snapshot of the checked paths and GUIDs.
+    pub plan: GltfFolderMovePreview,
+}
 
 /// Request from the browser for the editor's asset service; the app drains them each frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +37,15 @@ pub enum AssetRequest {
         /// Target path.
         to: String,
     },
+    /// Request a read-only check for the closed glTF folder.
+    CheckFolderMove {
+        /// Relative source.
+        from: String,
+        /// Relative destination.
+        to: String,
+    },
+    /// Confirm only a previously checked plan.
+    ConfirmFolderMove(CheckedFolderMove),
     /// Delete a file; without `force` a referenced file is not deleted.
     Delete {
         /// Path relative to the root.
@@ -186,6 +209,14 @@ enum Dialog {
     },
 }
 
+struct FolderMoveDialog {
+    from: String,
+    to: String,
+    pending: bool,
+    checked: Option<CheckedFolderMove>,
+    error: Option<String>,
+}
+
 /// The asset browser. Holds the model and the open dialogs; never touches the registry itself.
 #[derive(Default)]
 pub struct AssetBrowserPanel {
@@ -193,6 +224,7 @@ pub struct AssetBrowserPanel {
     pub model: BrowserModel,
     requests: Vec<AssetRequest>,
     dialog: Option<Dialog>,
+    folder_move: Option<FolderMoveDialog>,
     hint_prompt: Option<(AssetGuid, Vec<String>)>,
     references_view: Option<AssetGuid>,
     error_view: Option<AssetGuid>,
@@ -231,6 +263,66 @@ impl AssetBrowserPanel {
     /// Open-material requests since the last drain (double-click / Open action).
     pub fn take_material_opens(&mut self) -> Vec<MaterialOpenRequest> {
         std::mem::take(&mut self.material_opens)
+    }
+
+    /// Publishes an asynchronous check/commit error under the original fields.
+    pub fn folder_move_result(&mut self, from: &str, to: &str, result: Result<CheckedFolderMove,String>) {
+        if let Some(dialog) = &mut self.folder_move
+            && dialog.from == from && dialog.to.trim() == to
+        {
+            dialog.pending = false;
+            match result {
+                Ok(plan) => { dialog.checked = Some(plan); dialog.error = None; }
+                Err(error) => { dialog.checked = None; dialog.error = Some(error); }
+            }
+        }
+    }
+
+    /// Closes the dialog after a successful transaction.
+    pub fn folder_move_succeeded(&mut self) {
+        self.folder_move = None;
+    }
+
+    fn folder_move_fields(&mut self, ui: &mut egui::Ui) -> Option<(egui::Rect,egui::Rect)> {
+        let dialog = self.folder_move.as_mut()?;
+        ui.label(format!("Folder: {}",dialog.from));
+        ui.label("Linux · closed loose-glTF folder. Choose an existing parent on the same filesystem.");
+        ui.weak("Requires atomic no-replace support. Outside dependencies, unknown owners and unsupported asset types block the move.");
+        ui.label("New path relative to the assets root");
+        let text = ui.add_enabled(!dialog.pending,egui::TextEdit::singleline(&mut dialog.to)
+            .hint_text("example: Props/Archived"));
+        if text.changed() {
+            dialog.checked = None;
+            dialog.error = None;
+        }
+        if let Some(error) = &dialog.error {
+            ui.colored_label(egui::Color32::LIGHT_RED,error);
+        }
+        if let Some(checked) = &dialog.checked {
+            ui.label(format!("{} assets · {} files including metadata. GUIDs stay the same.",
+                checked.plan.assets.len(),checked.plan.files_in_subtree));
+        }
+        let mut controls = (egui::Rect::ZERO,egui::Rect::ZERO);
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            let check = ui.add_enabled(!dialog.pending && !dialog.to.trim().is_empty(),egui::Button::new("Check destination"));
+            controls.0 = check.rect;
+            if check.clicked() {
+                dialog.checked = None;
+                dialog.error = None;
+                dialog.pending = true;
+                self.requests.push(AssetRequest::CheckFolderMove { from: dialog.from.clone(),to:dialog.to.trim().into() });
+            }
+            let commit = ui.add_enabled(!dialog.pending && dialog.checked.is_some(),egui::Button::new("Move checked folder"));
+            controls.1 = commit.rect;
+            if commit.clicked() && let Some(checked) = dialog.checked.take() {
+                dialog.pending = true;
+                self.requests.push(AssetRequest::ConfirmFolderMove(checked));
+            }
+            cancel = ui.add_enabled(!dialog.pending,egui::Button::new("Cancel")).clicked();
+        });
+        if cancel { self.folder_move = None; }
+        Some(controls)
     }
 
     /// Opens the delete confirmation for a referenced asset (after a blocked delete).
@@ -442,6 +534,15 @@ impl AssetBrowserPanel {
             status_text(entry.status.as_ref())
         ));
         let abs = root.join(&entry.path);
+        if cfg!(target_os = "linux")
+            && entry.path.to_ascii_lowercase().ends_with(".gltf")
+            && let Some((from,_)) = entry.path.rsplit_once('/')
+            && ui.button("Move containing folder…").clicked()
+        {
+            self.folder_move = Some(FolderMoveDialog {
+                from:from.to_owned(),to:String::new(),pending:false,checked:None,error:None,
+            });
+        }
         if entry.kind == AssetKind::Mesh {
             if ui.button("Spawn selected").clicked() {
                 spawn = Some(AssetSpawnRequest::new(abs.clone()));
@@ -520,6 +621,9 @@ impl AssetBrowserPanel {
     /// Dialogs and small windows: rename/move text, forced delete, hint update, references, error.
     fn show_windows(&mut self, ctx: &egui::Context) {
         self.show_text_or_delete_dialog(ctx);
+        if self.folder_move.is_some() {
+            show_window(ctx,"Move glTF folder",|ui| { self.folder_move_fields(ui); });
+        }
         self.show_hint_prompt(ctx);
         self.show_references_window(ctx);
         self.show_error_window(ctx);
@@ -761,5 +865,54 @@ fn action_label(action: AssetAction) -> &'static str {
         AssetAction::ShowInLog => "Show in import log",
         AssetAction::CopyGuid => "Copy GUID",
         AssetAction::Open => "Open",
+    }
+}
+
+#[cfg(all(test,target_os = "linux"))]
+mod folder_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn folder_dialog_pointer_requires_preview_and_rechecks_after_refusal() {
+        let ctx = egui::Context::default();
+        let mut panel = AssetBrowserPanel::default();
+        panel.folder_move = Some(FolderMoveDialog {
+            from:"pack".into(),to:"target/new".into(),pending:false,checked:None,error:None,
+        });
+        let render = |panel: &mut AssetBrowserPanel, events| {
+            let mut controls = (egui::Rect::ZERO, egui::Rect::ZERO);
+            let mut output = ctx.run_ui(egui::RawInput { events,..Default::default() }, |ui| {
+                controls = panel.folder_move_fields(ui).unwrap();
+            });
+            output.textures_delta.clear();
+            controls
+        };
+        let click = |panel: &mut AssetBrowserPanel, rect: egui::Rect| {
+            let pos = rect.center();
+            for pressed in [true,false] {
+                render(panel,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                    pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        let (_,confirm) = render(&mut panel,vec![]);
+        click(&mut panel,confirm);
+        assert!(panel.take_requests().is_empty());
+        let (check,_) = render(&mut panel,vec![]);
+        click(&mut panel,check);
+        assert_eq!(panel.take_requests(),vec![AssetRequest::CheckFolderMove { from:"pack".into(),to:"target/new".into() }]);
+        let prepared = CheckedFolderMove {
+            root:PathBuf::from("/project/assets"),from:"pack".into(),to:"target/new".into(),
+            plan:GltfFolderMovePreview { assets:Vec::new(),files_in_subtree:0 },
+        };
+        panel.folder_move_result("pack","target/new",Ok(prepared.clone()));
+        let (_,confirm) = render(&mut panel,vec![]);
+        click(&mut panel,confirm);
+        assert_eq!(panel.take_requests(),vec![AssetRequest::ConfirmFolderMove(prepared)]);
+        panel.folder_move_result("pack","target/new",Err("target folder already exists".into()));
+        let (_,confirm) = render(&mut panel,vec![]);
+        click(&mut panel,confirm);
+        assert!(panel.take_requests().is_empty());
+        assert_eq!(panel.folder_move.as_ref().unwrap().error.as_deref(),Some("target folder already exists"));
     }
 }

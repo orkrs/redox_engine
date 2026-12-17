@@ -70,3 +70,14 @@ pub use recovery_dialog::{
 pub use reference_panel::ReferenceViewerPanel;
 pub use validation_model::{SeverityFilter, ValidationPanelAction, ValidationPanelModel};
 pub use validation_panel::ValidationPanel;
+
+pub mod skin_preview;
+pub use skin_preview::SkinPreviewClips;
+
+/// Inspector authoring for a scene-local translation track.
+mod authored_preview_ui;
+pub mod local_yaw_track;
+pub mod scale_track;
+pub mod translation_track;
+
+mod translation_track_lane;

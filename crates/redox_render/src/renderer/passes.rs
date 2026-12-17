@@ -59,12 +59,20 @@ impl Renderer {
             normal_render_pass.set_pipeline(&self.normal_pass.pipeline);
             normal_render_pass.set_bind_group(0, &self.normal_bind_group, &[]);
             let graphs = Some(&self.matgraphs);
-            let mut on_graph = false;
+            let mut on_special = false;
             for run in batching::runs(
                 objects.len(),
-                |i| self.main_vis_scratch[i],
+                |i| {
+                    self.main_vis_scratch[i]
+                        && !self.registry.skips_opaque_pass(objects[i].material_index)
+                },
                 |a, b| {
                     objects[a].mesh_index == objects[b].mesh_index
+                        && crate::pass::normal::NormalPass::can_batch(
+                            &self.registry,
+                            objects[a].material_index,
+                            objects[b].material_index,
+                        )
                         && batch_compatible(
                             graphs,
                             objects[a].material_index,
@@ -81,13 +89,20 @@ impl Renderer {
                             params,
                             &[],
                         );
-                        on_graph = true;
+                        on_special = true;
                     }
-                    None if on_graph => {
-                        normal_render_pass.set_pipeline(&self.normal_pass.pipeline);
-                        on_graph = false;
+                    None => {
+                        if let Some((pipeline, params)) =
+                            self.normal_pass.mask_binding(&self.registry, material)
+                        {
+                            normal_render_pass.set_pipeline(pipeline);
+                            normal_render_pass.set_bind_group(1, params, &[]);
+                            on_special = true;
+                        } else if on_special {
+                            normal_render_pass.set_pipeline(&self.normal_pass.pipeline);
+                            on_special = false;
+                        }
                     }
-                    None => {}
                 }
                 if let Some(gpu_mesh) = self
                     .registry

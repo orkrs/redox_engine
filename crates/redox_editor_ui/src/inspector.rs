@@ -468,3 +468,189 @@ fn commit(
 ) {
     let _ = record_component_transaction(undo, registry, world, "Inspector", commands);
 }
+
+/// Replace a missing saved mesh only on the inspected entity. Nothing is
+/// written to disk; the ordinary scene save persists the new GUID/path.
+fn rebind_missing_mesh(
+    registry: &TypeRegistry, world: &mut World, undo: &mut UndoStack, entity: Entity,
+    assets: &redox_asset::AssetRegistry, asset: redox_asset::AssetGuid,
+) -> Result<(),String> {
+    use redox_reflect::Reflect;
+    use redox_scene::AssetRefs;
+    let before = world.get_component::<AssetRefs>(entity).ok_or("No stored asset references")?.clone();
+    let old = before.get("MeshHandle").ok_or("No stored mesh reference")?;
+    if mesh_reference_exists(assets,old) {
+        return Err("The inspected mesh reference is not missing".into());
+    }
+    let path = assets.path_of(asset).ok_or("Selected mesh is no longer registered")?;
+    if !std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+        ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb"))
+    {
+        return Err("Select a registered glTF or GLB mesh in Assets".into());
+    }
+    let full = assets.root().join(path);
+    let canonical_root = assets.root().canonicalize().map_err(|error| error.to_string())?;
+    if !full.canonicalize().map_err(|error| error.to_string())?.starts_with(canonical_root)
+        || assets.read_meta(path).map_err(|error| error.to_string())?.guid != asset
+    {
+        return Err("The selected mesh was replaced or is not inside this project's assets folder".into());
+    }
+    let model = redox_asset::load_scene_from_path(&full).map_err(|error| error.to_string())?;
+    if model.static_draws.as_ref().map_or_else(
+        || model.first_node_primitives().is_empty(), |occs| occs.is_empty())
+    {
+        return Err("The selected mesh has no renderable part in its active scene".into());
+    }
+    let mut after = before.clone();
+    after.set("MeshHandle",Some(asset.to_string()),Some(path.to_owned()));
+    let guid = redox_editor_core::guid::GuidResolver::ensure(world,entity);
+    let cmd = UndoCommand::SetComponent {
+        guid, type_name:AssetRefs::type_name().into(),
+        before:Some(before.to_value()),after:Some(after.to_value()),
+    };
+    cmd.apply(world,registry).map_err(|error| error.to_string())?;
+    undo.begin("Replace missing mesh");
+    undo.push(cmd);
+    undo.commit();
+    Ok(())
+}
+
+fn mesh_reference_exists(assets: &redox_asset::AssetRegistry, reference: &redox_scene::AssetRef) -> bool {
+    if let Some(guid) = reference.guid.as_deref() {
+        // Do not accept an unrelated namesake at the stale path hint.
+        return guid.parse().ok().and_then(|guid| assets.path_of(guid))
+            .is_some_and(|path| assets.root().join(path).is_file()
+                && assets.read_meta(path).is_ok_and(|meta| meta.guid.to_string()==guid));
+    }
+    reference.path.as_deref().is_some_and(|path| assets.root().join(path).is_file())
+}
+
+/// Show an explicit, single-selection repair for missing mesh assets.
+pub fn show_missing_mesh(
+    ui: &mut Ui, registry: &TypeRegistry, world: &mut World, undo: &mut UndoStack,
+    entity: Entity, assets: &redox_asset::AssetRegistry, replacement: Option<redox_asset::AssetGuid>,
+) -> Option<egui::Response> {
+    let reference = world.get_component::<redox_scene::AssetRefs>(entity)?.get("MeshHandle")?;
+    if mesh_reference_exists(assets,reference) {
+        return None;
+    }
+    ui.separator();
+    ui.strong("Missing mesh");
+    if let Some(path) = &reference.path { ui.label(path); }
+    ui.weak("Select a replacement glTF or GLB in Assets. Only this object's mesh changes.");
+    let chosen = replacement.and_then(|guid| assets.path_of(guid).map(|path| (guid,path)));
+    let enabled = chosen.is_some_and(|(_,path)| std::path::Path::new(path).extension().and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")));
+    if let Some((_,path)) = chosen { ui.label(format!("Replacement: {path}")); }
+    let response = ui.add_enabled(enabled,egui::Button::new("Replace missing mesh"));
+    let error_id = ui.make_persistent_id(("missing-mesh-error",entity.id(),entity.generation(),replacement));
+    if response.clicked() && let Some((guid,_)) = chosen {
+        let result = rebind_missing_mesh(registry,world,undo,entity,assets,guid);
+        ui.data_mut(|data| {
+            if let Err(error) = result { data.insert_temp(error_id,error); }
+            else { data.remove::<String>(error_id); }
+        });
+    }
+    if let Some(error) = ui.data(|data| data.get_temp::<String>(error_id)) {
+        ui.colored_label(Color32::LIGHT_RED,error);
+    }
+    Some(response)
+}
+
+#[cfg(test)]
+mod missing_mesh_tests {
+    use super::*;
+    use redox_editor_core::guid::GuidResolver;
+    use redox_editor_scene::SceneDocument;
+    use redox_scene::AssetRefs;
+
+    #[test]
+    fn rebind_from_inspector_repairs_only_one_saved_mesh_reference() {
+        let root = std::env::temp_dir().join(format!("redox-missing-mesh-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../redox_asset/tests/data/gltf_node_instances.gltf");
+        let bytes = std::fs::read(data).unwrap();
+        std::fs::write(root.join("old.gltf"),&bytes).unwrap();
+        let replacement_bytes = String::from_utf8(bytes.clone()).unwrap()
+            .replacen(r#""scene":0"#,r#""scene":1"#,1).into_bytes();
+        assert_ne!(replacement_bytes,bytes);
+        std::fs::write(root.join("replacement.gltf"),&replacement_bytes).unwrap();
+        std::fs::write(root.join("broken.gltf"),b"{").unwrap();
+        let (assets,_) = redox_asset::AssetRegistry::scan(&root).unwrap();
+        let old = assets.guid_of("old.gltf").unwrap().to_string();
+        let mut registry = TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let mut source = World::new();
+        let refs = |guid: &str,path: &str| {
+            let mut r = AssetRefs::default();
+            r.set("MeshHandle",Some(guid.into()),Some(path.into()));
+            r
+        };
+        let mut actors = Vec::new();
+        for _ in 0..2 {
+            let entity = source.spawn();
+            source.add_component(entity,redox_render::MeshHandle::default());
+            source.add_component(entity,refs(&old,"old.gltf"));
+            actors.push(GuidResolver::ensure(&mut source,entity));
+        }
+        let scene = root.join("original.scene.ron");
+        SceneDocument::new("Original").save_as(&scene,&registry,&mut source).unwrap();
+        let saved = std::fs::read(&scene).unwrap();
+        std::fs::remove_file(root.join("old.gltf.meta")).unwrap();
+        let (assets,_) = redox_asset::AssetRegistry::scan(&root).unwrap();
+        assert_ne!(assets.guid_of("old.gltf").unwrap().to_string(),old);
+        let replacement = assets.guid_of("replacement.gltf").unwrap();
+        let mut world = World::new();
+        crate::file_menu::open_project_level(&scene,&registry,&mut world,&root).unwrap();
+        let actor = GuidResolver::resolve(&world,actors[0]).unwrap();
+        let peer = GuidResolver::resolve(&world,actors[1]).unwrap();
+        let check = |world: &World,entity,guid: &str,path: &str| {
+            assert_eq!(world.get_component::<AssetRefs>(entity),Some(&refs(guid,path)));
+        };
+        check(&world,actor,&old,"old.gltf");
+        check(&world,peer,&old,"old.gltf");
+        let mut undo = UndoStack::default();
+        assert!(rebind_missing_mesh(&registry,&mut world,&mut undo,actor,&assets,assets.guid_of("broken.gltf").unwrap()).is_err());
+        assert!(undo.entries().is_empty());
+        check(&world,actor,&old,"old.gltf");
+
+        let ctx = egui::Context::default();
+        let render = |world: &mut World,undo: &mut UndoStack,events| {
+            let mut rect = egui::Rect::ZERO;
+            let mut out = ctx.run_ui(egui::RawInput {events,..Default::default()},|ui| {
+                rect = show_missing_mesh(ui,&registry,world,undo,actor,&assets,Some(replacement))
+                    .map_or(egui::Rect::ZERO,|response| response.rect);
+            });
+            out.textures_delta.clear();
+            rect
+        };
+        let button = render(&mut world,&mut undo,vec![]);
+        assert!(button.width()>0.0,"stale path namesake must not hide the missing mesh control");
+        for pressed in [true,false] {
+            let pos = button.center();
+            render(&mut world,&mut undo,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(undo.entries().len(),1);
+        assert!(render(&mut world,&mut undo,vec![]).width()==0.0);
+        let chosen = replacement.to_string();
+        check(&world,actor,&chosen,"replacement.gltf");
+        check(&world,peer,&old,"old.gltf");
+        assert_eq!(std::fs::read(&scene).unwrap(),saved);
+        assert!(undo.undo(&mut world,&registry));
+        check(&world,actor,&old,"old.gltf");
+        assert!(undo.redo(&mut world,&registry));
+        check(&world,actor,&chosen,"replacement.gltf");
+        let repaired = root.join("repaired.scene.ron");
+        SceneDocument::new("Repaired").save_as(&repaired,&registry,&mut world).unwrap();
+        let mut reopened = World::new();
+        crate::file_menu::open_project_level(&repaired,&registry,&mut reopened,&root).unwrap();
+        check(&reopened,GuidResolver::resolve(&reopened,actors[0]).unwrap(),&chosen,"replacement.gltf");
+        check(&reopened,GuidResolver::resolve(&reopened,actors[1]).unwrap(),&old,"old.gltf");
+        assert_eq!(std::fs::read(&scene).unwrap(),saved);
+        assert_eq!(std::fs::read(root.join("old.gltf")).unwrap(),bytes);
+        assert_eq!(std::fs::read(root.join("replacement.gltf")).unwrap(),replacement_bytes);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

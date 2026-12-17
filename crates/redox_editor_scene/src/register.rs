@@ -1,7 +1,7 @@
 //! Registration of the scene component types for reflection, saving and the inspector.
 
 use redox_ecs::{Entity, World};
-use redox_editor_core::markers::{EditorFolder, Locked};
+use redox_editor_core::markers::{EditorFolder, Locked, SceneAnimationPreview};
 use redox_editor_core::selection::Visibility;
 use redox_gameplay::AttributeSet;
 use redox_physics::Velocity;
@@ -58,6 +58,10 @@ pub fn register_scene_components(registry: &mut TypeRegistry) {
     registry.register::<Visibility>();
     registry.register::<Locked>();
     registry.register::<EditorFolder>();
+    registry.register::<SceneAnimationPreview>();
+    registry.register::<redox_editor_core::translation_track::TranslationXTrack>();
+    registry.register::<redox_editor_core::scale_track::ScaleXTrack>();
+    registry.register::<redox_editor_core::local_yaw_track::LocalYawTrack>();
     registry.override_read("MeshHandle", |world, entity| {
         read_handle_value(world, entity, "MeshHandle")
     });

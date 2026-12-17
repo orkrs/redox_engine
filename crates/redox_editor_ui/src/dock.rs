@@ -458,8 +458,24 @@ impl TabViewer for TabViewerImpl<'_> {
                     &mut undo,
                     &self.ui_ctx.core.log,
                 );
+                if let [entity] = entities.as_slice() {
+                    if let Some(service) = self.assets.as_deref() {
+                        let replacement = self.ui_ctx.assets.lock().model.selected().map(|entry| entry.guid);
+                        let _ = crate::inspector::show_missing_mesh(
+                            ui,&registry,&mut world,&mut undo,*entity,service.registry(),replacement,
+                        );
+                    }
+                    let _ = crate::skin_preview::show(ui, &mut world, *entity, &mut undo);
+                    crate::translation_track::show(ui, &mut world, *entity, &mut undo);
+                    crate::scale_track::show(ui, &mut world, *entity, &mut undo);
+                    crate::local_yaw_track::show(ui, &mut world, *entity, &mut undo);
+                }
             }
-            Tab::UndoHistory => UndoHistoryPanel::show(ui, &self.ui_ctx.core),
+            Tab::UndoHistory => {
+                if let Some(position) = UndoHistoryPanel::show(ui, &self.ui_ctx.core) {
+                    *self.ui_ctx.pending_history_jump.lock() = Some(position);
+                }
+            }
             Tab::AssetBrowser => {
                 let mut panel = self.ui_ctx.assets.lock();
                 if let Some(req) = panel.show(ui) {
@@ -476,7 +492,16 @@ impl TabViewer for TabViewerImpl<'_> {
                     shell.focus(path);
                 }
                 if let Some(retry) = shell.show(ui, service.import_log_mut()) {
-                    let _ = service.retry_import(&retry);
+                    match retry {
+                        crate::import_log_panel::ImportLogRetry::Import(path) => {
+                            let _ = service.retry_import(&path);
+                        }
+                        crate::import_log_panel::ImportLogRetry::Ktx2Encode(source) => {
+                            if let Err(error) = service.encode_ktx2(&source) {
+                                self.ui_ctx.log(format!("[ERROR] KTX2 encode retry: {error}"));
+                            }
+                        }
+                    }
                 }
             }
             Tab::ReferenceViewer => {
@@ -582,6 +607,11 @@ impl TabViewer for TabViewerImpl<'_> {
                         .get(graph.active_clip)
                         .map(|c| c.name.clone());
                     let skinned_time = primary.and_then(|e| {
+                        // This demonstration graph must not select its own
+                        // demo clip on an imported Asset Browser preview.
+                        if world.get_component::<crate::SkinPreviewClips>(e).is_some() {
+                            return None;
+                        }
                         world
                             .get_component_mut::<redox_anim::SkinnedMesh>(e)
                             .map(|s| {

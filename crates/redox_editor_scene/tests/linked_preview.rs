@@ -1,0 +1,112 @@
+use redox_ecs::{Parent, World, set_parent};
+use redox_editor_scene::{SceneDocument, register_scene_components, linked_preview::*};
+use redox_math::{Transform, Vec3};
+use redox_reflect::TypeRegistry;
+use redox_scene::EntityGuid;
+
+#[test]
+fn separate_instances_reopen_from_same_source_with_saved_root_override() {
+    let dir = std::env::temp_dir().join(format!("redox-linked-preview-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source=dir.join("Source.scene.ron");
+    let consumer=dir.join("Consumer.linked.ron");
+    let mut registry=TypeRegistry::new();
+    register_scene_components(&mut registry);
+    let mut original=World::new();
+    let root=original.spawn();
+    let part=original.spawn();
+    original.add_component(root, EntityGuid(1));
+    original.add_component(part, EntityGuid(2));
+    original.add_component(root, Transform::default());
+    original.add_component(part, Transform {translation:Vec3::X,..Default::default()});
+    set_parent(&mut original,part,root);
+    let mut doc=SceneDocument::new("source");
+    doc.save_as(&source,&registry,&mut original).unwrap();
+    let input=LinkedPreview {instances: [(10,Some([4.,0.,0.])),(20,None)].into_iter().map(|(base, root_translation)| LinkedPreviewInstance {
+        source:"Source.scene.ron".into(), root_translation,
+        actors: vec![(EntityGuid(1),EntityGuid(base)),(EntityGuid(2),EntityGuid(base+1))],
+    }).collect()};
+    let bytes=ron::to_string(&input).unwrap();
+    std::fs::write(&consumer,&bytes).unwrap();
+    let read = |world:&World, id| {
+        let entity=world.all_entities().find(|&e| world.get_component::<EntityGuid>(e)==Some(&EntityGuid(id))).unwrap();
+        (world.get_component::<Transform>(entity).unwrap().translation.x,
+            world.get_component::<Parent>(entity).and_then(|p| world.get_component::<EntityGuid>(p.0)).copied())
+    };
+    let mut world=World::new();
+    open_linked_preview(&consumer,&registry,&mut world).unwrap();
+    assert_eq!(read(&world,10),(4.,None));
+    assert_eq!(read(&world,20),(0.,None));
+    assert_eq!(read(&world,11),(1.,Some(EntityGuid(10))));
+    assert_eq!(read(&world,21),(1.,Some(EntityGuid(20))));
+    original.get_component_mut::<Transform>(part).unwrap().translation.x=7.;
+    doc.save(&registry,&mut original).unwrap();
+    let original_bytes=std::fs::read(&source).unwrap();
+    open_linked_preview(&consumer,&registry,&mut world).unwrap();
+    assert_eq!(read(&world,10),(4.,None)); assert_eq!(read(&world,20),(0.,None));
+    assert_eq!(read(&world,11),(7.,Some(EntityGuid(10)))); assert_eq!(read(&world,21),(7.,Some(EntityGuid(20))));
+    assert_eq!(std::fs::read(&source).unwrap(),original_bytes);
+    assert_eq!(std::fs::read_to_string(&consumer).unwrap(),bytes);
+    let mut session=LinkedAuthoring::open(&consumer,&registry).unwrap();
+    assert!(session.set_root_translation(0,Some([9.,0.,0.]),&registry).unwrap());
+    assert!(session.dirty());
+    assert_eq!(read(session.preview(),10),(9.,None));
+    assert_eq!(read(session.preview(),20),(0.,None));
+    assert!(!session.set_root_translation(0,Some([9.,0.,0.]),&registry).unwrap());
+    assert!(session.set_root_translation(0,Some([f32::NAN,0.,0.]),&registry).is_err());
+    assert!(session.undo(&registry).unwrap());
+    assert!(!session.dirty());
+    assert_eq!(read(session.preview(),10),(4.,None));
+    assert!(session.redo(&registry).unwrap());
+    assert_eq!(read(session.preview(),10),(9.,None));
+    session.save(&registry).unwrap();
+    assert!(!session.dirty());
+    assert_eq!(std::fs::read(&source).unwrap(),original_bytes);
+    let mut reopened=LinkedAuthoring::open(&consumer,&registry).unwrap();
+    assert_eq!(read(reopened.preview(),10),(9.,None));
+    assert_eq!(read(reopened.preview(),21),(7.,Some(EntityGuid(20))));
+    assert!(reopened.add_instance("../Missing.scene.ron",&registry).is_err());
+    let index=reopened.add_instance("Source.scene.ron",&registry).unwrap();
+    let added=reopened.instances()[index].actors.clone();
+    assert_eq!(added.len(),2);
+    assert!(added.iter().all(|(_,guid)| ![10,11,20,21].contains(&guid.0)));
+    assert!(reopened.undo(&registry).unwrap());
+    assert_eq!(reopened.instances().len(),2);
+    assert!(reopened.redo(&registry).unwrap());
+    assert_eq!(reopened.instances()[index].actors,added);
+    reopened.remove_instance(index,&registry).unwrap();
+    assert!(reopened.undo(&registry).unwrap());
+    assert_eq!(reopened.instances()[index].actors,added);
+    assert!(reopened.redo(&registry).unwrap());
+    assert_eq!(reopened.instances().len(),2);
+    let saved=std::fs::read_to_string(&consumer).unwrap();
+    assert!(saved.contains("Source.scene.ron") && !saved.contains("components"));
+    assert!(reopened.set_root_translation(0,Some([8.,0.,0.]),&registry).unwrap());
+    original.get_component_mut::<Transform>(part).unwrap().translation.x=6.;
+    doc.save(&registry,&mut original).unwrap();
+    let revision=reopened.preview_revision();
+    reopened.refresh_sources(&registry).unwrap();
+    assert_ne!(reopened.preview_revision(),revision);
+    assert!(reopened.dirty());
+    assert_eq!(read(reopened.preview(),10),(8.,None));
+    assert_eq!(read(reopened.preview(),21),(6.,Some(EntityGuid(20))));
+    let revision=reopened.preview_revision();
+    std::fs::write(&source,"broken source").unwrap();
+    assert!(reopened.refresh_sources(&registry).is_err());
+    assert_eq!(reopened.preview_revision(),revision);
+    assert_eq!(read(reopened.preview(),21),(6.,Some(EntityGuid(20))));
+    std::fs::write(&source,&original_bytes).unwrap();
+    std::fs::write(&consumer,format!("{saved}\n")).unwrap();
+    assert!(reopened.save(&registry).is_err());
+    assert_eq!(std::fs::read_to_string(&consumer).unwrap(),format!("{saved}\n"));
+    std::fs::remove_file(&source).unwrap();
+    assert!(reopened.undo(&registry).is_err());
+    assert_eq!(read(reopened.preview(),10),(8.,None));
+    std::fs::write(&source,&original_bytes).unwrap();
+    assert!(reopened.undo(&registry).unwrap());
+    assert_eq!(read(reopened.preview(),10),(9.,None));
+    std::fs::remove_file(&source).unwrap();
+    assert!(open_linked_preview(&consumer,&registry,&mut world).is_err());
+    assert_eq!(read(&world,10),(4.,None)); assert_eq!(read(&world,21),(7.,Some(EntityGuid(20))));
+    std::fs::remove_dir_all(dir).unwrap();
+}

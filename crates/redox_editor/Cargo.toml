@@ -18,6 +18,7 @@ editor-git = ["redox_editor_scene/editor-git"]
 shader-hot-reload = ["redox_render/shader-hot-reload"]
 
 [dependencies]
+redox_anim = { path = "../redox_anim", version = "0.2.0+wgpu" }
 redox_editor_core = { path = "../redox_editor_core", version = "0.2.0+wgpu" }
 redox_editor_viewport = { path = "../redox_editor_viewport", version = "0.2.0+wgpu" }
 redox_editor_scene = { path = "../redox_editor_scene", version = "0.2.0+wgpu" }

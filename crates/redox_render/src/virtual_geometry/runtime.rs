@@ -727,8 +727,12 @@ impl VGSystem {
         &self.stats
     }
 
-    /// Returns `true` if any instances are registered.
+    /// Whether a visibility pass should run for CPU-counted meshlets or
+    /// live DAG instances with GPU-counted (or last-frame) commands.
     pub fn has_content(&self) -> bool {
-        self.indirect.count > 0 || self.dag_draw_count() > 0
+        self.indirect.count > 0
+            || (self.config.dag_traverse
+                && self.dag_instance_count() > 0
+                && (self.has_counted_dag() || self.dag_draw_count() > 0))
     }
 }

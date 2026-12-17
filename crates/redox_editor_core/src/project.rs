@@ -92,6 +92,18 @@ pub struct ProjectOpenOptions {
     pub loadable_plugins: Vec<String>,
 }
 
+/// Environment source for the editor viewport; does not author game lighting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewportLighting {
+    /// Prefer project-baked IBL, then conventional project HDR files.
+    #[default]
+    Project,
+    /// Use the neutral built-in fallback, ignoring optional project HDRs.
+    Neutral,
+    /// Use exactly this HDR relative to the project root, or neutral on failure.
+    Hdr(String),
+}
+
 /// Contents of `project.ron`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -107,6 +119,9 @@ pub struct ProjectManifest {
     /// Assets folder, relative to the root.
     #[serde(default = "default_assets_root")]
     pub assets_root: String,
+    /// Preview-only environment source. Older projects retain project discovery.
+    #[serde(default)]
+    pub viewport_lighting: ViewportLighting,
     /// Names of the plugins the project asks for.
     #[serde(default)]
     pub plugins: Vec<String>,
@@ -212,7 +227,7 @@ impl ProjectContext {
         name: &str,
         template: ProjectTemplate,
     ) -> Result<Self, ProjectError> {
-        let root = root.as_ref().to_path_buf();
+        let root = std::path::absolute(root.as_ref()).map_err(|source| io_error(root.as_ref(), source))?;
         let manifest_path = root.join(MANIFEST_FILE);
         if manifest_path.exists() {
             return Err(ProjectError::AlreadyExists {
@@ -239,6 +254,7 @@ impl ProjectContext {
             engine_version: ENGINE_VERSION.to_string(),
             start_scene,
             assets_root: DEFAULT_ASSETS_ROOT.to_string(),
+            viewport_lighting: ViewportLighting::default(),
             plugins: Vec::new(),
             build_profiles: Vec::new(),
             created: now.clone(),
@@ -274,7 +290,12 @@ impl ProjectContext {
     /// Older supported manifests are kept in their original form; regular editor open
     /// remains responsible for any migration on disk.
     pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, ProjectError> {
-        Self::open_impl(root.as_ref(), ProjectOpenOptions::default(), false)
+        Self::open_read_only_with_options(root, ProjectOpenOptions::default())
+    }
+
+    /// Reads without writes, using the supplied known-plugin list.
+    pub fn open_read_only_with_options(root: impl AsRef<Path>, options: ProjectOpenOptions) -> Result<Self, ProjectError> {
+        Self::open_impl(root.as_ref(), options, false)
     }
 
     fn open_impl(
@@ -282,7 +303,7 @@ impl ProjectContext {
         options: ProjectOpenOptions,
         migrate_on_disk: bool,
     ) -> Result<Self, ProjectError> {
-        let root = root.to_path_buf();
+        let root = std::path::absolute(root).map_err(|source| io_error(root, source))?;
         let manifest_path = root.join(MANIFEST_FILE);
         let text = fs::read_to_string(&manifest_path).map_err(|source| {
             if source.kind() == ErrorKind::NotFound {
@@ -359,7 +380,11 @@ impl ProjectContext {
     /// Sets `last_opened` to the current time and writes the manifest.
     pub fn mark_opened(&mut self) -> Result<(), ProjectError> {
         self.manifest.last_opened = utc_now();
-        self.save_manifest()
+        if compare_engine_version(&self.manifest.engine_version)? == Ordering::Less {
+            migrate(&self.root.join(MANIFEST_FILE), &mut self.manifest)
+        } else {
+            self.save_manifest()
+        }
     }
 
     /// Every `*.scene.ron` file under the root, sorted; the private folder is skipped.

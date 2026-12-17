@@ -127,7 +127,10 @@ impl Renderer {
         };
         for run in batching::runs(
             objects.len(),
-            |i| visibility.is_empty() || visibility[i],
+            |i| {
+                (visibility.is_empty() || visibility[i])
+                    && !self.registry.skips_opaque_pass(objects[i].material_index)
+            },
             same,
         ) {
             let obj = &objects[run.start as usize];
@@ -186,6 +189,9 @@ impl Renderer {
         let mut calls = 0u32;
         let mut on_graph = false;
         for (gi, &(mesh_slot, material_slot)) in self.forward_cull.groups().iter().enumerate() {
+            if self.registry.skips_opaque_pass(material_slot) {
+                continue;
+            }
             if let Some((pipeline, params_bg)) = self.matgraphs.binding(material_slot) {
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(
@@ -245,8 +251,8 @@ impl Renderer {
 
     /// Draws alpha-blended objects into the HDR target with depth read-only.
     ///
-    /// Objects are sorted back-to-front by distance from the camera
-    /// (farthest drawn first) so alpha compositing order is correct.
+    /// Objects are sorted back-to-front by radial distance in perspective
+    /// and by the view-axis depth of their nearest bounds in orthographic views.
     /// Instance indices stay GLOBAL — they index the model storage buffer,
     /// which holds all objects, not just the transparent ones.
     pub fn record_draw_transparent(
@@ -260,6 +266,13 @@ impl Renderer {
             self.camera_uniform.camera_pos[1],
             self.camera_uniform.camera_pos[2],
         );
+
+        // A parallel projection has no perspective eye: a lateral offset
+        // must not change the order of two depth-separated surfaces.
+        let ortho_z = (self.camera_uniform.proj[3][3].abs() > 0.5).then(|| {
+            let view = self.camera_uniform.view;
+            (Vec3::new(view[0][2], view[1][2], view[2][2]), view[3][2])
+        });
 
         // Collect visible alpha-blended object indices with their distance
         // into the reused scratch buffer (F12-06).
@@ -279,7 +292,14 @@ impl Renderer {
                 })
                 .map(|(i, obj)| {
                     let c = obj.bounds.center();
-                    (i, (c - cam_pos).length_squared())
+                    let depth = match ortho_z {
+                        Some((axis, translation)) => {
+                            let half_extent = (obj.bounds.max - obj.bounds.min) * 0.5;
+                            -(axis.dot(c) + translation) - axis.abs().dot(half_extent)
+                        }
+                        None => (c - cam_pos).length_squared(),
+                    };
+                    (i, depth)
                 }),
         );
         let order = &mut self.transparent_order_scratch;
@@ -307,6 +327,14 @@ impl Renderer {
                 Some((pipeline, params)) => {
                     render_pass.set_pipeline(pipeline);
                     render_pass.set_bind_group(GraphPass::Alpha.params_group(), params, &[]);
+                    on_graph = true;
+                }
+                None if self
+                    .registry
+                    .legacy_material(obj.material_index)
+                    .is_some_and(|material| material.straight_alpha && material.double_sided) =>
+                {
+                    render_pass.set_pipeline(&self.transparent_pass.double_sided_pipeline);
                     on_graph = true;
                 }
                 None if on_graph => {

@@ -1,9 +1,9 @@
 //! Per-frame work: input-driven camera, deferred editor requests, viewport render,
 //! egui pass and presentation.
 
-use super::EditorApp;
+use super::{EditorApp, assets::{apply_editor_history, HistoryAction}};
 use crate::commands::resolve_entity;
-use crate::render_entities::collect_viewport_draws;
+use crate::render_entities::collect_editor_viewport_draws;
 use crate::render_host::{RenderHost, SharedGpu};
 use redox_editor_core::builtin_commands::record_spawn;
 use redox_editor_core::settings::{EditorSettings, SETTINGS_FILE};
@@ -18,21 +18,184 @@ use redox_editor_viewport::{
 use redox_math::{Mat4, Transform, Vec3};
 use std::time::Instant;
 
+// The Asset Browser remains the ordinary placement entry point. Exposing a
+// clip here requires only editor-local state; the source asset stays unchanged.
+pub(crate) fn imported_preview(path: &std::path::Path) -> Option<redox_editor_ui::SkinPreviewClips> {
+    let bytes = std::fs::read(path).ok()?;
+    if !redox_anim::gltf_import::has_skinned_mesh(&bytes) {
+        return None;
+    }
+    import_preview_catalog(path).ok().flatten()
+}
+
+fn import_preview_catalog(path: &std::path::Path) -> Result<Option<redox_editor_ui::SkinPreviewClips>, String> {
+    let Some(model) = crate::render_host::load_rig(path)? else { return Ok(None) };
+    let clips: Vec<_> = model.clips.iter()
+        .filter(|clip| clip.duration.is_finite() && clip.duration >= 0.0)
+        .map(|clip| (clip.name.clone(), clip.duration))
+        .collect();
+    Ok((!clips.is_empty()).then_some(redox_editor_ui::SkinPreviewClips(clips)))
+}
+
+type SceneAnimationPreview = redox_editor_core::markers::SceneAnimationPreview;
+
+fn registered_ref(
+    requested: &std::path::Path,
+    assets: &redox_asset::AssetRegistry,
+) -> Option<(String, String)> {
+    let root = assets.root().canonicalize().ok()?;
+    let file = requested.canonicalize().ok()?;
+    let relative = file.strip_prefix(root).ok()?.components()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?.join("/");
+    let guid = assets.guid_of(&relative)?;
+    Some((guid.to_string(), relative))
+}
+
+pub(crate) fn place_asset_preview(
+    world: &mut redox_ecs::World,
+    req: &redox_editor_ui::AssetSpawnRequest,
+    label: &str,
+    preview: Option<redox_editor_ui::SkinPreviewClips>,
+    assets: Option<&redox_asset::AssetRegistry>,
+) -> redox_ecs::Entity {
+    let entity = world.spawn();
+    world.add_component(entity, Transform::default());
+    if req.kind == AssetKind::Mesh {
+        if let Some((guid, path)) = assets.and_then(|assets| registered_ref(&req.path, assets)) {
+            let mut refs = redox_scene::AssetRefs::default();
+            refs.set("MeshHandle", Some(guid), Some(path));
+            world.add_component(entity, redox_render::MeshHandle::default());
+            world.add_component(entity, refs);
+            world.add_component(entity, redox_scene::Name(label.to_owned()));
+        } else {
+            // An unregistered external preview is not a portable scene asset.
+            world.add_component(entity, EditorMeshProxy {
+                path: req.path.clone(),
+                label: Some(label.to_owned()),
+            });
+        }
+    }
+    if let Some(preview) = preview {
+        world.add_component(entity, SceneAnimationPreview {
+            clip: preview.0[0].0.clone(),
+            time: 0.0,
+        });
+        world.add_component(entity, preview);
+    }
+    entity
+}
+
+#[derive(Clone, Debug)]
+struct CatalogWatch {
+    path: std::path::PathBuf,
+    next: Instant,
+    files: Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>,
+}
+
+/// Restores the selected entity's transient clip catalog from its durable
+/// reference and saved choice; it never replaces the saved clip or playhead.
+pub(crate) fn sync_preview_catalog(
+    world: &mut redox_ecs::World,
+    entity: redox_ecs::Entity,
+    assets: &redox_asset::AssetRegistry,
+) {
+    if world.get_component::<SceneAnimationPreview>(entity).is_none() {
+        return;
+    }
+    let Some(relative) = world.get_component::<redox_scene::AssetRefs>(entity)
+        .and_then(|refs| refs.get("MeshHandle"))
+        .and_then(|asset| {
+            let guid = asset.guid.as_deref()?.parse().ok()?;
+            assets.path_of(guid)
+        })
+    else {
+        world.remove_component::<CatalogWatch>(entity);
+        world.remove_component::<redox_editor_ui::SkinPreviewClips>(entity);
+        return;
+    };
+    let path = assets.root().join(relative);
+    let stamp = |file: &std::path::Path| {
+        let metadata = std::fs::metadata(file).ok()?;
+        Some((metadata.len(), metadata.modified().ok()?))
+    };
+    let now = Instant::now();
+    if let Some(watch) = world.get_component_mut::<CatalogWatch>(entity)
+        && watch.path == path
+    {
+        if watch.next > now {
+            return;
+        }
+        watch.next = now + std::time::Duration::from_millis(250);
+        if !watch.files.iter().any(|(file, before)| stamp(file) != *before) {
+            return;
+        }
+    }
+    let mut files = redox_asset::loose_gltf_dependencies(&path);
+    files.push(path.clone());
+    let watch = CatalogWatch {
+        path: path.clone(),
+        next: now + std::time::Duration::from_millis(250),
+        files: files.into_iter().map(|file| {
+            let before = stamp(&file);
+            (file, before)
+        }).collect(),
+    };
+    world.add_component(entity, watch);
+    match import_preview_catalog(&path) {
+        Ok(Some(catalog)) => {
+            if let Some(saved) = world.get_component::<SceneAnimationPreview>(entity)
+                .cloned()
+                && let Some(transport) = world.get_component_mut::<redox_editor_core::preview_transport::SkinPreviewTransport>(entity)
+            {
+                transport.synchronize(&saved);
+                if let Some((_, duration)) = catalog.0.iter().find(|(name, _)| name == &saved.clip) {
+                    transport.reconcile_duration(*duration);
+                } else {
+                    transport.playing = false;
+                }
+            }
+            world.add_component(entity, catalog);
+        }
+        Ok(None) => {
+            world.remove_component::<redox_editor_ui::SkinPreviewClips>(entity);
+            world.remove_component::<redox_editor_core::preview_transport::SkinPreviewTransport>(entity);
+        }
+        // Keep the last working catalog during malformed/interrupted edits.
+        Err(_) => {}
+    };
+}
+
 impl EditorApp {
     pub(super) fn on_redraw(&mut self) {
         let frame_start = Instant::now();
+        let preview_delta = self.last_frame.elapsed().as_secs_f32();
         self.tick_camera_and_background();
+        self.ensure_project_assets();
         self.drain_asset_spawn_requests();
         self.tick_autosave();
         self.sync_assets();
         self.handle_timetravel_status();
         self.handle_viewport_requests();
         self.ensure_gpu();
+        self.update_linked_viewport();
         self.handle_world_status_requests();
         self.handle_outliner_actions();
+        let selected = self.core.selection.lock().primary;
+        {
+            let mut world = self.core.world.lock();
+            if let Some(assets) = self.assets.as_ref() {
+                refresh_preview_catalogs(&mut world, selected, assets.registry());
+            }
+            redox_editor_ui::skin_preview::advance_previews(&mut world, preview_delta);
+            redox_editor_ui::translation_track::advance_previews(&mut world, preview_delta);
+        }
         let after_requests = Instant::now();
 
-        let draws = collect_viewport_draws(&self.core.world.lock());
+        let mut draws = collect_editor_viewport_draws(&self.core.world.lock());
+        if let Some(assets) = &self.assets {
+            crate::render_entities::resolve_project_draws(&mut draws, assets.registry());
+        }
         let entities: Vec<(u32, Transform)> =
             draws.iter().map(|d| (d.entity_id, d.transform)).collect();
         let selected_id = self.core.selection.lock().primary.map(|e| e.id());
@@ -54,13 +217,16 @@ impl EditorApp {
         let full_output = self.build_ui();
         let after_ui = Instant::now();
         self.pick_on_click(&entities);
-        {
-            let mut world_guard = self.core.world.lock();
-            let registry_guard = self.core.registry.lock();
-            let mut undo_guard = self.core.undo.lock();
-            if let Some(hotkey) = redox_editor_ui::undo_hotkey(&self.egui_ctx) {
-                undo_guard.apply_hotkey(hotkey, &mut world_guard, &registry_guard);
-            }
+        let history_target = self.ui_ctx.pending_history_jump.lock().take();
+        if let Some(position) = history_target {
+            apply_editor_history(&self.core, self.assets.as_mut(), HistoryAction::Goto(position));
+        }
+        if let Some(hotkey) = redox_editor_ui::undo_hotkey(&self.egui_ctx) {
+            let action = match hotkey {
+                redox_editor_core::undo::UndoHotkey::Undo => HistoryAction::Undo,
+                redox_editor_core::undo::UndoHotkey::Redo => HistoryAction::Redo,
+            };
+            apply_editor_history(&self.core, self.assets.as_mut(), action);
         }
         let after_pick = Instant::now();
         self.present(full_output);
@@ -173,23 +339,16 @@ impl EditorApp {
                     .unwrap_or("asset")
                     .to_string()
             });
-            self.core.undo.lock().begin(format!("Place {label}"));
-            let e = {
-                let mut w = self.core.world.lock();
-                let e = w.spawn(); // undo: tx
-                w.add_component(e, Transform::default()); // undo: tx
-                if req.kind == AssetKind::Mesh {
-                    w.add_component(
-                        // undo: tx
-                        e,
-                        EditorMeshProxy {
-                            path: req.path.clone(),
-                            label: Some(label.clone()),
-                        },
-                    );
-                }
-                e
+            let preview = if req.kind == AssetKind::Mesh {
+                imported_preview(&req.path)
+            } else {
+                None
             };
+            self.core.undo.lock().begin(format!("Place {label}"));
+            let e = place_asset_preview(
+                &mut self.core.world.lock(), &req, &label, preview,
+                self.assets.as_ref().map(|service| service.registry()),
+            );
             record_spawn(&self.core, e);
             self.core.undo.lock().commit();
             self.core.selection.lock().set_primary(Some(e));
@@ -303,6 +462,34 @@ impl EditorApp {
                 }
                 self.ui_ctx.core.status.lock().clear();
             }
+        }
+    }
+
+    fn update_linked_viewport(&mut self) {
+        if !self.linked_scenes.open {
+            if let Some(texture)=self.linked_scenes.preview_texture.take()
+                && let Some(renderer)=self.egui_renderer.as_mut() {
+                renderer.free_texture(&texture);
+            }
+            self.linked_render_host=None;
+            self.linked_scenes.preview_requested=false;
+            self.linked_scenes.follow_edits=false;
+            return;
+        }
+        if !std::mem::take(&mut self.linked_scenes.preview_requested) { return; }
+        let (Some(main),Some(shared),Some(renderer))=(
+            self.render_host.as_ref(),self.shared_gpu.as_ref(),self.egui_renderer.as_mut()
+        ) else { return; };
+        let host=self.linked_render_host.get_or_insert_with(|| {
+            RenderHost::new(main.device().clone(),main.queue().clone(),&shared.adapter,320,240)
+        });
+        let mut camera=self.camera.lock().clone();
+        camera.set_viewport_size(320,240);
+        let assets=self.assets.as_ref().map(|assets| assets.registry());
+        if self.linked_scenes.render_snapshot(host,&camera,assets,assets.map(|a|a.root()))
+            && self.linked_scenes.preview_texture.is_none() {
+            self.linked_scenes.preview_texture=Some(renderer.register_native_texture(
+                host.device(),host.color_view(),wgpu::FilterMode::Linear));
         }
     }
 
@@ -601,6 +788,9 @@ impl EditorApp {
     ) {
         if let Some(host) = self.render_host.as_mut() {
             let cam = self.camera.lock().clone();
+            host.preview_lighting = self.files.project()
+                .map(|project| project.manifest().viewport_lighting.clone())
+                .unwrap_or_default();
             let (project_root, assets_root) = self
                 .files
                 .project()
@@ -906,5 +1096,247 @@ impl EditorApp {
             asset_registry,
             reference_index,
         );
+    }
+}
+
+
+#[cfg(test)]
+mod imported_preview_tests {
+    use super::*;
+
+    #[test]
+    fn asset_placement_exposes_loose_rig_lift_clip() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../redox_asset/tests/data");
+        let preview = imported_preview(&data.join("two_bone_translation_loose.gltf")).unwrap();
+        assert_eq!(preview.0, vec![("Lift".to_string(), 1.0)]);
+    }
+
+    #[test]
+    fn asset_placement_exposes_real_imported_clip_labels_and_duration() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../redox_asset/tests/data");
+        let preview = imported_preview(&data.join("two_bone_translation.gltf")).unwrap();
+        assert_eq!(preview.0, vec![("Lift".to_string(), 1.0)]);
+        assert!(imported_preview(&data.join("gltf_node_instances.gltf")).is_none());
+    }
+}
+
+fn refresh_preview_catalogs(
+    world: &mut redox_ecs::World,
+    selected: Option<redox_ecs::Entity>,
+    assets: &redox_asset::AssetRegistry,
+) {
+    if let Some(entity) = selected {
+        sync_preview_catalog(world,entity,assets);
+    }
+    // Imported transport already ticks when out of Inspector focus. Refresh
+    // that same set before ticking, without waking every idle scene asset.
+    use redox_editor_core::preview_transport::SkinPreviewTransport;
+    let playing: Vec<_> = world.query::<(redox_ecs::Entity, &SkinPreviewTransport)>()
+        .iter(world)
+        .filter_map(|(entity, transport)| (transport.playing && Some(entity) != selected).then_some(entity))
+        .collect();
+    for entity in playing {
+        sync_preview_catalog(world,entity,assets);
+    }
+}
+
+#[cfg(test)]
+mod playing_catalog_tests {
+    use super::*;
+    use redox_editor_core::{GuidResolver, preview_transport::SkinPreviewTransport};
+    use redox_editor_scene::SceneDocument;
+    use redox_editor_ui::{AssetSpawnRequest, SkinPreviewClips};
+
+    #[test]
+    fn hot_reload_of_unselected_actor_does_not_depend_on_inspector() {
+        let root = std::env::temp_dir().join(format!("redox-preview-background-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../redox_asset/tests/data");
+        let bytes = std::fs::read(data.join("mixed_static_lift.gltf")).unwrap();
+        let binary = std::fs::read(data.join("Lift.bin")).unwrap();
+        std::fs::write(root.join("Lift.bin"),&binary).unwrap();
+        let a_path = root.join("a.gltf");
+        let b_path = root.join("b.gltf");
+        std::fs::write(&a_path,&bytes).unwrap();
+        let b_source = String::from_utf8(bytes.clone()).unwrap().replace("Lift.bin","B.bin");
+        let b_binary = root.join("B.bin");
+        std::fs::write(&b_path,&b_source).unwrap();
+        std::fs::write(&b_binary,&binary).unwrap();
+        let (assets,_) = redox_asset::AssetRegistry::scan(&root).unwrap();
+        let mut world = redox_ecs::World::new();
+        let place = |world: &mut redox_ecs::World, path: &std::path::Path| {
+            let req = AssetSpawnRequest::new(path.to_path_buf());
+            place_asset_preview(world,&req,"Actor",imported_preview(path),Some(&assets))
+        };
+        let a = place(&mut world,&a_path);
+        let b = place(&mut world,&b_path);
+        world.get_component_mut::<Transform>(a).unwrap().translation.x = -1.2;
+        world.get_component_mut::<Transform>(b).unwrap().translation.x = 1.2;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+        assert!(adapter.is_some() || std::env::var_os("REDOX_REQUIRE_GPU").is_none());
+        let mut host = adapter.map(|adapter| {
+            let (device,queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: crate::render_host::engine_required_features(&adapter),
+                required_limits: redox_render::renderer::required_device_limits(&adapter.limits()),
+                ..Default::default()
+            })).unwrap();
+            crate::render_host::RenderHost::new(device,queue,&adapter,96,96)
+        });
+        let camera = redox_editor_viewport::EditorCamera {
+            eye: redox_math::Vec3::new(0.0,0.0,5.5), viewport_size: (96,96),
+            ..Default::default()
+        };
+        let mut render = |world: &redox_ecs::World, name: &str| {
+            let host = host.as_mut()?;
+            let mut draws = crate::render_entities::collect_editor_viewport_draws(world);
+            crate::render_entities::resolve_project_draws(&mut draws,&assets);
+            assert_eq!(draws.len(),2);
+            host.render(&camera,&draws,None,redox_editor_viewport::ViewportShading::Unlit,Some(&root),None,Some(world));
+            let png = root.join("frame.png");
+            host.screenshot_to_png(&png).unwrap();
+            let image = image::open(png).unwrap().to_rgba8();
+            if let Some(dir) = std::env::var_os("REDOX_MIXED_SKIN_FRAMES") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                image.save(dir.join(format!("{name}.png"))).unwrap();
+            }
+            let mut masks = [Vec::new(),Vec::new(),Vec::new()];
+            for (x,y,p) in image.enumerate_pixels() {
+                if p[0]>170 && p[1]<15 && p[2]<15 { masks[usize::from(x>=48)].push((x,y)); }
+                if p[1]>170 && p[0]<15 && p[2]<15 { masks[2].push((x,y)); }
+            }
+            host.record_stats(0.0,0.0,&redox_editor_viewport::ViewportShadingPlan::resolve(redox_editor_viewport::ViewportShading::Unlit));
+            Some((masks,host.last_stats.missing_mesh_count))
+        };
+        let ag = GuidResolver::ensure(&mut world,a);
+        let bg = GuidResolver::ensure(&mut world,b);
+        for (actor,time) in [(a,0.125),(b,0.5)] {
+            let pose = world.get_component_mut::<SceneAnimationPreview>(actor).unwrap();
+            pose.time = time;
+            let mut transport = SkinPreviewTransport::new(pose);
+            transport.toggle(1.0);
+            world.add_component(actor,transport);
+        }
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let cold_saved = root.join("cold.scene.ron");
+        SceneDocument::new("Cold").save_as(&cold_saved,&registry,&mut world).unwrap();
+        let authored_scene = std::fs::read(&cold_saved).unwrap();
+        std::fs::remove_file(&b_binary).unwrap();
+        let mut cold = redox_ecs::World::new();
+        redox_editor_ui::file_menu::open_project_level(&cold_saved,&registry,&mut cold,&root).unwrap();
+        let cold_a = GuidResolver::resolve(&cold,ag).unwrap();
+        let cold_b = GuidResolver::resolve(&cold,bg).unwrap();
+        refresh_preview_catalogs(&mut cold,Some(cold_a),&assets);
+        refresh_preview_catalogs(&mut cold,Some(cold_b),&assets);
+        assert!(cold.get_component::<SkinPreviewClips>(cold_b).is_none());
+        let lost = render(&cold,"ColdMissingBin");
+        std::fs::write(&b_binary,&binary).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        refresh_preview_catalogs(&mut cold,Some(cold_b),&assets);
+        let recovered = render(&cold,"ColdBinRecovered");
+        assert_eq!(cold.get_component::<SkinPreviewClips>(cold_b).unwrap().0,vec![("Lift".into(),1.0)]);
+        assert_eq!(cold.get_component::<SceneAnimationPreview>(cold_b).unwrap().time,0.5);
+        assert_eq!(cold.get_component::<SceneAnimationPreview>(cold_a).unwrap().time,0.125);
+        assert!(cold.get_component::<SkinPreviewTransport>(cold_b).is_none());
+        let reference = cold.get_component::<redox_scene::AssetRefs>(cold_b).unwrap().get("MeshHandle").unwrap();
+        let expected_guid = assets.guid_of("b.gltf").unwrap().to_string();
+        assert_eq!((reference.guid.as_deref(),reference.path.as_deref()),(Some(expected_guid.as_str()),Some("b.gltf")));
+        assert_eq!(std::fs::read(&cold_saved).unwrap(),authored_scene);
+        if let (Some((lost,1)),Some((recovered,0))) = (&lost,&recovered) {
+            assert_eq!(lost[0],recovered[0],"independent A did not change");
+            assert!(lost[0].len()>12 && lost[1].is_empty() && recovered[1].len()>12);
+            assert!(lost[2].len()>12 && recovered[2].len()>lost[2].len());
+            eprintln!("cold BIN diagnostic 1 -> 0; A red {} -> {}; B red {} -> {}; prop {} -> {}",
+                lost[0].len(),recovered[0].len(),lost[1].len(),recovered[1].len(),lost[2].len(),recovered[2].len());
+        } else {
+            assert!(std::env::var_os("REDOX_REQUIRE_GPU").is_none(),"cold BIN should report then clear one viewport diagnostic");
+        }
+        let tick = |world: &mut redox_ecs::World, selected| {
+            refresh_preview_catalogs(world,selected,&assets);
+            redox_editor_ui::skin_preview::advance_previews(world,0.125);
+        };
+        tick(&mut world,Some(b));
+        tick(&mut world,Some(a));
+        assert_eq!(world.get_component::<SkinPreviewTransport>(a).unwrap().time,0.375);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(b).unwrap().time,0.75);
+        let before = render(&world,"TwoPlaying");
+        std::fs::write(&b_binary,&binary[..binary.len()-1]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        refresh_preview_catalogs(&mut world,Some(a),&assets);
+        redox_editor_ui::skin_preview::advance_previews(&mut world,0.0625);
+        let broken = render(&world,"OneBinMalformed");
+        assert_eq!(world.get_component::<SkinPreviewClips>(b).unwrap().0,vec![("Lift".into(),1.0)]);
+        assert!(world.get_component::<SkinPreviewTransport>(b).unwrap().playing);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(b).unwrap().time,0.8125);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(a).unwrap().time,0.4375);
+        let mut repaired_bin = binary.clone();
+        repaired_bin[536..540].copy_from_slice(&0.5_f32.to_le_bytes());
+        std::fs::write(&b_binary,&repaired_bin).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        refresh_preview_catalogs(&mut world,Some(a),&assets);
+        redox_editor_ui::skin_preview::advance_previews(&mut world,0.0625);
+        let repaired = render(&world,"IndependentBinRepaired");
+        assert!(world.get_component::<SkinPreviewTransport>(b).unwrap().playing);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(b).unwrap().time,0.875);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(a).unwrap().time,0.5);
+        if let (Some((before,0)),Some((broken,1)),Some((repaired,0))) = (&before,&broken,&repaired) {
+            assert_ne!(before[0],broken[0]);
+            assert_ne!(before[1],broken[1],"last good clip still advances while source is invalid");
+            assert_ne!(broken[0],repaired[0]);
+            assert_ne!(broken[1],repaired[1],"repaired BIN changes only B's clip model");
+            assert_eq!(before[2],broken[2]);
+            assert_eq!(before[2],repaired[2]);
+        } else {
+            assert!(std::env::var_os("REDOX_REQUIRE_GPU").is_none(),"expected diagnostics counts 0 → 1 → 0");
+        }
+        let replacement = b_source.replace(r#""name":"Lift""#,r#""name":"UpdatedLift""#);
+        std::fs::write(&b_path,&replacement).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tick(&mut world,Some(a));
+        let b_clip = world.get_component::<SkinPreviewTransport>(b).unwrap();
+        eprintln!("after unselected reload playing={} time={} catalog={:?}",b_clip.playing,b_clip.time,world.get_component::<SkinPreviewClips>(b).unwrap().0);
+        assert_eq!(world.get_component::<SkinPreviewClips>(b).unwrap().0,vec![("UpdatedLift".into(),1.0)]);
+        assert!(!b_clip.playing);
+        assert_eq!(b_clip.time,0.875);
+        assert_eq!(world.get_component::<SkinPreviewTransport>(a).unwrap().time,0.625);
+        assert_eq!(world.get_component::<SkinPreviewClips>(a).unwrap().0,vec![("Lift".into(),1.0)]);
+        let after = render(&world,"UnselectedReimported");
+        if let (Some((before,_)),Some((after,_))) = (&before,&after) {
+            assert!(before.iter().all(|points| points.len()>12));
+            assert_ne!(before[0],after[0]);
+            assert_ne!(before[1],after[1]);
+            assert_eq!(before[2],after[2]);
+        }
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let saved = root.join("actors.scene.ron");
+        SceneDocument::new("Actors").save_as(&saved,&registry,&mut world).unwrap();
+        let mut live = redox_ecs::World::new();
+        redox_editor_ui::file_menu::open_project_level(&saved,&registry,&mut live,&root).unwrap();
+        for (guid,time,catalog) in [(ag,0.125,"Lift"),(bg,0.5,"UpdatedLift")] {
+            let actor = GuidResolver::resolve(&live,guid).unwrap();
+            refresh_preview_catalogs(&mut live,Some(actor),&assets);
+            let authored = live.get_component::<SceneAnimationPreview>(actor).unwrap();
+            assert_eq!(authored.clip,"Lift");
+            assert_eq!(authored.time,time);
+            assert!(live.get_component::<SkinPreviewTransport>(actor).is_none());
+            assert_eq!(live.get_component::<SkinPreviewClips>(actor).unwrap().0,vec![(catalog.into(),1.0)]);
+        }
+        if let (Some((after,_)),Some((reopened,_))) = (&after,render(&live,"TwoReopened")) {
+            assert_eq!(after[1],reopened[1],"reopened B inherits the edited source's missing-clip bind pose");
+            assert_ne!(after[0],reopened[0],"reopened A uses the saved, not the live, time");
+            assert_eq!(after[2],reopened[2]);
+        }
+        assert_eq!(std::fs::read(&a_path).unwrap(),bytes);
+        assert_eq!(std::fs::read(&b_path).unwrap(),replacement.as_bytes());
+        assert_eq!(std::fs::read(root.join("Lift.bin")).unwrap(),binary);
+        assert_eq!(std::fs::read(&b_binary).unwrap(),repaired_bin);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

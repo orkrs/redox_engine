@@ -197,6 +197,16 @@ fn draw_row(
     reparented
 }
 
+/// Draw the Outliner Duplicate action for the given entity.
+pub fn duplicate_outliner_button(ui: &mut egui::Ui,core: &EditorContext,entity: Entity) -> egui::Response {
+    let response = ui.button("Duplicate");
+    if response.clicked() {
+        core.selection.lock().set_primary(Some(entity));
+        let _ = core.commands.lock().run(core,"duplicate");
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scene_context_menu(
     ui: &mut egui::Ui,
@@ -213,9 +223,7 @@ fn scene_context_menu(
         panel_begin_rename(core, guid);
         ui.close();
     }
-    if ui.button("Duplicate").clicked() {
-        core.selection.lock().set_primary(Some(entity));
-        let _ = core.commands.lock().run(core, "duplicate");
+    if duplicate_outliner_button(ui,core,entity).clicked() {
         ui.close();
     }
     if ui.button("Delete").clicked() {

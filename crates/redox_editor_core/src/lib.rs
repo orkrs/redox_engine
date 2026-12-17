@@ -70,3 +70,10 @@ pub use project::{ProjectOpenOptions, ProjectWarning};
 pub use selection::{Selection, Visibility};
 pub use settings::{EditorSettings, PluginEditorSettings};
 pub use undo::{Clock, SystemClock, UndoCommand, UndoEntry, UndoError, UndoHotkey, UndoStack};
+
+pub mod preview_transport;
+
+/// Scene-authored translation preview keys.
+pub mod local_yaw_track;
+pub mod scale_track;
+pub mod translation_track;

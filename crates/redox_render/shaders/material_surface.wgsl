@@ -8,6 +8,7 @@
 /// Layout identical to `material::MaterialUniform` (group 2 uniform).
 /// `Material.flags` bit: the surface refracts the scene behind it (`sss_params.yz` = ior, strength).
 const MAT_FLAG_REFRACT: u32 = 256u;
+const MAT_FLAG_STRAIGHT_ALPHA: u32 = 4096u;
 
 struct Material {
     base_color: vec4<f32>,
@@ -84,7 +85,12 @@ fn material_surface(in: SurfaceInput, mat: Material, tex: TextureSamples) -> Sur
 
     // Stochastic alpha-to-coverage with blue noise + golden-ratio temporal offset.
     let use_alpha_test = (mat.flags & 16u) != 0u;
-    if (use_alpha_test || alpha < 0.999) {
+    if ((mat.flags & 2048u) != 0u) {
+        if (alpha < mat.sss_params.w) {
+            discard;
+        }
+        alpha = 1.0;
+    } else if ((mat.flags & MAT_FLAG_STRAIGHT_ALPHA) == 0u && (use_alpha_test || alpha < 0.999)) {
         if (alpha < tex.dither) {
             discard;
         }

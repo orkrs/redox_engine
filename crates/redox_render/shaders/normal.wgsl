@@ -15,11 +15,27 @@ struct Model {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> models: array<Model>;
 
+struct MaskMaterial {
+    base_color: vec4<f32>,
+    emissive: vec4<f32>,
+    metallic: f32,
+    roughness: f32,
+    flags: u32,
+    sheen: f32,
+    _material_layers: array<vec4<f32>, 7>,
+    sss_params: vec4<f32>,
+};
+@group(1) @binding(0) var<uniform> mask_material: MaskMaterial;
+@group(1) @binding(1) var mask_layers: texture_2d_array<f32>;
+@group(1) @binding(2) var mask_sampler: sampler;
+
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_normal: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) @interpolate(flat) surface: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) instance_alpha: f32,
 };
 
 struct FragmentOutput {
@@ -38,6 +54,8 @@ fn vs_main(in: CompressedVertIn, @builtin(instance_index) instance_idx: u32) -> 
     let world_pos = mdl.model * vec4<f32>(local_pos, 1.0);
     out.clip_pos = camera.view_proj * world_pos;
     out.world_pos = world_pos.xyz;
+    out.uv = in.uv;
+    out.instance_alpha = mdl.color.a;
     let nm = mdl.normal_matrix;
     out.world_normal = normalize(nm * oct_decode(in.normal_oct));
     // bounds_min.w = roughness, plus 2.0 for a subsurface material (the mask of the SSS blur).
@@ -46,8 +64,7 @@ fn vs_main(in: CompressedVertIn, @builtin(instance_index) instance_idx: u32) -> 
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> FragmentOutput {
+fn output_surface(in: VertexOutput) -> FragmentOutput {
     // Positive view-space distance along the projection ray (clip.w ≈ |view_z|
     // for RH perspective). Prefer this over radial length() so SSAO samples
     // share a plane-aligned depth metric.
@@ -57,5 +74,26 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
     out.normal_depth = vec4<f32>(normalize(in.world_normal), linear_depth);
     out.surface = vec4<f32>(in.surface, 0.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> FragmentOutput {
+    return output_surface(in);
+}
+
+@fragment
+fn fs_masked(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
+    var alpha = mask_material.base_color.a * in.instance_alpha;
+    if ((mask_material.flags & 1u) != 0u) {
+        alpha *= textureSample(mask_layers, mask_sampler, in.uv, 0).a;
+    }
+    if (alpha < mask_material.sss_params.w) {
+        discard;
+    }
+    var out = output_surface(in);
+    if (!front) {
+        out.normal_depth = vec4<f32>(-out.normal_depth.xyz, out.normal_depth.w);
+    }
     return out;
 }

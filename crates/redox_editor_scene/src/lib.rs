@@ -14,6 +14,8 @@ pub mod git;
 pub mod guid_index;
 /// The level open in the editor: a scene file or a world folder.
 pub mod level;
+/// Read-only hydration of reusable scene branches.
+pub mod linked_preview;
 /// Scene hierarchy for the outliner (no UI).
 pub mod outliner_model;
 /// Undoable outliner operations.

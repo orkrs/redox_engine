@@ -63,3 +63,31 @@ pub fn bind_render_handles(
     }
     bound
 }
+
+/// Resolve a scene reference with GUID authority. A stale path hint cannot
+/// select another asset if the original GUID has gone missing.
+pub fn resolve_project_asset(
+    assets: &redox_asset::AssetRegistry,
+    guid: Option<&str>,
+    path: Option<&str>,
+) -> crate::ResolvedAssetRef {
+    use crate::ResolvedAssetRef;
+    if let Some(guid) = guid {
+        if let Some(current) = guid.parse().ok().and_then(|id| assets.path_of(id)) {
+            return ResolvedAssetRef::Found {
+                guid: guid.to_owned(), path: current.to_owned(),
+            };
+        }
+    } else if let Some(path) = path {
+        if let Some(guid) = assets.guid_of(path) {
+            return ResolvedAssetRef::Restored {
+                guid: guid.to_string(), path: path.to_owned(),
+            };
+        }
+    } else {
+        return ResolvedAssetRef::Unset;
+    }
+    ResolvedAssetRef::Missing {
+        guid: guid.map(str::to_owned), path: path.map(str::to_owned),
+    }
+}

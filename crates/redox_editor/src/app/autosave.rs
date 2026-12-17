@@ -167,6 +167,7 @@ pub(crate) fn begin_session(
 impl EditorApp {
     /// Runs one autosave cycle from the main loop, once the session lock is held.
     pub(super) fn tick_autosave(&mut self) {
+        if self.ui_ctx.pie.lock().blocks_persistent_save() { return; }
         let Some(service) = self.autosave.as_mut() else {
             return;
         };

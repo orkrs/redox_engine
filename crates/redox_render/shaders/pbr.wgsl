@@ -1082,7 +1082,7 @@ fn fs_impl(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         return vec4<f32>(t, t, t, 1.0);
     }
     if (shader_debug.debug_viz_mode == 9u) {
-        return vec4<f32>(albedo, 1.0);
+        return vec4<f32>(albedo, select(1.0, surf.opacity, (material.flags & MAT_FLAG_STRAIGHT_ALPHA) != 0u));
     }
 
     // --- DEBUG VISUALIZATION OVERLAY ---
@@ -1303,7 +1303,7 @@ fn fs_impl(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         ambient = ambient_base * coat_transmittance(n_dot_v, surf.coat) + coat_ibl_term(n_dot_v, r, in.world_pos, surf.coat, surf.coat_roughness) * ambient_factor;
     }
     let color = ambient + lo + material.emissive.rgb;
-    var out_alpha = material.base_color.a * in.instance_color.a;
+    var out_alpha = select(material.base_color.a * in.instance_color.a, surf.opacity, (material.flags & MAT_FLAG_STRAIGHT_ALPHA) != 0u);
     var out_color = color;
     if ((material.flags & MAT_FLAG_REFRACT) != 0u) {
         // The surface replaces what is behind it: the background is looked up again, shifted by the

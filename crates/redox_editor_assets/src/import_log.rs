@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use redox_asset::AssetGuid;
 
-use crate::import_queue::ImportEvent;
+use crate::import_queue::{DerivedStatus, ImportEvent};
 
 /// Status filter for the import log list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub enum ImportLogFilter {
 /// Status column of one log row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImportLogStatus {
+    /// An explicit encode is waiting for a worker.
+    Queued,
     /// Worker picked up the job.
     Started,
     /// Fraction in `0.0..=1.0`.
@@ -38,6 +40,8 @@ pub enum ImportLogStatus {
 pub struct ImportLogEntry {
     /// Path relative to the assets root.
     pub path: String,
+    /// Source path when the row tracks an explicit encode of this output.
+    pub encode_source: Option<String>,
     /// Asset identity.
     pub guid: AssetGuid,
     /// Latest status.
@@ -50,7 +54,7 @@ pub struct ImportLogEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ImportLogModel {
     rows: Vec<ImportLogEntry>,
-    by_path: std::collections::HashMap<String, usize>,
+    by_path: std::collections::HashMap<(String, bool), usize>,
     filter: ImportLogFilter,
     next_seq: u64,
 }
@@ -89,26 +93,47 @@ impl ImportLogModel {
 
     /// Ingests one queue event (absolute paths are normalised by the caller).
     pub fn ingest(&mut self, rel_path: &str, guid: AssetGuid, event: &ImportEvent) {
-        self.next_seq += 1;
         let status = match event {
             ImportEvent::Started { .. } => ImportLogStatus::Started,
             ImportEvent::Progress { fraction, .. } => ImportLogStatus::Progress(*fraction),
             ImportEvent::Finished { .. } => ImportLogStatus::Finished,
             ImportEvent::Failed { message, .. } => ImportLogStatus::Failed(message.clone()),
             ImportEvent::Cancelled { .. } => ImportLogStatus::Cancelled,
+            ImportEvent::Derived { .. } => return,
         };
-        if let Some(&index) = self.by_path.get(rel_path) {
+        self.update(rel_path, None, guid, status);
+    }
+
+    /// Records explicit conversion as a distinct row for the output and source.
+    pub fn ingest_derived(&mut self, output: &str, source: &str, guid: AssetGuid, event: &DerivedStatus) {
+        let status = match event {
+            DerivedStatus::Queued => ImportLogStatus::Queued,
+            DerivedStatus::Running => ImportLogStatus::Started,
+            DerivedStatus::Finished => ImportLogStatus::Finished,
+            DerivedStatus::Failed(message) => ImportLogStatus::Failed(message.clone()),
+            DerivedStatus::Cancelled => ImportLogStatus::Cancelled,
+        };
+        self.update(output, Some(source), guid, status);
+    }
+
+    fn update(&mut self, path: &str, encode_source: Option<&str>, guid: AssetGuid, status: ImportLogStatus) {
+        self.next_seq += 1;
+        let key = (path.to_owned(), encode_source.is_some());
+        if let Some(&index) = self.by_path.get(&key) {
             self.rows[index].status = status;
+            self.rows[index].guid = guid;
+            self.rows[index].encode_source = encode_source.map(str::to_owned);
             self.rows[index].seq = self.next_seq;
         } else {
             let index = self.rows.len();
             self.rows.push(ImportLogEntry {
-                path: rel_path.to_owned(),
+                path: path.to_owned(),
+                encode_source: encode_source.map(str::to_owned),
                 guid,
                 status,
                 seq: self.next_seq,
             });
-            self.by_path.insert(rel_path.to_owned(), index);
+            self.by_path.insert(key, index);
         }
     }
 
@@ -117,7 +142,7 @@ impl ImportLogModel {
         self.rows
             .iter()
             .filter(|row| {
-                matches!(
+                row.encode_source.is_none() && matches!(
                     row.status,
                     ImportLogStatus::Failed(_) | ImportLogStatus::Cancelled
                 )
@@ -136,7 +161,7 @@ impl ImportLogModel {
             ImportLogFilter::All => true,
             ImportLogFilter::Active => matches!(
                 status,
-                ImportLogStatus::Started | ImportLogStatus::Progress(_) | ImportLogStatus::Finished
+                ImportLogStatus::Queued | ImportLogStatus::Started | ImportLogStatus::Progress(_) | ImportLogStatus::Finished
             ),
             ImportLogFilter::Problems => matches!(
                 status,

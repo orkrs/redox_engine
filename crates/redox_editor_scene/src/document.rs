@@ -614,7 +614,7 @@ fn apply_saved_refs(components: &mut Vec<ReflectValue>, refs: Option<&AssetRefs>
     }
 }
 
-fn struct_type_name(value: &ReflectValue) -> Result<&str, SceneError> {
+pub(crate) fn struct_type_name(value: &ReflectValue) -> Result<&str, SceneError> {
     match value {
         ReflectValue::Struct { type_name, .. } => Ok(type_name.as_str()),
         _ => Err(SceneError::Invalid {
@@ -646,4 +646,11 @@ fn parse_error(path: &Path, err: &ron::error::SpannedError) -> SceneError {
         column: err.span.start.col,
         message: err.code.to_string(),
     }
+}
+
+/// Shared transactional loader for the read-only linked preview.
+pub(crate) fn load_scene_preview(file: &SceneFile, registry: &TypeRegistry, world: &mut World) -> Result<LoadReport, SceneError> {
+    let loader = Loader { registry, assets_root: None, resolve: None, index: GuidIndex::new(),
+        report: LoadReport::default(), unknown: HashMap::new() };
+    loader.run(file, world).map(|(report, _)| report)
 }

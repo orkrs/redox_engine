@@ -32,6 +32,7 @@ impl EditorApp {
             Some(&mut self.plugin_host),
             &mut self.core.commands.lock(),
             self.settings.plugins.isolate_plugin_panics,
+            self.files.project().map(|project| project.root()),
             id,
         );
     }

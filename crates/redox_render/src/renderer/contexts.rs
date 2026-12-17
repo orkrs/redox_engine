@@ -85,12 +85,17 @@ pub fn record_normal_prepass(
 
     normal_render_pass.set_pipeline(&ctx.normal_pass.pipeline);
     normal_render_pass.set_bind_group(0, ctx.normal_bind_group, &[]);
-    let mut on_graph = false;
+    let mut on_special = false;
     for run in batching::runs(
         objects.len(),
-        |i| i < vis.len() && vis[i],
+        |i| i < vis.len() && vis[i] && !ctx.registry.skips_opaque_pass(objects[i].material_index),
         |a, b| {
             objects[a].mesh_index == objects[b].mesh_index
+                && crate::pass::normal::NormalPass::can_batch(
+                    ctx.registry,
+                    objects[a].material_index,
+                    objects[b].material_index,
+                )
                 && batch_compatible(
                     ctx.graphs,
                     objects[a].material_index,
@@ -106,13 +111,20 @@ pub fn record_normal_prepass(
             Some((pipeline, params)) => {
                 normal_render_pass.set_pipeline(pipeline);
                 normal_render_pass.set_bind_group(GraphPass::Depth.params_group(), params, &[]);
-                on_graph = true;
+                on_special = true;
             }
-            None if on_graph => {
-                normal_render_pass.set_pipeline(&ctx.normal_pass.pipeline);
-                on_graph = false;
+            None => {
+                if let Some((pipeline, params)) =
+                    ctx.normal_pass.mask_binding(ctx.registry, material)
+                {
+                    normal_render_pass.set_pipeline(pipeline);
+                    normal_render_pass.set_bind_group(1, params, &[]);
+                    on_special = true;
+                } else if on_special {
+                    normal_render_pass.set_pipeline(&ctx.normal_pass.pipeline);
+                    on_special = false;
+                }
             }
-            None => {}
         }
         if let Some(gpu_mesh) = ctx
             .registry
@@ -227,7 +239,10 @@ pub fn record_point_atlas_shadows(
             let mut on_graph = false;
             for run in batching::runs(
                 objects.len(),
-                |i| job.face_vis[face_i][i],
+                |i| {
+                    job.face_vis[face_i][i]
+                        && !ctx.registry.skips_opaque_pass(objects[i].material_index)
+                },
                 |a, b| {
                     objects[a].mesh_index == objects[b].mesh_index
                         && batch_compatible(
@@ -344,7 +359,10 @@ pub fn record_vsm_pages(
         let mut bound_masked = false;
         for run in batching::runs(
             objects.len(),
-            |i| page_vp.is_none_or(|vp| aabb_overlaps_clip_xy(objects[i].bounds, vp)),
+            |i| {
+                !ctx.registry.skips_opaque_pass(objects[i].material_index)
+                    && page_vp.is_none_or(|vp| aabb_overlaps_clip_xy(objects[i].bounds, vp))
+            },
             |a, b| {
                 objects[a].mesh_index == objects[b].mesh_index
                     && batch_compatible(

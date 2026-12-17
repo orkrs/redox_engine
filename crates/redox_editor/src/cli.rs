@@ -168,14 +168,14 @@ pub(crate) fn run_play_host(project: &str, frames: u32, seconds: f64) -> Result<
         return Err(format!("{} is not a project directory", root.display()));
     }
     let project_ctx =
-        ProjectContext::open(root).map_err(|e| format!("project open failed: {e}"))?;
+        ProjectContext::open_read_only(root).map_err(|e| format!("project open failed: {e}"))?;
     let assets_root = root.join(project_ctx.manifest().assets_root.as_str());
 
     let mut registry = TypeRegistry::new();
     redox_editor_scene::register_scene_components(&mut registry);
     let mut world = redox_ecs::World::new();
 
-    let mut settings = PieSettings::load_project_overrides(root);
+    let mut settings = PieSettings::try_load_project_overrides(root)?;
     if settings.start_scene.is_none()
         && let Some(scene_path) = project_ctx.start_scene_path()
     {

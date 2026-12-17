@@ -193,8 +193,11 @@ impl Renderer {
                 }
                 ReloadablePass::Shadow => self.shadow_pass = ShadowPass::new(&self.device),
                 ReloadablePass::Normal => {
-                    self.normal_pass =
-                        NormalPass::new(&self.device, wgpu::TextureFormat::Rgba16Float);
+                    self.normal_pass = NormalPass::new(
+                        &self.device,
+                        wgpu::TextureFormat::Rgba16Float,
+                        &self.pbr_pass.material_bgl,
+                    );
                 }
                 ReloadablePass::Ssao => self.ssao_pass = SSAOPass::new(&self.device, &self.queue),
                 ReloadablePass::VsmShadow => {

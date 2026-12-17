@@ -106,6 +106,20 @@ impl Renderer {
         objects: &[RenderObject],
         surface_view: &wgpu::TextureView,
     ) -> Result<(), crate::surface::SurfaceError> {
+        self.render_frame_into_with_vg_replacements(objects, &[], surface_view)
+    }
+
+    /// Renders the provided opaque object IDs through the VG visibility path
+    /// instead of the classic main passes. Original meshes still take part in
+    /// directional VSM and point-light caster lists, as well as GI bookkeeping.
+    /// Callers must register live VG instances for each replacement and
+    /// supply the replacement IDs in sorted order.
+    pub fn render_frame_into_with_vg_replacements(
+        &mut self,
+        objects: &[RenderObject],
+        vg_replacements: &[u32],
+        surface_view: &wgpu::TextureView,
+    ) -> Result<(), crate::surface::SurfaceError> {
         let t0 = std::time::Instant::now();
         let objects = self.keep_frame_objects(objects);
         self.sync_material_instances();
@@ -183,7 +197,7 @@ impl Renderer {
             objects
         };
         let t1 = std::time::Instant::now();
-        let mut frame = self.begin_frame_state(objects, surface_view);
+        let mut frame = self.begin_frame_state(objects, vg_replacements, surface_view);
         let t_begin = std::time::Instant::now();
         for &name in crate::frame_graph::frame_pass_order() {
             frame.begin_pass(name);
@@ -303,6 +317,7 @@ impl Renderer {
     fn begin_frame_state<'a>(
         &mut self,
         objects: &'a [RenderObject],
+        vg_replacements: &[u32],
         surface_view: &'a wgpu::TextureView,
     ) -> FrameState<'a> {
         self.gpu_profiler.begin_frame(&self.device);
@@ -415,6 +430,14 @@ impl Renderer {
             &mut self.main_vis_scratch,
         );
 
+        if self.vg_use_vis_path && !self.forward_gpu_cull && !vg_replacements.is_empty() {
+            debug_assert!(vg_replacements.windows(2).all(|pair| pair[0] <= pair[1]));
+            for (object, visible) in objects.iter().zip(&mut self.main_vis_scratch) {
+                if vg_replacements.binary_search(&object.id).is_ok() {
+                    *visible = false;
+                }
+            }
+        }
         let hdr_resolve_pass = self.hdr_geometry_resolve_pass(objects, &self.main_vis_scratch);
         FrameState {
             objects,

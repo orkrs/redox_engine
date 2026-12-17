@@ -62,7 +62,11 @@ impl Renderer {
         let transparent_pass =
             TransparentPass::new(&device, &pbr_pass, hdr_format, msaa_sample_count);
         let shadow_pass = ShadowPass::new(&device);
-        let normal_pass = NormalPass::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let normal_pass = NormalPass::new(
+            &device,
+            wgpu::TextureFormat::Rgba16Float,
+            &pbr_pass.material_bgl,
+        );
         let ssao_pass = SSAOPass::new(&device, &queue);
         let vsm_shadow_pass = VsmShadowPass::new(&device);
         let scatter_light_pass = ScatterLightPass::new(&device, hdr_format);

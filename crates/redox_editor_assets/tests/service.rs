@@ -321,15 +321,18 @@ fn fix_reassigns_a_missing_reference_to_an_existing_asset() {
     assert!(service.missing_refs().is_empty());
 }
 
-fn wait_for_ktx2(service: &mut AssetService, path: &Path) {
+fn wait_for_ktx2(service: &mut AssetService, output: &str) -> redox_editor_assets::AssetChange {
+    use redox_editor_assets::AssetChange;
     for _ in 0..500 {
-        service.tick();
-        if path.exists() {
-            return;
+        if let Some(done) = service.tick().into_iter().find(|event|
+            matches!(event, AssetChange::Ktx2Encoded { output: path, .. }
+                | AssetChange::Ktx2EncodeFailed { output: path, .. } if path == output)
+        ) {
+            return done;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("ktx2 did not appear at {}", path.display());
+    panic!("KTX2 job did not finish: {output}");
 }
 
 #[test]
@@ -349,7 +352,7 @@ fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
 
     let out = service.encode_ktx2("tex/rock.png").expect("encode");
     assert_eq!(out, "tex/rock.ktx2");
-    wait_for_ktx2(&mut service, &root.path().join("tex/rock.ktx2"));
+    assert!(matches!(wait_for_ktx2(&mut service, &out), redox_editor_assets::AssetChange::Ktx2Encoded { .. }));
     let bytes = fs::read(root.path().join("tex/rock.ktx2")).expect("read ktx2");
     let tex = Ktx2Loader::default().load(&bytes).expect("loadable ktx2");
     assert_eq!(tex.width, 16);
@@ -365,33 +368,50 @@ fn encode_ktx2_writes_a_loadable_sibling_and_rejects_non_images() {
 
 #[test]
 fn failed_ktx2_encode_keeps_existing_sibling() {
+    use redox_editor_assets::{AssetChange, ImportLogStatus, ImportSettings};
+    use redox_asset::{AssetLoader, Ktx2Loader};
+
     let root = TempRoot::new("encode_ktx2_failure");
     let png = root.path().join("tex/rock.png");
-    fs::create_dir_all(png.parent().expect("parent")).expect("mkdir");
-    image::RgbaImage::from_fn(16, 16, |x, y| {
-        image::Rgba([x as u8 * 16, y as u8 * 16, 7, 255])
-    })
-    .save(&png)
-    .expect("write png");
-    let mut service = AssetService::open(root.path()).expect("open");
-    service.encode_ktx2("tex/rock.png").expect("queued");
+    fs::create_dir_all(png.parent().unwrap()).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([240, 16, 16, 255])).save(&png).unwrap();
+    let mut service = AssetService::open_with(root.path(), ImportSettings { workers: 1, auto_import: false }).unwrap();
+    let source_meta = fs::read(root.path().join("tex/rock.png.meta")).unwrap();
     let ktx2 = root.path().join("tex/rock.ktx2");
-    wait_for_ktx2(&mut service, &ktx2);
-    let good = fs::read(&ktx2).expect("read good ktx2");
 
-    // Corrupt the source and encode again: the worker fails to decode, and the
-    // previously encoded sibling must survive byte-for-byte.
-    fs::write(&png, b"not a png").expect("corrupt png");
-    service.encode_ktx2("tex/rock.png").expect("queued again");
-    for _ in 0..200 {
-        service.tick();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        fs::read(&ktx2).expect("read ktx2 after failed encode"),
-        good,
-        "failed encode must not touch the existing sibling"
-    );
+    let out = service.encode_ktx2("tex/rock.png").expect("first encode");
+    assert!(matches!(wait_for_ktx2(&mut service, &out), AssetChange::Ktx2Encoded { .. }));
+    let red = fs::read(&ktx2).unwrap();
+    let texture = Ktx2Loader::default().load(&red).unwrap();
+    assert_eq!((texture.width, texture.height), (16, 16));
+    assert!(texture.levels[0][0] > 200 && texture.levels[0][1] < 60);
+
+    // Re-encode to an already-existing sibling; file existence and the
+    // output reader's Started/Finished events are not completion signals.
+    image::RgbaImage::from_pixel(32, 16, image::Rgba([16, 240, 16, 255])).save(&png).unwrap();
+    service.rescan().unwrap();
+    assert!(service.import("tex/rock.ktx2"), "explicit ordinary import of existing output");
+    assert_eq!(service.encode_ktx2("tex/rock.png").unwrap(), out);
+    assert!(matches!(wait_for_ktx2(&mut service, &out), AssetChange::Ktx2Encoded { .. }));
+    let good = fs::read(&ktx2).unwrap();
+    let texture = Ktx2Loader::default().load(&good).unwrap();
+    assert_eq!((texture.width, texture.height), (32, 16));
+    assert!(texture.levels[0][0] < 60 && texture.levels[0][1] > 200);
+    assert_ne!(red, good, "the encoded sibling was replaced with the new image");
+
+    fs::write(&png, b"not a png").unwrap();
+    assert_eq!(service.encode_ktx2("tex/rock.png").expect("third encode"), out);
+    assert!(matches!(wait_for_ktx2(&mut service, &out), AssetChange::Ktx2EncodeFailed { .. }));
+    assert_eq!(fs::read(&ktx2).unwrap(), good, "failed encode keeps the last good bytes");
+    assert_eq!(fs::read(root.path().join("tex/rock.png.meta")).unwrap(), source_meta,
+        "encoding success/failure never marks the PNG import complete");
+    let rows = service.import_log().all();
+    assert!(rows.iter().any(|row| row.path == out && row.encode_source.is_none()
+        && matches!(row.status, ImportLogStatus::Finished)));
+    assert!(rows.iter().any(|row| row.path == out && row.encode_source.as_deref() == Some("tex/rock.png")
+        && matches!(row.status, ImportLogStatus::Failed(_))));
+    assert!(!rows.iter().any(|row| row.path == "tex/rock.png"));
+    eprintln!("Re-encode 16x16 red -> 32x16 green; corrupt input preserved {} prior output bytes", good.len());
 }
 
 #[cfg(feature = "catalog-sqlite")]
@@ -415,4 +435,107 @@ fn catalog_db_fills_from_the_registry_scan() {
     let tex = db.query_visible("rock", Some("Texture"), None).unwrap();
     assert_eq!(tex.len(), 1);
     assert_eq!(tex[0].path, "tex/rock.png");
+}
+
+#[test]
+fn moving_loose_rig_between_folders_keeps_original_bin_dependency() {
+    let dir = std::env::temp_dir().join(format!("redox_gltf_move_baseline_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../redox_asset/tests/data");
+    std::fs::copy(data.join("two_bone_translation_loose.gltf"), dir.join("source/Lift.gltf")).unwrap();
+    std::fs::copy(data.join("Lift.bin"), dir.join("source/Lift.bin")).unwrap();
+    let mut service = redox_editor_assets::AssetService::open(&dir).unwrap();
+    let guid = service.registry().guid_of("source/Lift.gltf").unwrap();
+    std::fs::create_dir_all(dir.join("destination/deeper")).unwrap();
+    let decoy = dir.join("destination/deeper/Lift.bin");
+    std::fs::write(&decoy, b"unrelated asset").unwrap();
+    let before = std::fs::read(dir.join("source/Lift.bin")).unwrap();
+    let initial = redox_asset::load_scene_from_path(&dir.join("source/Lift.gltf")).unwrap();
+    let json_before = std::fs::read(dir.join("source/Lift.gltf")).unwrap();
+    std::fs::write(dir.join("source/Lift.bin"), &before[..before.len() - 1]).unwrap();
+    let rejected = service.move_asset("source/Lift.gltf", "destination/deeper/Lift.gltf").unwrap_err();
+    assert!(rejected.to_string().contains("expected 544 bytes but received 543"));
+    assert_eq!(service.registry().guid_of("source/Lift.gltf"), Some(guid));
+    assert_eq!(std::fs::read(dir.join("source/Lift.gltf")).unwrap(), json_before);
+    assert!(!dir.join("destination/deeper/Lift.gltf").exists());
+    std::fs::write(dir.join("source/Lift.bin"), &before).unwrap();
+
+    let result = service.move_asset("source/Lift.gltf", "destination/deeper/Lift.gltf").unwrap();
+    assert_eq!(result.guid, guid);
+    let relocated = redox_asset::load_scene_from_path(&dir.join("destination/deeper/Lift.gltf"));
+    eprintln!("Relocated same GUID: {guid}, decoded success={}", relocated.is_ok());
+    if let Err(error) = &relocated {
+        eprintln!("Relocated glTF had no usable dependency: {error}");
+    }
+    let final_scene = relocated.unwrap();
+    assert_eq!(final_scene.meshes[0].positions, initial.meshes[0].positions);
+    assert!(dir.join("source/Lift.bin").is_file(), "do not move a dependency used by another asset");
+    assert_eq!(std::fs::read(dir.join("source/Lift.bin")).unwrap(), before);
+    assert_eq!(std::fs::read(decoy).unwrap(), b"unrelated asset");
+    assert!(std::fs::read_to_string(dir.join("destination/deeper/Lift.gltf"))
+        .unwrap().contains("../../source/Lift.bin"));
+    drop(service);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn folder_commit_service_preserves_scene_graph_and_reopen() {
+    use redox_editor_assets::{folder_move::preview_gltf_folder_move,ImportSettings};
+    let root = TempRoot::new("folder_commit");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../redox_asset/tests/data");
+    let mut json: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixtures.join("mixed_static_lift.gltf")).unwrap()).unwrap();
+    json["images"] = serde_json::json!([{"uri":"Shared.png"}]);
+    let model = serde_json::to_vec(&json).unwrap();
+    write(root.path(),"pack/a.gltf",&model);
+    write(root.path(),"pack/b.gltf",&model);
+    let bin = fs::read(fixtures.join("Lift.bin")).unwrap();
+    write(root.path(),"pack/Lift.bin",&bin);
+    let png = root.path().join("pack/Shared.png");
+    image::RgbaImage::from_pixel(1,1,image::Rgba([1,2,3,255])).save(&png).unwrap();
+    let service_settings = ImportSettings { workers:1,auto_import:false };
+    let mut service = AssetService::open_with(root.path(),service_settings.clone()).unwrap();
+    let a = service.guid_of("pack/a.gltf").unwrap();
+    let b = service.guid_of("pack/b.gltf").unwrap();
+    let saved = ron::ser::to_string(&TestScene {
+        format_version:1,
+        name:"two models".into(),
+        entities: [(a,"pack/a.gltf"),(b,"pack/b.gltf")].into_iter().map(|(guid,path)| TestEntity {
+            guid:None,
+            components:vec![ReflectValue::asset_ref("MeshHandle",Some(guid.to_string()),Some(path.into()))],
+            unknown_components:Vec::new(),
+        }).collect(),
+    }).unwrap();
+    write(root.path(),SCENE,saved.as_bytes());
+    service.rescan().unwrap();
+    let graph = service.registry().scene_references();
+    assert_eq!(graph.len(),2);
+    let plan = preview_gltf_folder_move(service.registry(),"pack","renamed").unwrap();
+    let path_only = scene_with_ref(None,Some("pack/a.gltf"));
+    write(root.path(),SCENE,path_only.as_bytes());
+    assert!(service.commit_gltf_folder_move("pack","renamed",&plan).unwrap_err().to_string().contains("path-only"));
+    assert_eq!(fs::read_to_string(root.path().join(SCENE)).unwrap(),path_only);
+    assert!(!root.path().join("renamed").exists());
+    write(root.path(),SCENE,saved.as_bytes());
+    write(root.path(),"pack/extra.txt",b"concurrent edit");
+    assert!(service.commit_gltf_folder_move("pack","renamed",&plan).is_err());
+    assert_eq!(fs::read(root.path().join("pack/extra.txt")).unwrap(),b"concurrent edit");
+    fs::remove_file(root.path().join("pack/extra.txt")).unwrap();
+    assert_eq!(service.commit_gltf_folder_move("pack","renamed",&plan).unwrap(),plan);
+    assert!(!root.path().join("pack").exists());
+    assert_eq!(service.registry().scene_references(),graph);
+    assert_eq!(fs::read_to_string(root.path().join(SCENE)).unwrap(),saved);
+    assert_eq!(fs::read(root.path().join("renamed/Lift.bin")).unwrap(),bin);
+    for (guid,path) in [(a,"renamed/a.gltf"),(b,"renamed/b.gltf")] {
+        assert_eq!(service.resolve(guid),Some(path));
+        let (_,_,images) = redox_asset::read_loose_gltf(&root.path().join(path)).unwrap();
+        assert_eq!(images[0].pixels,[1,2,3,255]);
+    }
+    drop(service);
+    let reopened = AssetService::open_with(root.path(),service_settings).unwrap();
+    assert_eq!(reopened.registry().scene_references(),graph);
+    assert_eq!(reopened.resolve(a),Some("renamed/a.gltf"));
+    assert_eq!(reopened.resolve(b),Some("renamed/b.gltf"));
+    assert!(reopened.missing_refs().is_empty());
 }

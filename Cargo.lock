@@ -4534,6 +4534,7 @@ dependencies = [
 name = "redox_asset"
 version = "0.2.0+wgpu"
 dependencies = [
+ "base64",
  "basis-universal",
  "criterion",
  "flatbuffers",
@@ -4551,6 +4552,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "thiserror 2.0.21",
+ "urlencoding",
  "uuid",
  "xxhash-rust",
  "zstd",
@@ -4679,6 +4681,7 @@ dependencies = [
  "parking_lot",
  "pollster 1.0.1",
  "rapier3d",
+ "redox_anim",
  "redox_asset",
  "redox_core",
  "redox_ecs",
@@ -4718,8 +4721,11 @@ dependencies = [
  "redox_scene",
  "ron",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "urlencoding",
 ]
 
 [[package]]
@@ -4861,6 +4867,7 @@ dependencies = [
  "redox_scene",
  "ron",
  "serde",
+ "sha2",
  "wgpu",
 ]
 

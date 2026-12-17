@@ -276,7 +276,7 @@ pub struct ReadOnlyScanReport {
 }
 
 /// Maps GUIDs to asset paths (relative to the registry root, `/`-separated).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AssetRegistry {
     root: PathBuf,
     by_guid: HashMap<AssetGuid, String>,
@@ -404,6 +404,32 @@ impl AssetRegistry {
         self.by_path.iter().map(|(p, g)| (p.as_str(), *g))
     }
 
+    /// Stages a GUID-preserving remap for regular assets without filesystem writes.
+    /// Scene entries are excluded: their index keys are tied to the scene path.
+    /// The caller must only publish this snapshot after its filesystem commit.
+    pub fn stage_asset_path_remap<'a>(
+        &self, paths: impl IntoIterator<Item = (&'a str, &'a str, AssetGuid)>,
+    ) -> Result<Self, String> {
+        let mut next = self.clone();
+        let mut moved = std::collections::BTreeSet::new();
+        for (from, to, guid) in paths {
+            if !crate::pak::is_valid_entry_name(from) || !crate::pak::is_valid_entry_name(to)
+                || self.guid_of(from) != Some(guid) || self.path_of(guid) != Some(from)
+                || self.scene_refs.contains_key(from) || next.guid_of(to).is_some()
+                || !moved.insert(guid)
+            {
+                return Err(format!("cannot stage asset remap {from:?} → {to:?}"));
+            }
+            next.by_path.remove(from);
+            next.by_path.insert(to.into(),guid);
+            next.by_guid.insert(guid,to.into());
+            if let Some(status) = next.statuses.remove(from) {
+                next.statuses.insert(to.into(),status);
+            }
+        }
+        Ok(next)
+    }
+
     /// Renames or moves an asset together with its sidecar; the GUID is preserved.
     pub fn move_asset(&mut self, from: &str, to: &str) -> Result<AssetGuid, RegistryError> {
         let guid = self
@@ -419,6 +445,85 @@ impl AssetRegistry {
         }
         fs::rename(&src, &dst).map_err(io_err(&src))?;
         fs::rename(meta_path(&src), meta_path(&dst)).map_err(io_err(&meta_path(&src)))?;
+        self.by_path.remove(from);
+        self.by_path.insert(to.to_owned(), guid);
+        self.by_guid.insert(guid, to.to_owned());
+        if let Some(status) = self.statuses.remove(from) {
+            self.statuses.insert(to.to_owned(), status);
+        }
+        Ok(guid)
+    }
+
+    /// Relocates an asset whose contents have already been rewritten for its
+    /// new location, retaining the registered identity. Nothing is published
+    /// in the registry until the unchanged source and destination sidecar
+    /// are no longer both needed.
+    pub fn move_asset_with_contents(
+        &mut self,
+        from: &str,
+        to: &str,
+        content: &[u8],
+    ) -> Result<AssetGuid, RegistryError> {
+        use std::io::Write;
+
+        let guid = self.guid_of(from)
+            .ok_or_else(|| RegistryError::Unknown(from.to_owned()))?;
+        if !crate::pak::is_valid_entry_name(to) || to.contains('\0') {
+            return Err(io_err(Path::new(to))(io::Error::new(io::ErrorKind::InvalidInput,
+                "destination must be relative to the assets root")));
+        }
+        let src = self.root.join(from);
+        let dst = self.root.join(to);
+        let src_meta = meta_path(&src);
+        let dst_meta = meta_path(&dst);
+        if dst.exists() || dst_meta.exists() {
+            return Err(RegistryError::Occupied(dst));
+        }
+        let root = self.root.canonicalize().map_err(io_err(&self.root))?;
+        let existing_parent = dst.ancestors().skip(1).find(|parent| parent.exists())
+            .ok_or_else(|| io_err(&dst)(io::Error::other("destination has no existing ancestor")))?;
+        if !existing_parent.canonicalize().map_err(io_err(existing_parent))?.starts_with(root) {
+            return Err(io_err(&dst)(io::Error::new(io::ErrorKind::InvalidInput,
+                "destination leaves the assets root")));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(io_err(parent))?;
+        }
+
+        // Exclusively create our destination; no user file can be replaced.
+        // Leave the original bytes intact until both staged files are written.
+        let publish = |out: &Path, bytes: &[u8]| -> Result<(), RegistryError> {
+            let mut file = fs::OpenOptions::new().create_new(true).write(true)
+                .open(out).map_err(io_err(out))?;
+            if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(out);
+                return Err(io_err(out)(error));
+            }
+            Ok(())
+        };
+        let metadata = fs::read(&src_meta).map_err(io_err(&src_meta))?;
+        publish(&dst, content)?;
+        if let Err(error) = publish(&dst_meta, &metadata) {
+            let _ = fs::remove_file(&dst);
+            return Err(error);
+        }
+        if let Err(error) = fs::remove_file(&src_meta) {
+            let _ = fs::remove_file(&dst_meta);
+            let _ = fs::remove_file(&dst);
+            return Err(io_err(&src_meta)(error));
+        }
+        if let Err(error) = fs::remove_file(&src) {
+            // Recover the source identity and discard the staged destination.
+            if let Err(restore) = publish(&src_meta, &metadata) {
+                return Err(io_err(&src)(io::Error::other(format!(
+                    "move could not remove source ({error}); could not restore its sidecar ({restore}); destination retained"
+                ))));
+            }
+            let _ = fs::remove_file(&dst_meta);
+            let _ = fs::remove_file(&dst);
+            return Err(io_err(&src)(error));
+        }
         self.by_path.remove(from);
         self.by_path.insert(to.to_owned(), guid);
         self.by_guid.insert(guid, to.to_owned());

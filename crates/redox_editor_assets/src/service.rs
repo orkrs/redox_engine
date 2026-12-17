@@ -38,6 +38,12 @@ pub enum AssetServiceError {
     /// A scene file could not be read or written.
     #[error(transparent)]
     Reference(#[from] ReferenceError),
+    /// A glTF cannot be safely moved with its existing dependencies.
+    #[error("cannot relocate glTF: {0}")]
+    GltfRelocation(String),
+    /// A restricted folder move could not safely complete.
+    #[error("cannot move folder: {0}")]
+    FolderMove(String),
     /// The asset is not registered.
     #[error("asset {0} is not registered")]
     NotFound(String),
@@ -138,6 +144,11 @@ pub enum AssetChange {
         /// Explanation for the user.
         message: String,
     },
+    /// An explicit encode, distinct from importing the source or output.
+    Ktx2Encoded { source: String, output: String },
+    /// A failed explicit encode; the previous output remains available.
+    Ktx2EncodeFailed { source: String, output: String, message: String },
+
 }
 
 /// Result of a move performed through the service.
@@ -515,7 +526,7 @@ impl AssetService {
             Arc::new(Ktx2EncodeImporter),
             out_abs.clone(),
         ) {
-            return Err(format!("KTX2 encode of {path} is already queued"));
+            return Err(format!("KTX2 encode of {path} is already queued or running"));
         }
         Ok(rel)
     }
@@ -680,11 +691,58 @@ impl AssetService {
             .count()
     }
 
+    /// Checks the current project and supported folder contents without writes.
+    pub fn preview_gltf_folder_commit(
+        &self,from: &str,to: &str,
+    ) -> Result<crate::folder_move::GltfFolderMovePreview, AssetServiceError> {
+        let busy = self.import_counts().importing != 0
+            || self.registry.iter().any(|(path,_)| matches!(self.registry.status(path),Some(AssetStatus::Importing)));
+        if busy {
+            return Err(AssetServiceError::FolderMove("wait for the active import queue".into()));
+        }
+        // A path-only saved scene cannot follow a GUID remap without a file edit.
+        // This transaction never rewrites scenes, so refuse that case up front.
+        for (scene,_) in self.registry.iter().filter(|(path,_)| is_scene_path(path)) {
+            let refs = crate::reference_index::scene_asset_refs(&self.registry.root().join(scene))?;
+            for reference in refs {
+                let Some(path) = reference.path.as_deref() else { continue };
+                if Path::new(path).starts_with(from)
+                    && !reference.guid.as_deref().is_some_and(|guid| self.path_of_text(guid).is_some())
+                {
+                    return Err(AssetServiceError::FolderMove(format!(
+                        "{scene} has a path-only reference to {path}; save a stable GUID first"
+                    )));
+                }
+            }
+        }
+        crate::folder_move::preview_linux_gltf_folder_commit(&self.registry,from,to)
+            .map_err(AssetServiceError::FolderMove)
+    }
+
+    /// Commit a previously previewed closed loose-glTF directory on Linux.
+    /// No history/UI integration; saved scenes are not rewritten. Unsupported
+    /// platforms and filesystems fail without a copy or rename fallback.
+    pub fn commit_gltf_folder_move(
+        &mut self, from: &str, to: &str, expected: &crate::folder_move::GltfFolderMovePreview,
+    ) -> Result<crate::folder_move::GltfFolderMovePreview, AssetServiceError> {
+        let current = self.preview_gltf_folder_commit(from,to)?;
+        if &current != expected {
+            return Err(AssetServiceError::FolderMove("folder changed since the user reviewed the plan".into()));
+        }
+        crate::folder_move::commit_folder_move(&mut self.registry,from,to,expected,|_| Ok(()))
+            .map_err(AssetServiceError::FolderMove)
+    }
+
     /// Moves or renames an asset with its sidecar. The GUID is preserved, so references keep
     /// resolving. Path hints in scenes are not rewritten here: see [`Self::update_path_hints`],
     /// which the caller runs after the user confirms it (the report lists the scenes).
     pub fn move_asset(&mut self, from: &str, to: &str) -> Result<MoveReport, AssetServiceError> {
-        let guid = self.registry.move_asset(from, to)?;
+        let guid = match crate::gltf_relocation::rebased_contents(self.registry.root(), from, to)
+            .map_err(AssetServiceError::GltfRelocation)?
+        {
+            Some(rewritten) => self.registry.move_asset_with_contents(from, to, &rewritten)?,
+            None => self.registry.move_asset(from, to)?,
+        };
         if is_scene_path(from) {
             self.references.remove_scene(&mut self.registry, from);
         }
@@ -846,6 +904,18 @@ impl AssetService {
 
     fn apply_import_event(&mut self, event: ImportEvent, out: &mut Vec<AssetChange>) {
         match event {
+            ImportEvent::Derived { source, output, status, .. } => {
+                let (Some(source), Some(output)) = (self.relative(&source), self.relative(&output)) else {
+                    return;
+                };
+                match status {
+                    crate::DerivedStatus::Finished => out.push(AssetChange::Ktx2Encoded { source, output }),
+                    crate::DerivedStatus::Failed(message) => out.push(AssetChange::Ktx2EncodeFailed {
+                        source, output, message,
+                    }),
+                    _ => {}
+                }
+            }
             ImportEvent::Started { path, .. } => {
                 if let Some(rel) = self.relative(&path) {
                     self.registry.set_status(&rel, AssetStatus::Importing);
@@ -938,7 +1008,14 @@ impl AssetService {
     }
 
     fn log_import_event(&mut self, event: &ImportEvent) {
+        if let ImportEvent::Derived { source, output, guid, status } = event {
+            if let (Some(source), Some(output)) = (self.relative(source), self.relative(output)) {
+                self.import_log.ingest_derived(&output, &source, *guid, status);
+            }
+            return;
+        }
         let path = match event {
+            ImportEvent::Derived { .. } => unreachable!(),
             ImportEvent::Started { path, .. }
             | ImportEvent::Progress { path, .. }
             | ImportEvent::Finished { path, .. }
@@ -946,6 +1023,7 @@ impl AssetService {
             | ImportEvent::Cancelled { path, .. } => path.clone(),
         };
         let guid = match event {
+            ImportEvent::Derived { .. } => unreachable!(),
             ImportEvent::Started { guid, .. }
             | ImportEvent::Finished { guid, .. }
             | ImportEvent::Failed { guid, .. }

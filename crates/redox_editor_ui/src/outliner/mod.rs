@@ -13,7 +13,7 @@ use redox_editor_scene::{WorldGitTracker, WorldSession};
 use redox_reflect::TypeRegistry;
 use redox_scene::{EntityGuid, PartitionCell};
 
-pub use scene::OutlinerDragPayload;
+pub use scene::{OutlinerDragPayload,duplicate_outliner_button};
 
 /// Panel listing scene entities or world cells.
 #[derive(Default)]

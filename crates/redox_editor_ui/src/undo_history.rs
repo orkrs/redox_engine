@@ -8,7 +8,7 @@ pub struct UndoHistoryPanel;
 impl UndoHistoryPanel {
     /// Draws the history of `core`: the initial state, the applied steps, then the undone steps
     /// that can still be redone (greyed out). Clicking a row moves the document to that position.
-    pub fn show(ui: &mut egui::Ui, core: &EditorContext) {
+    pub fn show(ui: &mut egui::Ui, core: &EditorContext) -> Option<usize> {
         let (applied, undone, dirty) = {
             let undo = core.undo.lock();
             let applied: Vec<String> = undo.entries().iter().map(|e| e.label.clone()).collect();
@@ -58,26 +58,6 @@ impl UndoHistoryPanel {
             }
         });
 
-        if let Some(position) = target {
-            Self::goto(core, position);
-        }
-    }
-
-    /// Moves the document to `position`; a failure is written to the console.
-    fn goto(core: &EditorContext, position: usize) {
-        let error = {
-            let mut world = core.world.lock();
-            let registry = core.registry.lock();
-            let mut undo = core.undo.lock();
-            if !undo.goto(position, &mut world, &registry) {
-                core.log.warn(format!(
-                    "[WARN] Undo history: position {position} not reached"
-                ));
-            }
-            undo.last_error.take()
-        };
-        if let Some(error) = error {
-            core.log.error(format!("[ERROR] Undo history: {error}"));
-        }
+        target
     }
 }

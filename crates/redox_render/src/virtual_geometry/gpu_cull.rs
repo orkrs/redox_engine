@@ -37,7 +37,7 @@ pub struct CullParamsUniform {
 pub struct VgGpuCull {
     pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
-    params_buffer: wgpu::Buffer,
+    params_buffers: [wgpu::Buffer; 2],
     cmd_count_buffer: wgpu::Buffer,
     reject_buffer: wgpu::Buffer,
     reject_count_buffer: wgpu::Buffer,
@@ -100,14 +100,16 @@ impl VgGpuCull {
             compilation_options: Default::default(),
         });
 
-        // Two phase slots (R1): phase 1 and phase 2 are recorded into the same
-        // submit, and `Queue::write_buffer` uploads all land before the submit
-        // executes — one shared slot would make phase 1 read phase 2's params.
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vg_cull_params"),
-            size: 2 * std::mem::size_of::<CullParamsUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // Both uploads land before the common submit, so each phase needs
+        // distinct storage. Separate buffers keep both uniform bindings at
+        // offset zero, regardless of the device's required offset alignment.
+        let params_buffers = ["vg_cull_phase1_params", "vg_cull_phase2_params"].map(|label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<CullParamsUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
 
         let cmd_count_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -144,7 +146,7 @@ impl VgGpuCull {
         Self {
             pipeline,
             bgl,
-            params_buffer,
+            params_buffers,
             cmd_count_buffer,
             reject_buffer,
             reject_count_buffer,
@@ -178,9 +180,8 @@ impl VgGpuCull {
         hiz_sampler: &wgpu::Sampler,
         reset_counters: bool,
     ) {
-        let params_size = std::mem::size_of::<CullParamsUniform>() as u64;
-        let slot_offset = u64::from(params.cull_mode) * params_size;
-        queue.write_buffer(&self.params_buffer, slot_offset, bytemuck::bytes_of(params));
+        let params_buffer = &self.params_buffers[usize::from(params.cull_mode == 1)];
+        queue.write_buffer(params_buffer, 0, bytemuck::bytes_of(params));
         if reset_counters {
             queue.write_buffer(&self.cmd_count_buffer, 0, &0u32.to_le_bytes());
             queue.write_buffer(&self.reject_count_buffer, 0, &0u32.to_le_bytes());
@@ -192,11 +193,7 @@ impl VgGpuCull {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.params_buffer,
-                        offset: slot_offset,
-                        size: std::num::NonZeroU64::new(params_size),
-                    }),
+                    resource: params_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

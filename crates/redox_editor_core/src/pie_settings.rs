@@ -17,10 +17,16 @@ pub struct PieSettings {
 impl PieSettings {
     /// Merges project-local overrides from `.redox/pie_settings.ron` when the file exists.
     pub fn load_project_overrides(root: &Path) -> Self {
-        let path = root.join(".redox").join("pie_settings.ron");
+        Self::try_load_project_overrides(root).unwrap_or_default()
+    }
+
+    /// Reads project settings without treating malformed data as absent.
+    pub fn try_load_project_overrides(root: &Path) -> Result<Self, String> {
+        let path = root.join(".redox/pie_settings.ron");
         match std::fs::read_to_string(&path) {
-            Ok(text) => ron::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(text) => ron::from_str(&text).map_err(|err| format!("{}: {err}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!("{}: {err}", path.display())),
         }
     }
 

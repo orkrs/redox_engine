@@ -30,6 +30,8 @@ pub(crate) const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
 pub struct TransparentPass {
     /// Render pipeline for [`crate::BlendMode::Alpha`] materials.
     pub pipeline: wgpu::RenderPipeline,
+    /// Classic alpha blend for explicitly double-sided glTF surfaces.
+    pub double_sided_pipeline: wgpu::RenderPipeline,
     /// Render pipeline for [`crate::BlendMode::Additive`] materials.
     pub additive_pipeline: wgpu::RenderPipeline,
 }
@@ -58,7 +60,7 @@ impl TransparentPass {
             immediate_size: 0,
         });
 
-        let make_pipeline = |label: &str, blend: wgpu::BlendState| {
+        let make_pipeline = |label: &str, blend: wgpu::BlendState, cull_mode| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 cache: crate::pipeline_cache::get(),
                 label: Some(label),
@@ -93,7 +95,7 @@ impl TransparentPass {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode,
                     ..Default::default()
                 },
                 // Depth is tested against the opaque pass results but never
@@ -110,11 +112,25 @@ impl TransparentPass {
             })
         };
 
-        let pipeline = make_pipeline("pbr_transparent_pipeline", wgpu::BlendState::ALPHA_BLENDING);
-        let additive_pipeline = make_pipeline("pbr_additive_pipeline", ADDITIVE_BLEND);
+        let pipeline = make_pipeline(
+            "pbr_transparent_pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            Some(wgpu::Face::Back),
+        );
+        let double_sided_pipeline = make_pipeline(
+            "pbr_transparent_double_sided_pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            None,
+        );
+        let additive_pipeline = make_pipeline(
+            "pbr_additive_pipeline",
+            ADDITIVE_BLEND,
+            Some(wgpu::Face::Back),
+        );
 
         Self {
             pipeline,
+            double_sided_pipeline,
             additive_pipeline,
         }
     }

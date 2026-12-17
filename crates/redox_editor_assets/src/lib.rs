@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod browser_model;
+pub mod folder_move;
 #[cfg(feature = "catalog-sqlite")]
 pub mod catalog_db;
 pub mod import;
@@ -49,7 +50,7 @@ pub use import_dialog::{
     ImportDialogJob, ImportDialogModel, ImportDialogPhase, ImportDialogRow, ImportPreview,
 };
 pub use import_log::{ImportLogEntry, ImportLogFilter, ImportLogModel, ImportLogStatus};
-pub use import_queue::{ImportEvent, ImportQueue, MAX_IMPORT_WORKERS, default_worker_count};
+pub use import_queue::{DerivedStatus, ImportEvent, ImportQueue, MAX_IMPORT_WORKERS, default_worker_count};
 pub use import_settings::{
     ImportPresetFile, ImportPresetId, ImportPresetLibrary, MaterialMode, PerAssetImportSettings,
     PresetEntry, SETTINGS_SCHEMA, default_for_kind, parse_settings_blob, read_per_asset_settings,
@@ -64,3 +65,5 @@ pub use service::{
     ImportCounts, ImportSettings, MoveReport, RefFix,
 };
 pub use thumbnail_service::{ThumbnailJob, ThumbnailOutcome, ThumbnailService};
+
+mod gltf_relocation;

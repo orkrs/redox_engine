@@ -58,10 +58,57 @@ impl fmt::Display for UndoError {
 
 impl std::error::Error for UndoError {}
 
+/// A filesystem relocation recorded by the editor after a successful move.
+#[derive(Clone, Debug)]
+pub struct AssetMoveStep {
+    /// Canonical assets root; history must not replay into another project.
+    pub root: std::path::PathBuf,
+    /// Stable registered identity.
+    pub guid: String,
+    /// Root-relative path before the move.
+    pub from: String,
+    /// Root-relative path after the move.
+    pub to: String,
+}
+
+/// A committed directory move; each member remains bound to its stable GUID.
+#[derive(Clone, Debug)]
+pub struct AssetFolderMoveStep {
+    /// Canonical assets root bound to the current editor project.
+    pub root: std::path::PathBuf,
+    /// Folder before this direction of the move.
+    pub from: String,
+    /// Folder after this direction of the move.
+    pub to: String,
+    /// Folder-relative paths and GUID strings, sorted by path.
+    pub members: Vec<(String, String)>,
+    /// All regular files, including sidecars, at the time of commit.
+    pub files_in_subtree: usize,
+}
+
+/// One snapshot in a duplicate-branch transaction, ordered parent first.
+#[derive(Clone, Debug)]
+pub struct BranchMember {
+    pub(crate) guid: EntityGuid,
+    pub(crate) parent: Option<EntityGuid>,
+    pub(crate) snapshot: EntitySnapshot,
+}
+
 /// A reversible editor action. Entities are addressed by [`EntityGuid`], so a command stays valid
 /// after its entity was deleted and restored (the handle changes, the GUID does not).
 #[derive(Clone, Debug)]
 pub enum UndoCommand {
+    /// Filesystem moves are applied by the app's active asset service, not ECS.
+    MoveAsset(AssetMoveStep),
+    /// A one-step directory move applied by the app asset service.
+    MoveAssetFolder(AssetFolderMoveStep),
+    /// Recreate or remove one duplicated subtree while keeping its identities stable.
+    DuplicateBranch {
+        /// Ordered components and GUID-based parent links.
+        members: Vec<BranchMember>,
+        /// True on initial application and redo, false on undo.
+        spawn: bool,
+    },
     /// Changed one component of an entity.
     SetComponent {
         /// The entity that was edited.
@@ -147,7 +194,7 @@ impl UndoCommand {
     /// Builds a move of `child` under `new_parent` (`None` makes it a root). With `keep_world` the
     /// local transform is recomputed so the entity stays where it is in the world; otherwise its
     /// local transform stays as it is. Fails when the entity is unknown or the move would make it
-    /// its own ancestor.
+    /// its own ancestor, or world preservation would require a singular basis or shear.
     pub fn reparent(
         world: &World,
         child: EntityGuid,
@@ -172,14 +219,9 @@ impl UndoCommand {
             .copied()
             .unwrap_or_default();
         let new_local = if keep_world {
-            let parent_world = new_parent_entity.map_or(Mat4::IDENTITY, |p| world_matrix(world, p));
-            let local_matrix = parent_world.inverse() * world_matrix(world, child_entity);
-            let (scale, rotation, translation) = local_matrix.to_scale_rotation_translation();
-            Transform {
-                translation,
-                rotation,
-                scale,
-            }
+            let parent_world = new_parent_entity
+                .map_or(Ok(Mat4::IDENTITY), |p| world_matrix(world, p))?;
+            keep_world_local(parent_world, world_matrix(world, child_entity)?)?
         } else {
             old_local
         };
@@ -196,6 +238,8 @@ impl UndoCommand {
     /// Applies the command to `world`.
     pub fn apply(&self, world: &mut World, registry: &TypeRegistry) -> Result<(), UndoError> {
         match self {
+            Self::MoveAsset(_) | Self::MoveAssetFolder(_) => Err(UndoError::Apply("asset history requires the active asset service".into())),
+            Self::DuplicateBranch { members, spawn } => apply_duplicate_branch(world,registry,members,*spawn),
             Self::SetComponent {
                 guid,
                 type_name,
@@ -255,6 +299,17 @@ impl UndoCommand {
     /// The command that reverses this one.
     pub fn invert(&self) -> Self {
         match self {
+            Self::MoveAsset(step) => Self::MoveAsset(AssetMoveStep {
+                root: step.root.clone(), guid: step.guid.clone(),
+                from: step.to.clone(), to: step.from.clone(),
+            }),
+            Self::MoveAssetFolder(step) => Self::MoveAssetFolder(AssetFolderMoveStep {
+                root: step.root.clone(), from: step.to.clone(), to: step.from.clone(),
+                members: step.members.clone(), files_in_subtree: step.files_in_subtree,
+            }),
+            Self::DuplicateBranch { members, spawn } => Self::DuplicateBranch {
+                members:members.clone(),spawn:!*spawn,
+            },
             Self::SetComponent {
                 guid,
                 type_name,
@@ -303,6 +358,53 @@ impl UndoCommand {
     }
 }
 
+fn apply_duplicate_branch(
+    world: &mut World,registry: &TypeRegistry,members: &[BranchMember],spawn: bool,
+) -> Result<(),UndoError> {
+    if !spawn {
+        let entities = members.iter().map(|member| resolve(world,member.guid))
+            .collect::<Result<Vec<_>,_>>()?;
+        let owned: std::collections::HashSet<_> = entities.iter().copied().collect();
+        if entities.iter().any(|entity| world.get_component::<Children>(*entity)
+            .is_some_and(|children| children.list.iter().any(|child| !owned.contains(child))))
+        {
+            return Err(UndoError::Apply("duplicate branch now contains an unrelated child".into()));
+        }
+        for entity in entities.into_iter().rev() {
+            world.despawn(entity);
+        }
+        return Ok(());
+    }
+
+    // Decode and check every component and parent before making any entities.
+    let mut previous = std::collections::HashSet::new();
+    let mut components = Vec::new();
+    for member in members {
+        if GuidResolver::resolve(world,member.guid).is_some() || previous.contains(&member.guid) {
+            return Err(UndoError::Apply("duplicate branch GUID is already in use".into()));
+        }
+        if let Some(parent) = member.parent {
+            if !previous.contains(&parent) { resolve(world,parent)?; }
+        }
+        let decoded = member.snapshot.components.iter().map(|value| {
+            registry.prepare_component(value).map_err(|error| UndoError::Apply(error.to_string()))
+        }).collect::<Result<Vec<_>,_>>()?;
+        components.push(decoded);
+        previous.insert(member.guid);
+    }
+    let mut created = std::collections::HashMap::new();
+    for (member,values) in members.iter().zip(components) {
+        let parent = member.parent.and_then(|guid| created.get(&guid).copied()
+            .or_else(|| GuidResolver::resolve(world,guid)));
+        let entity = world.spawn();
+        for value in values { value.insert_into(world,entity); }
+        world.add_component(entity,member.guid);
+        if let Some(parent) = parent { set_parent(world,entity,parent); }
+        created.insert(member.guid,entity);
+    }
+    Ok(())
+}
+
 fn resolve(world: &World, guid: EntityGuid) -> Result<Entity, UndoError> {
     GuidResolver::resolve(world, guid).ok_or(UndoError::EntityNotFound(guid))
 }
@@ -310,8 +412,9 @@ fn resolve(world: &World, guid: EntityGuid) -> Result<Entity, UndoError> {
 /// Whether making `new_parent` the parent of `child` would make `child` its own ancestor.
 fn creates_cycle(world: &World, child: Entity, new_parent: Entity) -> bool {
     let mut current = Some(new_parent);
+    let mut seen = std::collections::HashSet::new();
     while let Some(entity) = current {
-        if entity == child {
+        if entity == child || !seen.insert(entity) {
             return true;
         }
         current = world.get_component::<Parent>(entity).map(|parent| parent.0);
@@ -320,14 +423,57 @@ fn creates_cycle(world: &World, child: Entity, new_parent: Entity) -> bool {
 }
 
 /// World matrix of `entity`: the product of the local matrices from the root down to it.
-fn world_matrix(world: &World, entity: Entity) -> Mat4 {
-    let local = world
-        .get_component::<Transform>(entity)
-        .map_or(Mat4::IDENTITY, |t| t.matrix());
-    match world.get_component::<Parent>(entity) {
-        Some(parent) => world_matrix(world, parent.0) * local,
-        None => local,
+fn world_matrix(world: &World, entity: Entity) -> Result<Mat4, UndoError> {
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current = Some(entity);
+    while let Some(entity) = current {
+        if !seen.insert(entity) { return Err(UndoError::Cycle); }
+        chain.push(world.get_component::<Transform>(entity).map_or(Mat4::IDENTITY,|t| t.matrix()));
+        current = world.get_component::<Parent>(entity).map(|p| p.0);
     }
+    Ok(chain.into_iter().rev().fold(Mat4::IDENTITY,|parent,local| parent*local))
+}
+
+fn keep_world_local(parent: Mat4, original: Mat4) -> Result<Transform, UndoError> {
+    let usable = |matrix: Mat4| {
+        let det = matrix.determinant();
+        matrix.is_finite() && det.is_finite() && det.abs() > f32::MIN_POSITIVE
+    };
+    if !usable(parent) {
+        return Err(UndoError::Apply("cannot keep world transform: the new parent has a singular or invalid transform".into()));
+    }
+    let local = parent.inverse() * original;
+    if !usable(local) {
+        return Err(UndoError::Apply("cannot keep world transform: the required local transform is singular or invalid".into()));
+    }
+
+    // RedOx stores TRS, not an arbitrary affine basis. Decomposing a
+    // sheared matrix would silently change this object and its descendants.
+    let x = local.x_axis.truncate().normalize();
+    let y = local.y_axis.truncate().normalize();
+    let z = local.z_axis.truncate().normalize();
+    let shear_error = || UndoError::Apply(
+        "cannot keep world transform: this parent requires shear, which a local Transform cannot store".into()
+    );
+    if !x.is_finite() || !y.is_finite() || !z.is_finite()
+        || [x.dot(y),x.dot(z),y.dot(z)].into_iter().any(|dot| dot.abs()>1e-5)
+    {
+        return Err(shear_error());
+    }
+    let (scale, rotation, translation) = local.to_scale_rotation_translation();
+    if !scale.is_finite() || !rotation.is_normalized() || !translation.is_finite() {
+        return Err(shear_error());
+    }
+    let candidate = Transform { scale,rotation,translation };
+    let match_matrix = |expected: Mat4, actual: Mat4| {
+        actual.is_finite() && expected.to_cols_array().into_iter().zip(actual.to_cols_array())
+            .all(|(want,got)| (want-got).abs() <= 1e-5 * want.abs().max(1.0))
+    };
+    if !match_matrix(local,candidate.matrix()) || !match_matrix(original,parent*candidate.matrix()) {
+        return Err(shear_error());
+    }
+    Ok(candidate)
 }
 
 /// Removes the entity's parent link and drops it from the parent's children list.
@@ -659,13 +805,34 @@ impl UndoStack {
         !self.undone.is_empty()
     }
 
-    /// Undoes the last step; returns whether anything was undone. A step that cannot be applied
-    /// stays in the history and its error is stored in [`UndoStack::last_error`].
+    /// Records a completed filesystem move as its own step, never inside
+    /// an unrelated world-edit transaction.
+    pub fn record_asset_move(&mut self, step: AssetMoveStep) {
+        let cmd = UndoCommand::MoveAsset(step);
+        self.record(default_label(&cmd), cmd, false);
+    }
+
+    /// Records a completed folder commit as one separate history entry.
+    pub fn record_asset_folder_move(&mut self, step: AssetFolderMoveStep) {
+        let cmd = UndoCommand::MoveAssetFolder(step);
+        self.record(default_label(&cmd), cmd, false);
+    }
+
+    /// Undoes the last world step. Failure leaves its history position intact.
     pub fn undo(&mut self, world: &mut World, registry: &TypeRegistry) -> bool {
+        self.undo_by(world, registry, UndoCommand::apply)
+    }
+
+    /// Undoes one step with the app's context-aware command executor.
+    pub fn undo_by(
+        &mut self, world: &mut World, registry: &TypeRegistry,
+        apply: impl FnOnce(&UndoCommand, &mut World, &TypeRegistry) -> Result<(), UndoError>,
+    ) -> bool {
+        self.last_error = None;
         let Some(inverse) = self.done.last().map(|entry| entry.command.invert()) else {
             return false;
         };
-        if let Err(error) = inverse.apply(world, registry) {
+        if let Err(error) = apply(&inverse, world, registry) {
             self.last_error = Some(error);
             return false;
         }
@@ -675,13 +842,21 @@ impl UndoStack {
         true
     }
 
-    /// Redoes the last undone step; returns whether anything was redone. A step that cannot be
-    /// applied stays in the redo history and its error is stored in [`UndoStack::last_error`].
+    /// Redoes the next world step. Failure leaves its history position intact.
     pub fn redo(&mut self, world: &mut World, registry: &TypeRegistry) -> bool {
+        self.redo_by(world, registry, UndoCommand::apply)
+    }
+
+    /// Redoes one step with the app's context-aware command executor.
+    pub fn redo_by(
+        &mut self, world: &mut World, registry: &TypeRegistry,
+        apply: impl FnOnce(&UndoCommand, &mut World, &TypeRegistry) -> Result<(), UndoError>,
+    ) -> bool {
+        self.last_error = None;
         let Some(entry) = self.undone.last() else {
             return false;
         };
-        if let Err(error) = entry.command.apply(world, registry) {
+        if let Err(error) = apply(&entry.command, world, registry) {
             self.last_error = Some(error);
             return false;
         }
@@ -691,20 +866,26 @@ impl UndoStack {
         true
     }
 
-    /// Moves the world to the state after `position` applied steps (0 is the initial state) by
-    /// undoing or redoing one step at a time. Returns `false` when `position` is out of range or
-    /// a step could not be applied; the error is then in [`UndoStack::last_error`].
+    /// Moves to the state after `position` applied ECS steps.
     pub fn goto(&mut self, position: usize, world: &mut World, registry: &TypeRegistry) -> bool {
+        self.goto_by(position, world, registry, UndoCommand::apply)
+    }
+
+    /// Uses the same command executor as single-step undo/redo for history jumps.
+    pub fn goto_by(
+        &mut self, position: usize, world: &mut World, registry: &TypeRegistry,
+        mut apply: impl FnMut(&UndoCommand, &mut World, &TypeRegistry) -> Result<(), UndoError>,
+    ) -> bool {
         if position > self.done.len() + self.undone.len() {
             return false;
         }
         while self.done.len() > position {
-            if !self.undo(world, registry) {
+            if !self.undo_by(world, registry, &mut apply) {
                 return false;
             }
         }
         while self.done.len() < position {
-            if !self.redo(world, registry) {
+            if !self.redo_by(world, registry, &mut apply) {
                 return false;
             }
         }
@@ -770,6 +951,9 @@ fn default_label(cmd: &UndoCommand) -> String {
         UndoCommand::Batch(_) => "Edit".into(),
         UndoCommand::Reparent { .. } => "Reparent Entity".into(),
         UndoCommand::Rename { .. } => "Rename Entity".into(),
+        UndoCommand::MoveAsset(step) => format!("Move asset {}", step.from),
+        UndoCommand::MoveAssetFolder(step) => format!("Move folder {}", step.from),
+        UndoCommand::DuplicateBranch { .. } => "Duplicate Entity".into(),
     }
 }
 

@@ -44,6 +44,7 @@ fn manifest(name: &str, engine_version: &str, plugins: Vec<String>) -> ProjectMa
         engine_version: engine_version.to_string(),
         start_scene: String::new(),
         assets_root: "assets".to_string(),
+        viewport_lighting: Default::default(),
         plugins,
         build_profiles: Vec::new(),
         created: "2026-01-01T00:00:00Z".to_string(),

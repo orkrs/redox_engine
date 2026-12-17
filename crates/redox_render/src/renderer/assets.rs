@@ -156,6 +156,15 @@ impl Renderer {
     }
 
     fn build_material_layer_texture(&self, material: &Material, from_pool: bool) -> wgpu::Texture {
+        self.build_material_layer_with_albedo(material, from_pool, None)
+    }
+
+    fn build_material_layer_with_albedo(
+        &self,
+        material: &Material,
+        from_pool: bool,
+        replacement_albedo: Option<&Texture>,
+    ) -> wgpu::Texture {
         let white = self
             .registry
             .legacy_texture(0)
@@ -194,7 +203,7 @@ impl Renderer {
         crate::material_layers::build_material_layer_array(
             &self.device,
             &self.queue,
-            albedo,
+            replacement_albedo.unwrap_or(albedo),
             normal,
             mr,
             lightmap,
@@ -228,9 +237,10 @@ impl Renderer {
         );
         let layer_texture = self.build_material_layer_texture(&material, from_pool);
         let bind_group = self.build_material_bind_group(&buffer, &layer_texture);
-        self.material_alpha_test.push(material.alpha_test);
+        let masked = material.alpha_test || material.alpha_cutoff.is_some();
+        self.material_alpha_test.push(masked);
         // VG resolves back faces away, so double-sided materials stay on the classic path.
-        let keeps_classic_path = material.alpha_test || material.double_sided;
+        let keeps_classic_path = masked || material.double_sided || material.straight_alpha;
         if material.refraction.is_some() {
             self.refractive_materials += 1;
         }
@@ -248,7 +258,11 @@ impl Renderer {
             vg.mark_alpha_tested_material(idx as u32);
         }
         self.registry.legacy_material_from_pool.push(from_pool);
-        self.material_blend_flags.push(BlendMode::Opaque);
+        self.material_blend_flags.push(if material.straight_alpha {
+            BlendMode::Alpha
+        } else {
+            BlendMode::Opaque
+        });
         self.vg_bind_groups_dirty = true;
         idx
     }
@@ -380,6 +394,156 @@ impl Renderer {
             .shared_layouts
             .create_texture_bind_group(&self.device, &tex);
         Ok(self.registry.push_legacy_texture(tex, bg))
+    }
+
+    fn viewport_albedo_texture(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Texture, String> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        let max = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max || expected != Some(rgba.len())
+        {
+            return Err(format!(
+                "invalid viewport RGBA8 albedo {width}x{height}, {} bytes (device limit {max})",
+                rgba.len()
+            ));
+        }
+        let bytes = crate::memory_budget::texture_size_bytes(
+            width,
+            height,
+            4,
+            width.max(height).ilog2() + 1,
+        );
+        if !self.memory_would_fit(MemoryCategory::Textures, bytes) {
+            return Err("viewport albedo upload rejected by the GPU texture budget".to_string());
+        }
+        Ok(Texture::upload_2d(
+            &self.device,
+            &self.queue,
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            rgba,
+            4,
+            "editor_gltf_albedo",
+        ))
+    }
+
+    /// Creates a material with a private RGBA8 sRGB albedo slot for the viewport.
+    /// The caller must not share that texture index with another material.
+    pub fn create_viewport_textured_material(
+        &mut self,
+        mut material: Material,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<usize, String> {
+        let texture = self.viewport_albedo_texture(rgba, width, height)?;
+        let bg = self
+            .shared_layouts
+            .create_texture_bind_group(&self.device, &texture);
+        let texture_slot = self.registry.push_legacy_texture(texture, bg);
+        material.texture_index = Some(texture_slot);
+        let material_slot = self.add_material(material);
+        self.registry
+            .viewport_albedos
+            .insert(material_slot, texture_slot);
+        Ok(material_slot)
+    }
+
+    /// Publishes a new albedo under a viewport-owned material's stable slots.
+    /// Existing editor references share its logical appearance; already-submitted
+    /// draw commands keep the physical resources for the previous revision.
+    pub fn replace_viewport_albedo(
+        &mut self,
+        material_slot: usize,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let texture_slot = self
+            .registry
+            .viewport_albedos
+            .get(&material_slot)
+            .copied()
+            .ok_or_else(|| "viewport does not own this material's albedo".to_string())?;
+        let material = self
+            .registry
+            .legacy_material(material_slot)
+            .cloned()
+            .ok_or_else(|| "viewport material slot has no material".to_string())?;
+        if material.texture_index != Some(texture_slot)
+            || self.registry.legacy_material_from_pool.get(material_slot) != Some(&false)
+            || self
+                .registry
+                .legacy_materials
+                .iter()
+                .enumerate()
+                .any(|(idx, other)| {
+                    idx != material_slot
+                        && self.registry.legacy_material_from_pool.get(idx) != Some(&true)
+                        && [
+                            other.texture_index,
+                            other.normal_texture_index,
+                            other.mr_texture_index,
+                        ]
+                        .contains(&Some(texture_slot))
+                })
+        {
+            return Err("viewport albedo is not exclusively owned".to_string());
+        }
+        // Prepare all dependent resources before publishing any slot. A rejected
+        // upload or invalid binding keeps the old texture and material draw-ready.
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let prepared = self
+            .viewport_albedo_texture(rgba, width, height)
+            .map(|texture| {
+                let texture_bg = self
+                    .shared_layouts
+                    .create_texture_bind_group(&self.device, &texture);
+                let layer = self.build_material_layer_with_albedo(&material, false, Some(&texture));
+                let material_bg = self.build_material_bind_group(
+                    &self.registry.legacy_material_uniform_buffers[material_slot],
+                    &layer,
+                );
+                (texture, texture_bg, layer, material_bg)
+            });
+        let oom = pollster::block_on(oom.pop());
+        let validation = pollster::block_on(validation.pop());
+        if let Some(error) = oom.or(validation) {
+            return Err(format!("GPU rejected viewport albedo replacement: {error}"));
+        }
+        let (texture, texture_bg, layer, material_bg) = prepared?;
+        let previous_texture =
+            std::mem::replace(&mut self.registry.legacy_textures[texture_slot], texture);
+        let previous_texture_bg = std::mem::replace(
+            &mut self.registry.legacy_texture_bind_groups[texture_slot],
+            texture_bg,
+        );
+        let previous_layer = std::mem::replace(
+            &mut self.registry.legacy_material_layer_textures[material_slot],
+            layer,
+        );
+        let previous_material_bg = std::mem::replace(
+            &mut self.registry.legacy_material_bind_groups[material_slot],
+            material_bg,
+        );
+        self.vg_bind_groups_dirty = true;
+        self.queue.on_submitted_work_done(move || {
+            drop((
+                previous_material_bg,
+                previous_layer,
+                previous_texture_bg,
+                previous_texture,
+            ));
+        });
+        Ok(())
     }
 
     // ----- Asset-handle–based upload (for redox_asset integration) -----

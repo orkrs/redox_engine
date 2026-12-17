@@ -28,6 +28,8 @@ mimalloc = { workspace = true, optional = true }
 redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
 image = { workspace = true }
 gltf = { workspace = true }
+base64 = "0.13"
+urlencoding = "2"
 log = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

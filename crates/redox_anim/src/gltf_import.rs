@@ -1,12 +1,13 @@
 //! glTF / GLB import of skinned meshes: skeleton, bind-pose geometry and animation clips.
 //!
-//! Only nodes that have both a mesh and a skin are imported. A mesh node with a
-//! non-identity local transform is rejected (F7-02): the skinned bind space does not
-//! include it, and silently dropping it would misplace the mesh. Cubic-spline and STEP
+//! Only nodes that have both a mesh and a skin are imported. The legacy direct
+//! loader rejects nonidentity mesh nodes; the editor path follows glTF 2.0
+//! §3.7.3.2 and ignores only the skinned mesh node placement, not joint transforms.
+//! Cubic-spline and STEP
 //! channels are densified into linear keys at import (F7-02). Images are decoded to RGBA8 and
 //! carried on the model with its (single, v1) material (F7-01).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use redox_math::{Mat4, Quat, Vec3};
 
@@ -15,21 +16,75 @@ use crate::{
     SkinnedModel,
 };
 
+/// Detects a glTF skin binding without decoding buffer or image payloads.
+pub fn has_skinned_mesh(bytes: &[u8]) -> bool {
+    gltf::Gltf::from_slice(bytes)
+        .is_ok_and(|asset| asset.nodes().any(|node| node.mesh().is_some() && node.skin().is_some()))
+}
+
 /// Loads every skinned mesh in a `.glb` / self-contained `.gltf` byte slice.
 pub fn load_glb(bytes: &[u8]) -> Result<Vec<SkinnedModel>, String> {
     let (document, buffers, images) = gltf::import_slice(bytes).map_err(|e| e.to_string())?;
-    let images = decode_images(&images)?;
+    from_imported_gltf(&document, &buffers, &images)
+}
+
+/// Builds rigs from a validated payload under the legacy direct-loader contract.
+pub fn from_imported_gltf(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+) -> Result<Vec<SkinnedModel>, String> {
+    build_imported_rigs(document, buffers, images, false)
+}
+
+/// Builds rigs for the selected editor viewport scene. glTF 2.0 §3.7.3.2
+/// applies only joints and inverse binds, not the skinned mesh node's transform.
+/// The viewport must apply only its external actor transform to these vertices.
+pub fn from_imported_gltf_editor_preview(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+) -> Result<Vec<SkinnedModel>, String> {
+    build_imported_rigs(document, buffers, images, true)
+}
+
+fn build_imported_rigs(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+    editor_preview: bool,
+) -> Result<Vec<SkinnedModel>, String> {
+    // Match the static viewport's selected scene. An inactive-scene rig must
+    // never replace an active static part merely because it has one draw.
+    let active = if editor_preview {
+        document.default_scene().or_else(|| document.scenes().next()).map(|scene| {
+            let mut active = HashSet::new();
+            let mut pending: Vec<_> = scene.nodes().collect();
+            while let Some(node) = pending.pop() {
+                if active.insert(node.index()) {
+                    pending.extend(node.children());
+                }
+            }
+            active
+        })
+    } else {
+        None
+    };
+    let images = decode_images(images)?;
     let mut models = Vec::new();
     for node in document.nodes() {
+        if active.as_ref().is_some_and(|ids| !ids.contains(&node.index())) {
+            continue;
+        }
         if let (Some(mesh), Some(skin)) = (node.mesh(), node.skin()) {
             let local = Mat4::from_cols_array_2d(&node.transform().matrix());
-            if !mat4_is_identity(local) {
+            if !editor_preview && !mat4_is_identity(local) {
                 return Err(format!(
                     "mesh node {} has a non-identity transform; v1 skinned import requires identity mesh-node transforms",
                     node.index()
                 ));
             }
-            models.push(build_model(&document, &buffers, &images, &mesh, &skin)?);
+            models.push(build_model(document, buffers, &images, &mesh, &skin)?);
         }
     }
     Ok(models)
@@ -446,9 +501,11 @@ fn hermite_weights(a: &CubicKey<Vec<f32>>, b: &CubicKey<Vec<f32>>, u: f32) -> Ve
         .collect()
 }
 
-/// Adaptive cubic densification: doubles the per-segment subdivision until
-/// the Hermite curve stays within `tolerance` of the linear chord at every
-/// interior sample (cap 64 subdivisions per segment). Deterministic.
+/// Adaptive cubic densification: test the quarter points and midpoint
+/// against each local chord, then split only where curvature requires it.
+/// Midpoint-only testing misses cubic segments with an inflection centred
+/// on the sampled interval. The error bound is sampled, not analytic;
+/// at most 64 intervals per authored segment.
 fn densify_cubic<T: Clone>(
     keys: &[CubicKey<T>],
     eval_cubic: &(dyn Fn(&CubicKey<T>, &CubicKey<T>, f32) -> T + '_),
@@ -456,35 +513,71 @@ fn densify_cubic<T: Clone>(
     deviation: &(dyn Fn(&T, &T) -> f32 + '_),
     tolerance: f32,
 ) -> Vec<(f32, T)> {
-    if keys.len() < 2 {
-        return keys.iter().map(|k| (k.time, k.value.clone())).collect();
+    fn append_segment<T: Clone>(
+        left: (f32, &T),
+        right: (f32, &T),
+        depth: u8,
+        sample: &impl Fn(f32) -> T,
+        within_tolerance: &impl Fn(&T, &T, &T, f32) -> bool,
+        append: &mut impl FnMut(f32, T),
+    ) {
+        let (u0, a) = left;
+        let (u1, b) = right;
+        const MAX_DEPTH: u8 = 6;
+        if depth == MAX_DEPTH {
+            append(u1, b.clone());
+            return;
+        }
+
+        let span = u1 - u0;
+        let mid_u = u0 + 0.5 * span;
+        let mid = sample(mid_u);
+        if within_tolerance(&mid, a, b, 0.5)
+            && within_tolerance(&sample(u0 + 0.25 * span), a, b, 0.25)
+            && within_tolerance(&sample(u0 + 0.75 * span), a, b, 0.75)
+        {
+            append(u1, b.clone());
+        } else {
+            append_segment(
+                left,
+                (mid_u, &mid),
+                depth + 1,
+                sample,
+                within_tolerance,
+                append,
+            );
+            append_segment(
+                (mid_u, &mid),
+                (u1, b),
+                depth + 1,
+                sample,
+                within_tolerance,
+                append,
+            );
+        }
     }
-    let mut out = vec![(keys[0].time, keys[0].value.clone())];
+
+    let Some(first) = keys.first() else {
+        return Vec::new();
+    };
+    let mut out = vec![(first.time, first.value.clone())];
     for pair in keys.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        // Start at 2 subdivisions so the midpoint deviation is always measured.
-        let mut n = 2usize;
-        loop {
-            let mut max_dev = 0.0f32;
-            for i in 1..n {
-                let u = i as f32 / n as f32;
-                let cubic = eval_cubic(a, b, u);
-                let linear = eval_linear(&a.value, &b.value, u);
-                max_dev = max_dev.max(deviation(&cubic, &linear));
-            }
-            if max_dev <= tolerance || n >= 64 {
-                for i in 1..=n {
-                    if i == n {
-                        out.push((b.time, b.value.clone()));
-                    } else {
-                        let u = i as f32 / n as f32;
-                        out.push((a.time + (b.time - a.time) * u, eval_cubic(a, b, u)));
-                    }
-                }
-                break;
-            }
-            n *= 2;
-        }
+        append_segment(
+            (0.0, &a.value),
+            (1.0, &b.value),
+            0,
+            &|u| eval_cubic(a, b, u),
+            &|cubic, start, end, u| deviation(cubic, &eval_linear(start, end, u)) <= tolerance,
+            &mut |u, value| {
+                let time = if u == 1.0 {
+                    b.time
+                } else {
+                    a.time + (b.time - a.time) * u
+                };
+                out.push((time, value));
+            },
+        );
     }
     out
 }
@@ -1110,6 +1203,56 @@ mod tests {
     }
 
     #[test]
+    fn cubic_translation_preserves_both_lobes_at_a_centred_inflection() {
+        let outputs = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // key 0: in, value, out
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // key 1: in, value, out
+        ];
+        let bytes = animated_glb(
+            NODES_PLAIN,
+            2,
+            2,
+            "CUBICSPLINE",
+            "translation",
+            &[0.0, 1.0],
+            &outputs,
+        );
+        let model = load_glb(&bytes).expect("cubic GLB loads").remove(0);
+        let clip = &model.clips[0];
+        for (t, expected) in [(0.25, 0.09375), (0.5, 0.0), (0.75, -0.09375)] {
+            let actual = clip.sample(&model.skeleton, t, false).bones[1]
+                .translation
+                .x;
+            assert!(
+                (actual - expected).abs() <= 1e-4,
+                "t={t}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn straight_cubic_channel_keeps_only_the_authored_keys() {
+        let keys = [
+            CubicKey {
+                time: 0.0,
+                value: Vec3::ZERO,
+                in_tangent: Vec3::ZERO,
+                out_tangent: Vec3::X,
+            },
+            CubicKey {
+                time: 1.0,
+                value: Vec3::X,
+                in_tangent: Vec3::X,
+                out_tangent: Vec3::ZERO,
+            },
+        ];
+        assert_eq!(
+            densify_vec3(&Channel::Cubic(keys.to_vec())),
+            vec![(0.0, Vec3::ZERO), (1.0, Vec3::X)]
+        );
+    }
+
+    #[test]
     fn step_rotation_holds_until_the_jump() {
         let h = std::f32::consts::FRAC_1_SQRT_2;
         // identity -> 90deg about Y, STEP: hold identity until t=1.
@@ -1149,6 +1292,11 @@ mod tests {
         );
         let err = load_glb(&bytes).expect_err("non-identity mesh transform must fail");
         assert!(err.contains("mesh node 0"), "error names the node: {err}");
+        let (doc, buffers, images) = gltf::import_slice(&bytes).unwrap();
+        let models = from_imported_gltf_editor_preview(&doc, &buffers, &images).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].clips.len(), 1);
+        assert_eq!(models[0].geometry.positions[0], [0.0, 0.0, 0.0]);
     }
 
     #[test]

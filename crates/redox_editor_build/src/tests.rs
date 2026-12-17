@@ -241,3 +241,80 @@ fn broken_sample_reports_missing_asset() {
         report.issues
     );
 }
+
+#[test]
+fn cook_archives_gltf_buffer_and_image_and_requires_missing_sidecars() {
+    let dir = temp("cook_gltf_sidecars");
+    let _ = fs::remove_dir_all(&dir);
+    let assets = dir.join("assets");
+    fs::create_dir_all(assets.join("models")).expect("models");
+    fs::create_dir_all(assets.join("textures")).expect("textures");
+    let model = assets.join("models/fixture.gltf");
+    let texture = assets.join("textures/base color.png");
+    let buffer = assets.join("models/mesh.bin");
+    fs::write(
+        &model,
+        r#"{
+          "asset":{"version":"2.0"},
+          "buffers":[{"uri":"./mesh.bin","byteLength":4}],
+          "images":[{"uri":"../textures/base%20color.png"}],
+          "textures":[{"source":0}]
+        }"#,
+    )
+    .expect("model");
+    fs::write(&buffer, [0, 0, 0, 0]).expect("buffer");
+    fs::write(&texture, crate::test_support::MIN_PNG).expect("image");
+    gltf::import(&model).expect("fixture imports normally");
+
+    let scene = dir.join("main.scene.ron");
+    fs::write(
+        &scene,
+        r#"(format_version:1, name:"Cook", entities:[
+          (guid:Some("00000000000000000000000000000001"),components:[
+            Struct(type_name:"MeshHandle",fields:[("path",String("models/fixture.gltf"))])
+          ])])"#,
+    )
+    .expect("scene");
+    let (registry, _) = AssetRegistry::scan(&assets).expect("registry");
+    let profile = BuildProfile::release_default();
+    let plan = build_cook_plan(&dir, &registry, &profile, &scene).expect("plan");
+    let pak = dir.join("test.pak");
+    crate::cook_pack(
+        &registry,
+        &plan,
+        "release",
+        &pak,
+        &dir.join("cook_report.json"),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("cook");
+
+    fs::remove_file(&buffer).expect("remove declared buffer from otherwise valid project");
+    let problem = build_cook_plan(&dir, &registry, &profile, &scene).expect_err("missing sidecar");
+    assert!(
+        problem.contains("models/fixture.gltf") && problem.contains("mesh.bin"),
+        "{problem}"
+    );
+    fs::remove_dir_all(&assets).expect("isolate package from source");
+
+    let reader = redox_asset::PakReader::open(&pak).expect("open archive");
+    let unpack = dir.join("staging");
+    for path in [
+        "models/fixture.gltf",
+        "models/mesh.bin",
+        "textures/base color.png",
+    ] {
+        let bytes = reader.read(path).expect("required package entry");
+        let target = unpack.join(path);
+        fs::create_dir_all(target.parent().expect("parent")).expect("staging folder");
+        fs::write(target, bytes).expect("extract");
+    }
+    let (_, buffers, images) = gltf::import(unpack.join("models/fixture.gltf"))
+        .expect("packaged model imports without source assets");
+    assert_eq!(&buffers[0].0, &[0; 4]);
+    assert_eq!(images.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}

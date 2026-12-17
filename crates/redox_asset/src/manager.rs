@@ -61,10 +61,11 @@ pub(crate) struct LoadComplete {
 
 /// Type-erased loader for the registry.
 trait LoaderErased: Send + Sync + 'static {
-    fn load_from_path(
+    fn load(
         &self,
         path: &Path,
         bytes: &[u8],
+        source: Option<(&dyn AssetSource, &str)>,
     ) -> Result<Box<dyn Any + Send + Sync>, crate::error::AssetError>;
     #[allow(dead_code)]
     fn extensions(&self) -> Vec<&'static str>;
@@ -75,15 +76,17 @@ struct LoaderWrapper<L: AssetLoader> {
 }
 
 impl<L: AssetLoader> LoaderErased for LoaderWrapper<L> {
-    fn load_from_path(
+    fn load(
         &self,
         path: &Path,
         bytes: &[u8],
+        source: Option<(&dyn AssetSource, &str)>,
     ) -> Result<Box<dyn Any + Send + Sync>, crate::error::AssetError> {
         // A loader that panics on hostile data must not take the loading thread down with it
         // (builds with `panic = "abort"` still abort; this protects dev builds and tools).
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.inner.load_from_path(path, bytes)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match source {
+            Some((source, rel)) => self.inner.load_from_source(rel, bytes, source),
+            None => self.inner.load_from_path(path, bytes),
         }))
         .unwrap_or_else(|_| {
             Err(crate::error::AssetError::LoadFailed(format!(
@@ -149,7 +152,13 @@ fn worker_loop(
             };
             match guard.get(&task.type_id) {
                 Some(loader) => loader
-                    .load_from_path(&task.path, &bytes)
+                    .load(
+                        &task.path,
+                        &bytes,
+                        task.source
+                            .as_ref()
+                            .map(|(source, rel)| (source.as_ref(), rel.as_str())),
+                    )
                     .map_err(|e| e.to_string()),
                 None => {
                     drop(guard);
@@ -495,6 +504,10 @@ impl AssetManager {
         let generation = self.generations.entry(id).or_insert(1);
         *generation += 1;
         let generation = *generation;
+        let source = self.source.as_ref().map(|source| {
+            let rel = path.strip_prefix(&self.base_path).unwrap_or(&path);
+            (Arc::clone(source), rel.to_string_lossy().replace('\\', "/"))
+        });
         self.queue.push(
             Priority::NORMAL,
             id,
@@ -504,7 +517,7 @@ impl AssetManager {
                 path,
                 is_reload: true,
                 generation,
-                source: None,
+                source,
                 job: None,
             },
         );

@@ -166,6 +166,7 @@ impl ParticleBuffer {
     }
 
     /// Integrate velocity / life and compact dead particles in-place.
+    /// A non-positive or non-finite timestep leaves the buffer unchanged.
     pub fn tick(&mut self, delta_time: f32, gravity: Vec3) {
         let _ = self.tick_counting(delta_time, gravity);
     }
@@ -176,7 +177,10 @@ impl ParticleBuffer {
     /// (FX-1). Aggregation collects the dead owners and sorts them instead of
     /// a linear search per death (was O(deaths × owners), VFX-02).
     pub fn tick_counting(&mut self, delta_time: f32, gravity: Vec3) -> Vec<(u32, u32)> {
-        let dt = delta_time.max(0.0);
+        if !advances_particles(delta_time) {
+            return Vec::new();
+        }
+        let dt = delta_time;
         let mut dead_owners: Vec<u32> = Vec::new();
         let mut write = 0usize;
         for read in 0..self.alive_count {
@@ -303,8 +307,13 @@ impl Default for ParticleEmitter {
     }
 }
 
+fn advances_particles(delta_time: f32) -> bool {
+    delta_time.is_finite() && delta_time > 0.0
+}
+
 impl ParticleEmitter {
     /// Spawns into `out` along `direction` from `origin`. Returns count spawned.
+    /// A non-positive or non-finite timestep leaves the emitter and buffer unchanged.
     pub fn emit_into(
         &mut self,
         out: &mut ParticleBuffer,
@@ -312,6 +321,9 @@ impl ParticleEmitter {
         origin: Vec3,
         direction: Vec3,
     ) -> u32 {
+        if !advances_particles(delta_time) {
+            return 0;
+        }
         self.accumulator += self.spawn_rate * delta_time;
         let dir = {
             let len_sq = direction.length_squared();
@@ -446,6 +458,7 @@ impl ParticleSystem {
     }
 
     /// Spawns the particles `emitter` owes for `delta_time` and returns how many fit in the buffer.
+    /// A non-positive or non-finite timestep leaves spawn and ownership bookkeeping unchanged.
     pub fn spawn_from_emitter(
         &mut self,
         emitter: &mut ParticleEmitter,
@@ -453,6 +466,9 @@ impl ParticleSystem {
         origin: Vec3,
         direction: Vec3,
     ) -> u32 {
+        if !advances_particles(delta_time) {
+            return 0;
+        }
         if emitter.owner_id == 0 {
             self.next_owner = self.next_owner.wrapping_add(1).max(1);
             emitter.owner_id = self.next_owner;

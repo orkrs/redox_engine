@@ -33,6 +33,8 @@ fn wireframe_uses_overlay_not_fake_shader() {
 fn proxy_path_when_no_mesh_ref() {
     let cache = ViewportMeshCache::new();
     let item = ViewportDrawItem {
+        editor_world: None,
+        editor_material_graph: None,
         entity_id: 1,
         transform: Transform::default(),
         mesh_path: None,
@@ -79,6 +81,8 @@ fn viewport_golden_controlled_scene() {
 #[test]
 fn headless_viewport_mesh_fixture_does_not_panic() {
     let item = ViewportDrawItem {
+        editor_world: None,
+        editor_material_graph: None,
         entity_id: 9,
         transform: Transform::default(),
         mesh_path: None,

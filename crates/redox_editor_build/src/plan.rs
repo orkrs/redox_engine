@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use redox_asset::{AssetGuid, AssetRegistry};
+use redox_asset::{AssetGuid, AssetRegistry, gltf_dependency_path};
 use redox_editor_assets::reference_index::scene_asset_refs;
 use redox_editor_assets::{RefResolution, resolve_ref};
 use redox_editor_core::project::BuildProfile;
@@ -42,7 +42,7 @@ impl CookPlan {
 
 /// Builds a cook plan from the profile and a scanned assets registry.
 pub fn build_cook_plan(
-    project_root: &Path,
+    _project_root: &Path,
     registry: &AssetRegistry,
     profile: &BuildProfile,
     seed_scene: &Path,
@@ -62,7 +62,19 @@ pub fn build_cook_plan(
         }
     }
 
-    while let Some((guid, reason)) = queue.pop_front() {
+    let mut add_debug_tree = profile.include_debug_assets;
+    loop {
+        if queue.is_empty() && add_debug_tree {
+            add_debug_tree = false;
+            for (path, guid) in registry.iter() {
+                if (path.starts_with("debug/") || path.contains("/debug/")) && queued.insert(guid) {
+                    queue.push_back((guid, InclusionReason::ProfileForced));
+                }
+            }
+        }
+        let Some((guid, reason)) = queue.pop_front() else {
+            break;
+        };
         if reasons.contains_key(&guid) {
             continue;
         }
@@ -70,8 +82,7 @@ pub fn build_cook_plan(
         let Some(path) = registry.path_of(guid) else {
             continue;
         };
-        let abs = registry.root().join(path);
-        for child in gltf_dependencies(registry, &abs, guid)? {
+        for child in gltf_dependencies(registry, path)? {
             if !reasons.contains_key(&child) && queued.insert(child) {
                 queue.push_back((
                     child,
@@ -81,10 +92,6 @@ pub fn build_cook_plan(
                 ));
             }
         }
-    }
-
-    if profile.include_debug_assets {
-        force_debug_tree(registry, &mut reasons);
     }
 
     let mut assets: Vec<AssetGuid> = reasons.keys().copied().collect();
@@ -118,51 +125,76 @@ fn resolve_to_guid(
     }
 }
 
-fn gltf_dependencies(
-    registry: &AssetRegistry,
-    path: &Path,
-    parent: AssetGuid,
-) -> Result<Vec<AssetGuid>, String> {
-    let ext = path
+fn gltf_dependencies(registry: &AssetRegistry, path: &str) -> Result<Vec<AssetGuid>, String> {
+    let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext != "glb" && ext != "gltf" {
+        .unwrap_or("");
+    if !ext.eq_ignore_ascii_case("glb") && !ext.eq_ignore_ascii_case("gltf") {
         return Ok(Vec::new());
     }
-    let Ok((document, _buffers, _images)) = gltf::import(path) else {
-        return Ok(Vec::new());
-    };
-    let base = path.parent().unwrap_or_else(|| Path::new(""));
+
+    // Read the container and metadata, not imported buffer contents or decoded images:
+    // dependency discovery must work independently of texture transcoding support.
+    let model =
+        gltf::Gltf::open(registry.root().join(path)).map_err(|e| format!("glTF {path}: {e}"))?;
+    for buffer in model.document.buffers() {
+        if matches!(buffer.source(), gltf::buffer::Source::Bin)
+            && !model
+                .blob
+                .as_ref()
+                .is_some_and(|blob| blob.len() >= buffer.length())
+        {
+            return Err(format!("glTF {path}: missing or truncated binary chunk"));
+        }
+    }
+
+    let root = registry
+        .root()
+        .canonicalize()
+        .map_err(|e| format!("glTF {path}: cannot resolve assets root: {e}"))?;
+    let buffers = model
+        .document
+        .buffers()
+        .filter_map(|buffer| match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => Some(("buffer", uri)),
+            gltf::buffer::Source::Bin => None,
+        });
+    let images = model
+        .document
+        .images()
+        .filter_map(|image| match image.source() {
+            gltf::image::Source::Uri { uri, .. } => Some(("image", uri)),
+            gltf::image::Source::View { .. } => None,
+        });
+
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for image in document.images() {
-        let gltf::image::Source::Uri { uri, .. } = image.source() else {
+    for (kind, uri) in buffers.chain(images) {
+        if uri.starts_with("data:") {
             continue;
-        };
-        let resolved = base.join(uri);
-        if let Ok(rel) = resolved.strip_prefix(registry.root()) {
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            if let Some(guid) = registry.guid_of(&rel) {
-                if seen.insert(guid) {
-                    out.push(guid);
-                }
-            }
         }
+        let context = || format!("glTF {path}: {kind} URI {uri:?}");
+        let rel = gltf_dependency_path(path, uri).map_err(|e| format!("{}: {e}", context()))?;
+        let guid = registry
+            .guid_of(&rel)
+            .ok_or_else(|| format!("{}: missing registered asset {rel:?}", context()))?;
+        if !seen.insert(guid) {
+            continue;
+        }
+        let dependency = root
+            .join(&rel)
+            .canonicalize()
+            .map_err(|e| format!("{}: cannot resolve {rel:?}: {e}", context()))?;
+        if !dependency.starts_with(&root) || !dependency.is_file() {
+            return Err(format!(
+                "{}: {rel:?} is not a file inside the assets root",
+                context()
+            ));
+        }
+        out.push(guid);
     }
-    let _ = parent;
     Ok(out)
-}
-
-fn force_debug_tree(registry: &AssetRegistry, reasons: &mut HashMap<AssetGuid, InclusionReason>) {
-    for (path, guid) in registry.iter() {
-        if path.starts_with("debug/") || path.contains("/debug/") {
-            reasons
-                .entry(guid)
-                .or_insert(InclusionReason::ProfileForced);
-        }
-    }
 }
 
 /// Resolves the scene file that seeds a profile closure.

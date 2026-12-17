@@ -41,6 +41,11 @@ impl Renderer {
         }
     }
 
+    /// Returns a configured category limit without walking allocated GPU resources.
+    pub fn memory_limit(&self, category: MemoryCategory) -> Option<u64> {
+        self.memory_limits.limit(category)
+    }
+
     /// Returns whether `bytes` would fit in `category` (ignoring the pending upload).
     pub(crate) fn memory_would_fit(&self, category: MemoryCategory, bytes: u64) -> bool {
         let usage = self.memory_usage_inner();

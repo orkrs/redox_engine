@@ -1,0 +1,61 @@
+extends SceneTree
+
+func _initialize():
+    var scene = Node3D.new()
+    root.add_child.call_deferred(scene)
+    run.call_deferred(scene)
+
+func sample(player: AnimationPlayer, target: Node3D, y: float, description: String, z: float = 0.0):
+    player.seek(0.375, true)
+    assert(is_equal_approx(target.position.x, 0.0))
+    assert(is_equal_approx(target.position.y, y))
+    assert(is_equal_approx(target.position.z, z))
+    print(description, " at .375: ", target.position)
+
+func run(scene: Node3D):
+    var target = Node3D.new()
+    target.name = "Target"
+    target.position = Vector3(0.75, 0.25, 0)
+    scene.add_child(target)
+    target.owner = scene
+    var player = AnimationPlayer.new()
+    player.name = "Player"
+    scene.add_child(player)
+    player.owner = scene
+    var anim = Animation.new()
+    anim.length = 1.25
+    var x = anim.add_track(Animation.TYPE_VALUE)
+    anim.track_set_path(x, "Target:position:x")
+    anim.track_insert_key(x, 0.0, 0.75)
+    anim.track_insert_key(x, 0.75, -0.75)
+    var library = AnimationLibrary.new()
+    library.add_animation("XY", anim)
+    player.add_animation_library("", library)
+    player.play("XY")
+    sample(player, target, 0.25, "legacy X only")
+    var y = anim.add_track(Animation.TYPE_VALUE)
+    anim.track_set_path(y, "Target:position:y")
+    anim.track_insert_key(y, 0.0, 0.25)
+    anim.track_insert_key(y, 0.5, 1.25)
+    sample(player, target, 1.0, "X and Y")
+    anim.track_remove_key(y, 1)
+    sample(player, target, 0.25, "Y key removed")
+    anim.track_insert_key(y, 0.5, 1.25)
+    var z = anim.add_track(Animation.TYPE_VALUE)
+    anim.track_set_path(z, "Target:position:z")
+    anim.track_insert_key(z, 0.0, 0.0)
+    anim.track_insert_key(z, 0.75, 1.0)
+    sample(player, target, 1.0, "XYZ before alignment", 0.5)
+    anim.track_remove_key(z, 1)
+    anim.track_insert_key(z, anim.track_get_key_time(y, 1), 1.0)
+    sample(player, target, 1.0, "XYZ after alignment", 0.75)
+    var packed = PackedScene.new()
+    assert(packed.pack(scene) == OK)
+    assert(ResourceSaver.save(packed, "user://xyz_clip.tscn") == OK)
+    var reopened = ResourceLoader.load("user://xyz_clip.tscn", "", ResourceLoader.CACHE_MODE_IGNORE).instantiate()
+    root.add_child(reopened)
+    var p = reopened.get_node("Player")
+    assert(is_equal_approx(p.get_animation("XY").length, 1.25))
+    p.play("XY")
+    sample(p, reopened.get_node("Target"), 1.0, "reopen", 0.75)
+    quit()

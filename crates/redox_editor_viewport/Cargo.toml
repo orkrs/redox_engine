@@ -21,6 +21,7 @@ redox_render = { path = "../redox_render", version = "0.2.0+wgpu" }
 redox_asset = { path = "../redox_asset", version = "0.2.0+wgpu" }
 redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
 serde = { workspace = true }
+sha2 = "0.10"
 image = { workspace = true }
 wgpu = { workspace = true }
 flume = { workspace = true }

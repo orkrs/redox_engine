@@ -38,7 +38,7 @@ pub use hot_reload::{AssetEvent, HotReloadWatcher, ReloadRequest};
 pub use loader::{
     AssetLoader, GltfAlphaMode, GltfLoader, GltfMaterialData, GltfMeshData, GltfNodeData,
     GltfSceneData, GltfTextureData, GltfTextureRef, GltfUvTransform, ImageLoader, Ktx2Loader,
-    Ktx2Texture, LoadOptions, TextureFormat, load_scene_from_path,
+    Ktx2Texture, LoadOptions, TextureFormat, gltf_dependency_path, load_scene_from_path, loose_gltf_dependencies, ImportedGltf, read_loose_gltf,
 };
 #[cfg(feature = "basis")]
 pub use loader::{BasisTarget, basis_file_format, basis_file_to_ktx2, uastc_dfd};

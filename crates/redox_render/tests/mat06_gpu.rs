@@ -261,6 +261,150 @@ fn masked_shadows_work_in_the_point_light_atlas() {
     );
 }
 
+// Read actual GPU shadow atlas texels, not the caster's visible forward color.
+fn count_written_shadow_samples(renderer: &Renderer, point: bool) -> u32 {
+    let (texture, dimension, ty, load, width, height, layers) = if point {
+        (
+            &renderer.local_shadow_atlas,
+            wgpu::TextureViewDimension::D2,
+            "texture_depth_2d",
+            "textureLoad(atlas, vec2<i32>(p.xy * 4u), 0)",
+            3072,
+            512,
+            1,
+        )
+    } else {
+        let atlas = &renderer.vsm_pages_tex;
+        (
+            atlas,
+            wgpu::TextureViewDimension::D2Array,
+            "texture_2d_array<f32>",
+            "textureLoad(atlas, vec2<i32>(p.xy * 4u), i32(p.z), 0).r",
+            atlas.width(),
+            atlas.height(),
+            atlas.depth_or_array_layers(),
+        )
+    };
+    let src = format!(
+        r#"
+        @group(0) @binding(0) var atlas: {ty};
+        @group(0) @binding(1) var<storage, read_write> count: atomic<u32>;
+        @compute @workgroup_size(8, 8, 1)
+        fn main(@builtin(global_invocation_id) p: vec3<u32>) {{
+            if (p.x * 4u >= {width}u || p.y * 4u >= {height}u || p.z >= {layers}u) {{ return; }}
+            let depth = {load};
+            if (depth > 0.00001 && depth < 0.99999) {{ atomicAdd(&count, 1u); }}
+        }}
+    "#
+    );
+    let device = &renderer.device;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mask shadow depth measurement"),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let count = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(dimension),
+        ..Default::default()
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: count.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(width.div_ceil(32), height.div_ceil(32), layers);
+    }
+    encoder.copy_buffer_to_buffer(&count, 0, &output, 0, 4);
+    renderer.queue.submit([encoder.finish()]);
+    let slice = output.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let result = u32::from_le_bytes(slice.get_mapped_range().unwrap()[..4].try_into().unwrap());
+    output.unmap();
+    result
+}
+
+#[test]
+fn explicit_cutoff_keeps_and_removes_caster_in_both_shadow_paths() {
+    let _gpu = lock();
+    let Some(mut rig) = rig(false) else {
+        assert!(
+            std::env::var_os("REDOX_REQUIRE_GPU").is_none(),
+            "renderer GPU required"
+        );
+        return;
+    };
+    assert!(rig.renderer.vsm_enabled, "directional VSM required");
+    let slots = [0.25, 0.75].map(|cutoff| {
+        let mut mat = Material::solid(Vec3::new(0.9, 0.12, 0.08));
+        mat.alpha_cutoff = Some(cutoff);
+        mat.base_alpha = 128.0 / 255.0;
+        rig.renderer.add_material(mat)
+    });
+    let mut caster = rig.object(rig.cube, slots[0], 2, Vec3::new(0.0, 0.5, -6.0), Vec3::ONE);
+    for point in [false, true] {
+        if point {
+            let mut light = PointLight::new(
+                Vec3::new(0.0, 3.5, -6.0),
+                Vec3::ONE,
+                POINT_LIGHT_INTENSITY,
+                POINT_LIGHT_RADIUS,
+            );
+            light.cast_shadows = true;
+            rig.lights.points.push(light);
+        }
+        let mut counts = [0; 2];
+        for (i, slot) in slots.into_iter().enumerate() {
+            caster.material_index = slot;
+            rig.renderer.invalidate_shadow_region(&[caster.bounds]);
+            rig.settle(&[caster.clone()], 3);
+            counts[i] = count_written_shadow_samples(&rig.renderer, point);
+        }
+        eprintln!(
+            "explicit cutoff point={point}: shadow map written samples at 0.25/0.75 = {counts:?}"
+        );
+        assert!(counts[0] > 8, "visible MASK should write shadow-map depth");
+        assert_eq!(counts[1], 0, "discarded MASK must leave shadow map clear");
+    }
+}
+
 /// A scene without masked materials is not touched by the masked pipelines.
 #[test]
 fn an_opaque_caster_is_unchanged() {

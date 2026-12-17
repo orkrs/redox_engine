@@ -30,25 +30,26 @@ pub fn prepare_pie_world(
     let args = PieArgs {
         args: settings.args.clone(),
     };
-    world.insert_resource(args.clone());
     let mut load = PieSceneLoad::Skipped;
     if let Some(root) = project_root {
         if let Some(path) = settings.start_scene_path(root) {
             if path.is_file() {
-                *world = World::new();
-                match Level::open(&path, registry, world) {
-                    Ok((_level, _report)) => load = PieSceneLoad::Loaded,
+                let mut candidate = World::new();
+                match Level::open(&path, registry, &mut candidate) {
+                    Ok(_) => { *world = candidate; load = PieSceneLoad::Loaded; },
                     Err(err) => load = PieSceneLoad::Failed(format!("{err:?}")),
                 }
             } else {
                 load = PieSceneLoad::Failed(format!("missing start scene {}", path.display()));
             }
         }
+        if matches!(load, PieSceneLoad::Failed(_)) { return (args, load); }
         let world_bin = root.join(".redox/world.bin");
         let bin = world_bin.is_file().then_some(world_bin.as_path());
         redox_core::boot_navigation(world, root, bin, "release");
         redox_core::boot_reflection_probes(world);
     }
+    world.insert_resource(args.clone());
     (args, load)
 }
 

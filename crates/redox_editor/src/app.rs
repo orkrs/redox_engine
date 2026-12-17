@@ -32,11 +32,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod assets;
+#[cfg(test)]
+pub(crate) use assets::{apply_editor_history, browser_move_asset, HistoryAction};
 mod autosave;
 mod console_cmds;
 mod material;
+mod linked_scenes;
 mod plugins;
 mod redraw;
+#[cfg(test)]
+pub(crate) use redraw::{imported_preview, place_asset_preview, sync_preview_catalog};
 mod ui;
 
 /// All editor state that used to live in locals of `main`.
@@ -47,6 +52,8 @@ pub(crate) struct EditorApp {
     egui_winit: egui_winit::State,
     core: EditorContext,
     files: FileMenu,
+    linked_scenes: linked_scenes::LinkedScenesWindow,
+    linked_render_host: Option<RenderHost>,
     gizmo: Arc<Mutex<GizmoState>>,
     camera: Arc<Mutex<EditorCamera>>,
     ui_ctx: Arc<EditorUiCtx>,
@@ -74,6 +81,7 @@ pub(crate) struct EditorApp {
     recovery_note: Option<String>,
     /// Asset registry, import queue and watcher; `None` when the assets root cannot be opened.
     assets: Option<AssetService>,
+    requested_assets_root: std::path::PathBuf,
     asset_report: AssetReportPanel,
     last_asset_refresh: Instant,
     plugin_host: PluginHost,
@@ -238,6 +246,8 @@ impl EditorApp {
             egui_winit,
             core,
             files,
+            linked_scenes: Default::default(),
+            linked_render_host: None,
             gizmo,
             camera,
             ui_ctx,
@@ -264,6 +274,7 @@ impl EditorApp {
             level_name,
             recovery_note: None,
             assets: asset_service,
+            requested_assets_root: std::path::PathBuf::from(assets::ASSETS_ROOT),
             asset_report,
             last_asset_refresh: Instant::now(),
             plugin_host: PluginHost::new(),
@@ -286,6 +297,7 @@ impl EditorApp {
                 let _ = self.egui_winit.on_window_event(&self.window, &event);
                 match event {
                     winit::event::WindowEvent::CloseRequested => {
+                        self.ui_ctx.stop_editor_play();
                         if self.files.request_quit(&self.core) {
                             self.exit_app(elwt);
                         }

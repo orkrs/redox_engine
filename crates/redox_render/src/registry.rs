@@ -134,6 +134,10 @@ pub struct GpuRegistry {
     /// Bind groups of the legacy textures.
     pub legacy_texture_bind_groups: Vec<wgpu::BindGroup>,
 
+    // Exclusive texture slot paired to a viewport material. Generic/pooled
+    // renderer assets are intentionally absent from this ownership table.
+    pub(crate) viewport_albedos: HashMap<usize, usize>,
+
     /// Bind group with 1x1 fallback textures, used by materials without textures.
     pub fallback_texture_bg: Option<wgpu::BindGroup>,
 }
@@ -209,6 +213,22 @@ impl GpuRegistry {
     /// Inserts a mesh without an asset handle (examples / procedural geometry).
     pub fn insert_mesh_slot(&mut self, mesh: GpuMesh) -> usize {
         self.meshes.insert(mesh)
+    }
+
+    /// Releases an anonymously uploaded mesh after its caller has stopped using the slot.
+    ///
+    /// Submitted wgpu commands retain the buffers they reference. The caller must not
+    /// retain a raw slot in a future draw; a later upload can reuse this index.
+    pub fn retire_unmapped_mesh_slot(&mut self, slot: usize) -> bool {
+        if self.handle_to_mesh.values().any(|&mapped| mapped == slot) {
+            return false;
+        }
+        self.meshes.remove(slot).is_some()
+    }
+
+    pub(crate) fn skips_opaque_pass(&self, slot: usize) -> bool {
+        self.legacy_material(slot)
+            .is_some_and(|material| material.straight_alpha)
     }
 
     /// Legacy material by index.

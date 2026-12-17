@@ -1,5 +1,5 @@
 // Alpha-tested variant of shadow.wgsl (MAT-06 step 3): same transform, plus a fragment stage
-// that discards texels whose alpha is below 0.5 (no dither: shadows do not need the noise).
+// that discards texels whose alpha is below the material cutoff (default 0.5) (no dither: shadows do not need the noise).
 struct ShadowMatrix {
     view_proj: mat4x4<f32>,
 };
@@ -22,6 +22,8 @@ struct MaterialHead {
     roughness: f32,
     flags: u32,
     sheen: f32,
+    _material_layers: array<vec4<f32>, 7>,
+    sss_params: vec4<f32>,
 };
 const MAT_LAYER_ALBEDO: u32 = 0u;
 @group(2) @binding(0) var<uniform> material: MaterialHead;
@@ -51,11 +53,12 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) {
-    var alpha = in.alpha;
+    var alpha = material.base_color.a * in.alpha;
     if ((material.flags & 1u) != 0u) {
         alpha = alpha * textureSampleLevel(t_mat_layers, s_material, in.uv, MAT_LAYER_ALBEDO, 0.0).a;
     }
-    if (alpha < 0.5) {
+    let cutoff = select(0.5, material.sss_params.w, (material.flags & 2048u) != 0u);
+    if (alpha < cutoff) {
         discard;
     }
 }

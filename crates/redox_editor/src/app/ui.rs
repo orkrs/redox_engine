@@ -1,6 +1,6 @@
 //! egui layout: menu bar, status bar, dock and command palette.
 
-use super::EditorApp;
+use super::{EditorApp, assets::{apply_editor_history, HistoryAction}};
 use crate::commands::focus_selection;
 use redox_editor_core::EditorContext;
 use redox_editor_core::autosave::AutosavePolicy;
@@ -15,24 +15,6 @@ fn step_text(verb: &str, label: Option<&str>, shortcut: &str) -> String {
     match label {
         Some(label) => format!("{verb} {label}  {shortcut}"),
         None => format!("{verb}  {shortcut}"),
-    }
-}
-
-/// Applies one undo (or redo) step; a failure is written to the console.
-fn history_step(core: &EditorContext, redo: bool) {
-    let error = {
-        let mut world = core.world.lock();
-        let registry = core.registry.lock();
-        let mut undo = core.undo.lock();
-        if redo {
-            undo.redo(&mut world, &registry);
-        } else {
-            undo.undo(&mut world, &registry);
-        }
-        undo.last_error.take()
-    };
-    if let Some(error) = error {
-        core.log.error(format!("[ERROR] {error}"));
     }
 }
 
@@ -73,6 +55,10 @@ impl EditorApp {
                     let mut save_layout = false;
                     ui.menu_button("File", |ui| {
                         self.files.show_items(ui);
+                        if ui.button("Linked Scene Overrides").clicked() {
+                            self.linked_scenes.open=true;
+                            ui.close();
+                        }
                         if ui.button("New World").clicked()
                             && let Ok(s) =
                                 WorldSession::create_new("worlds/untitled", "empty", 4, 4)
@@ -112,14 +98,14 @@ impl EditorApp {
                             .add_enabled(undo_label.is_some(), egui::Button::new(undo_text))
                             .clicked()
                         {
-                            history_step(&self.core, false);
+                            apply_editor_history(&self.core, self.assets.as_mut(), HistoryAction::Undo);
                         }
                         let redo_text = step_text("Redo", redo_label.as_deref(), "Ctrl+Y");
                         if ui
                             .add_enabled(redo_label.is_some(), egui::Button::new(redo_text))
                             .clicked()
                         {
-                            history_step(&self.core, true);
+                            apply_editor_history(&self.core, self.assets.as_mut(), HistoryAction::Redo);
                         }
                         if ui.button("Command Palette Ctrl+P").clicked() {
                             ui_ctx_ref.palette.lock().toggle();
@@ -392,6 +378,7 @@ impl EditorApp {
             if let Some(cmd) = ui_ctx_ref.palette.lock().show(ctx) {
                 self.run_editor_command(&cmd);
             }
+            self.linked_scenes.show(ctx, &self.core.registry);
             recovery_answer = self.recovery.show(ctx);
             preferences_answer = self.preferences.show(ctx);
         });

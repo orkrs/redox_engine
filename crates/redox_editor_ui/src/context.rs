@@ -96,6 +96,7 @@ pub struct EditorUiCtx {
     pub camera: Arc<Mutex<EditorCamera>>,
     /// Play-in-editor session.
     pub pie: Arc<Mutex<PieSession>>,
+    authoring: Mutex<Option<Authoring>>,
     /// Recent world snapshots for scrubbing back.
     pub time_travel: Arc<Mutex<TimeTravelBuffer>>,
     /// The open streaming world, if any.
@@ -129,6 +130,8 @@ pub struct EditorUiCtx {
     pub demo_agent: Mutex<Option<Entity>>,
     /// Actions requested by panels, executed by the host.
     pub pending_actions: Mutex<Vec<OutlinerAction>>,
+    /// Jump selected in Undo History; the app executes it with the asset service.
+    pub pending_history_jump: Mutex<Option<usize>>,
     /// Asset browser Spawn clicks land here; integrator drains and places proxies.
     pub pending_asset_spawns: Mutex<Vec<AssetSpawnRequest>>,
     /// Whether placed objects snap to surfaces.
@@ -186,6 +189,7 @@ impl EditorUiCtx {
             gizmo,
             camera,
             pie: Arc::new(Mutex::new(PieSession::new())),
+            authoring: Mutex::new(None),
             time_travel: Arc::new(Mutex::new(TimeTravelBuffer::default())),
             world_session: Arc::new(Mutex::new(None)),
             git: Arc::new(Mutex::new(WorldGitTracker::new("worlds/arena"))),
@@ -203,6 +207,7 @@ impl EditorUiCtx {
             packager: Mutex::new(PackagerPanel::new("worlds/arena")),
             demo_agent: Mutex::new(None),
             pending_actions: Mutex::new(Vec::new()),
+            pending_history_jump: Mutex::new(None),
             pending_asset_spawns: Mutex::new(Vec::new()),
             surface_snap: Mutex::new(true),
             local_space: Mutex::new(false),
@@ -323,5 +328,93 @@ impl EditorUiCtx {
             }
         }
         *self.demo_agent.lock()
+    }
+}
+
+struct Authoring {
+    world: redox_ecs::World,
+    undo: redox_editor_core::undo::UndoStack,
+    selection: redox_editor_core::selection::Selection,
+    agent: Option<Entity>,
+    session: Option<WorldSession>,
+}
+
+impl EditorUiCtx {
+    /// Starts a disposable runtime world without changing the authoring world on failure.
+    pub fn start_editor_play(
+        &self,
+        root: Option<&std::path::Path>,
+        mode: redox_editor_debugger::PieRunMode,
+    ) -> Result<(), String> {
+        use redox_editor_debugger::{PieRunMode, PieSceneLoad, PieSettings, prepare_pie_world};
+        let mut pie = self.pie.lock();
+        if pie.running {
+            pie.resume();
+            return Ok(());
+        }
+        let settings = if mode == PieRunMode::Play {
+            root.map(PieSettings::try_load_project_overrides).transpose()?.unwrap_or_default()
+        } else {
+            PieSettings::default()
+        };
+        let mut source = self.core.world.lock();
+        let registry = self.core.registry.lock();
+        let mut sandbox = redox_ecs::World::new();
+        let mut ids = std::collections::HashMap::new();
+        if settings.start_scene.is_none() {
+            for entity in source.all_entities() {
+                let clone = sandbox.spawn();
+                for value in registry.snapshot_entity(&source, entity) {
+                    registry.insert_component(&mut sandbox, clone, &value)
+                        .map_err(|err| err.to_string())?;
+                }
+                if let Some(guid) = source.get_component::<redox_scene::EntityGuid>(entity) {
+                    sandbox.add_component(clone, *guid);
+                }
+                if let Some(agent) = source.get_component::<StateTreeComponent>(entity) {
+                    sandbox.add_component(clone, agent.clone());
+                }
+                if let Some(marker) = source.get_component::<redox_editor_core::editor_only::EditorOnly>(entity) {
+                    sandbox.add_component(clone, *marker);
+                }
+                ids.insert(entity, clone);
+            }
+            for (&original, &clone) in &ids {
+                if let Some(redox_ecs::Parent(parent)) = source.get_component::<redox_ecs::Parent>(original)
+                    && let Some(&target) = ids.get(parent)
+                {
+                    redox_ecs::set_parent(&mut sandbox, clone, target);
+                }
+            }
+        }
+        if let (_, PieSceneLoad::Failed(error)) = prepare_pie_world(&settings, root, &registry, &mut sandbox) {
+            return Err(error);
+        }
+        let mut agent = self.demo_agent.lock();
+        let previous_agent = *agent;
+        *agent = previous_agent.and_then(|id| ids.get(&id).copied());
+        *self.authoring.lock() = Some(Authoring {
+            world: std::mem::replace(&mut *source, sandbox),
+            undo: std::mem::take(&mut *self.core.undo.lock()),
+            selection: std::mem::take(&mut *self.core.selection.lock()),
+            agent: previous_agent,
+            session: self.world_session.lock().take(),
+        });
+        pie.start_with_mode(&source, &registry, mode);
+        Ok(())
+    }
+
+    /// Discards the runtime world and restores the original authoring state by ownership.
+    pub fn stop_editor_play(&self) {
+        let mut pie = self.pie.lock();
+        if let Some(saved) = self.authoring.lock().take() {
+            *self.core.world.lock() = saved.world;
+            *self.core.undo.lock() = saved.undo;
+            *self.core.selection.lock() = saved.selection;
+            *self.demo_agent.lock() = saved.agent;
+            *self.world_session.lock() = saved.session;
+            *pie = Default::default();
+            self.time_travel.lock().frames.clear();
+        }
     }
 }

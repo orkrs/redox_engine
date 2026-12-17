@@ -18,30 +18,26 @@
 //! - Reflection probes: [`apply_editor_reflection_probes`] runs before the frame draw (same rules as RFL-02).
 //! - IBL: loads project HDR / baked `.redox/ibl` when present; otherwise dummy + overlay.
 //! - Mesh path: glTF via [`ViewportMeshCache`]; proxy cube only when asset missing.
-//! - VG: meshlet bakes register on [`VGSystem`] via [`Self::register_meshlet_bake`].
+//! - VG: previously baked cluster DAGs replace eligible opaque draws in the lit viewport.
 //! - Shading modes: all of Lit/Unlit/Normals/Roughness/Depth/Wireframe are wired to the
 //!   engine debug views (F5-05); Wireframe additionally draws mesh-edge lines in Single
 //!   layout (not in Quad panes).
 
 use redox_asset::{AssetLoader, Ktx2Loader};
+use redox_editor_core::project::ViewportLighting;
 use redox_editor_ui::MeshletBakeOutcome;
 use redox_editor_viewport::{
     EditorCamera, EditorViewport, ViewportDrawItem, ViewportMeshCache, ViewportRuntimeSettings,
     ViewportShading, ViewportShadingPlan, ViewportStatsOverlay, apply_shading_plan,
     apply_viewport_runtime, mesh_wireframe_lines, quad_pane_cameras, screenshot_texture_to_png,
-    vg_supported,
 };
 use redox_math::{Mat4, Transform, Vec3};
 use redox_render::light::LightScene;
 use redox_render::sdf::global::SdfBox;
 use redox_render::{
-    Material, RenderObject, Renderer,
-    mesh::primitive::create_cube,
-    resource::ibl::IBLResource,
+    Material, RenderObject, Renderer, mesh::primitive::create_cube, resource::ibl::IBLResource,
     resource::texture::Texture,
-    virtual_geometry::{VGAssetId, VGInstanceHandle, cache as vg_cache},
 };
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -55,11 +51,15 @@ const IBL_KTX2_FILES: [&str; 4] = [
     "brdf_lut.ktx2",
 ];
 
-struct VgBakeRecord {
-    asset_id: VGAssetId,
-    instance: VGInstanceHandle,
-    entity_id: Option<u32>,
-}
+#[path = "render_host/skinning.rs"]
+mod skinning;
+mod tint_graph;
+pub(crate) use skinning::load_rig;
+#[path = "render_host/vg.rs"]
+mod vg;
+#[cfg(test)]
+#[path = "render_host/vg_tests.rs"]
+mod vg_tests;
 
 /// Adapter features required by the engine HDR MSAA / Sharp AA path.
 pub fn engine_required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -78,7 +78,8 @@ pub fn engine_required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     required |= adapter.features()
         & (wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::PIPELINE_CACHE
-            | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
     required
 }
 
@@ -179,6 +180,8 @@ pub struct RenderHost {
     object_scratch: Vec<RenderObject>,
     /// glTF / scene-ref uploads for real mesh draw.
     pub mesh_cache: ViewportMeshCache,
+    skinning: skinning::ViewportSkinning,
+    tint_graphs: tint_graph::TintGraphs,
     /// Sky / GI / fog toggles (mirrors [`EditorSettings::viewport`]).
     pub runtime: ViewportRuntimeSettings,
     /// Latest overlay stats for the View menu strip.
@@ -186,8 +189,11 @@ pub struct RenderHost {
     /// Wireframe edge overlay for the current frame (Lit + wire mode).
     pub wireframe_overlay: Vec<(Vec3, Vec3, [f32; 4])>,
     vg_adapter_ok: bool,
-    project_ibl_attempted: bool,
-    vg_bakes: HashMap<u64, VgBakeRecord>,
+    /// Lighting choice for the authoring viewport, loaded from the project manifest.
+    pub preview_lighting: ViewportLighting,
+    preview_ibl_key: Option<(Option<PathBuf>, Option<PathBuf>, ViewportLighting)>,
+    preview_ibl_hint: &'static str,
+    editor_vg: vg::EditorVg,
     gi_scene_fingerprint: u64,
     editor_probe_dirty: [bool; 4],
     /// Rebuilds the passes of WGSL files edited while the editor runs (`shader-hot-reload`).
@@ -235,6 +241,10 @@ impl RenderHost {
         renderer.set_exposure(1.1);
         renderer.set_rcas_sharpness(0.45);
         renderer.vg_use_vis_path = false;
+        let vg_adapter_ok = vg::supported(&renderer.device);
+        if let Some(vg) = renderer.vg_system.as_mut() {
+            vg.config.dag_traverse = vg_adapter_ok;
+        }
 
         let cube_mesh = renderer.upload_mesh(&create_cube());
         let default_mat = renderer.add_material({
@@ -277,12 +287,16 @@ impl RenderHost {
             pane_views,
             object_scratch: Vec::new(),
             mesh_cache: ViewportMeshCache::new(),
+            skinning: skinning::ViewportSkinning::default(),
+            tint_graphs: tint_graph::TintGraphs::default(),
             runtime: ViewportRuntimeSettings::default(),
             last_stats: ViewportStatsOverlay::default(),
             wireframe_overlay: Vec::new(),
-            vg_adapter_ok: vg_supported(adapter),
-            project_ibl_attempted: false,
-            vg_bakes: HashMap::new(),
+            vg_adapter_ok,
+            preview_lighting: ViewportLighting::default(),
+            preview_ibl_key: None,
+            preview_ibl_hint: "",
+            editor_vg: vg::EditorVg::default(),
             gi_scene_fingerprint: 0,
             editor_probe_dirty: [true; 4],
             #[cfg(feature = "shader-hot-reload")]
@@ -291,108 +305,84 @@ impl RenderHost {
         }
     }
 
-    /// Registers a CPU meshlet bake on the viewport [`VGSystem`] (idempotent per cache key).
+    /// Rechecks the baked cache when this mesh next appears in a lit viewport.
     pub fn register_meshlet_bake(
         &mut self,
-        outcome: &MeshletBakeOutcome,
-        transform: Mat4,
-        entity_id: Option<u32>,
+        _outcome: &MeshletBakeOutcome,
+        _transform: Mat4,
+        _entity_id: Option<u32>,
     ) -> String {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return "gpu_register: FAIL no renderer".into();
-        };
-        let Some(vg) = renderer.vg_system.as_mut() else {
-            return "gpu_register: FAIL no VGSystem".into();
-        };
-        if let Some(existing) = self.vg_bakes.get(&outcome.cache_key) {
-            return format!("gpu_register: ok {}", existing.asset_id.0);
-        }
-        let Some(data) = vg_cache::load_cached(outcome.cache_key) else {
-            return "gpu_register: FAIL cache missing".into();
-        };
-        let Some(id) = vg.register_asset(data, &renderer.queue) else {
-            return "gpu_register: FAIL register_asset".into();
-        };
-        let transform_cols = transform.to_cols_array_2d();
-        let Some(handle) = vg.spawn_instance(id, transform_cols) else {
-            return "gpu_register: FAIL spawn_instance".into();
-        };
-        self.vg_bakes.insert(
-            outcome.cache_key,
-            VgBakeRecord {
-                asset_id: id,
-                instance: handle,
-                entity_id,
-            },
-        );
-        format!("gpu_register: ok {}", id.0)
-    }
-
-    fn sync_vg_instance_transforms(&mut self, draws: &[ViewportDrawItem]) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        let Some(vg) = renderer.vg_system.as_mut() else {
-            return;
-        };
-        for record in self.vg_bakes.values() {
-            let Some(entity_id) = record.entity_id else {
-                continue;
-            };
-            let Some(item) = draws.iter().find(|d| d.entity_id == entity_id) else {
-                continue;
-            };
-            let transform = item.transform.matrix().to_cols_array_2d();
-            vg.update_instance_transform(record.instance, transform);
+        self.editor_vg.refresh_bakes();
+        if self.vg_adapter_ok {
+            "gpu_register: pending eligible lit viewport draw".into()
+        } else {
+            "gpu_register: classic fallback; device lacks counted VG capability".into()
         }
     }
 
     fn ensure_project_ibl(&mut self, project_root: Option<&Path>, assets_root: Option<&Path>) {
-        if self.project_ibl_attempted {
+        let project_root = project_root.filter(|path| path.is_absolute());
+        let assets_root = assets_root.filter(|path| path.is_absolute());
+        if self.preview_ibl_key.as_ref().is_some_and(|(project, assets, lighting)| {
+            project.as_deref() == project_root && assets.as_deref() == assets_root
+                && *lighting == self.preview_lighting
+        }) {
             return;
         }
-        self.project_ibl_attempted = true;
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
+        let Some(renderer) = self.renderer.as_mut() else { return; };
+        self.preview_ibl_key = Some((
+            project_root.map(Path::to_path_buf), assets_root.map(Path::to_path_buf),
+            self.preview_lighting.clone(),
+        ));
+        // Leaving procedural mode first drops its saved pre-sky environment,
+        // preventing a later mode switch from reviving the previous project HDR.
+        renderer.set_sky_mode(redox_render::sky::SkyMode::Hdri);
+        renderer.set_skybox(false);
         if !renderer.ibl_resource.is_dummy() {
-            renderer.set_skybox(true);
-            return;
+            renderer.set_ibl_resource(IBLResource::dummy(&renderer.device, &renderer.queue));
         }
-        if let Some(root) = project_root {
-            let baked = root.join(".redox").join("ibl");
-            if try_load_ibl_ktx2(renderer, &baked) {
-                renderer.set_skybox(true);
-                log::info!("RenderHost: IBL from {}", baked.display());
-                return;
-            }
-        }
-        if let Some(assets) = assets_root {
-            for hdr in [assets.join("sky.hdr"), assets.join("skybox.hdr")] {
-                if try_load_ibl_hdr(renderer, &hdr) {
-                    log::info!("RenderHost: IBL from HDR {}", hdr.display());
-                    return;
+
+        self.preview_ibl_hint = match &self.preview_lighting {
+            ViewportLighting::Neutral => "Sky/IBL: neutral project preview",
+            ViewportLighting::Hdr(relative) => {
+                let relative = Path::new(relative);
+                let safe_relative = !relative.as_os_str().is_empty()
+                    && relative.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                let loaded = safe_relative && project_root.is_some_and(|root| {
+                    let hdr = root.join(relative);
+                    project_preview_file(root, &hdr).is_some_and(|hdr| try_load_ibl_hdr(renderer, &hdr))
+                });
+                if loaded {
+                    "Sky/IBL: configured project HDR"
+                } else {
+                    log::warn!("Viewport HDR unavailable: {}; using neutral preview", relative.display());
+                    "Sky/IBL: configured HDR unavailable; using neutral preview"
                 }
             }
-        }
-        if let Some(root) = project_root {
-            let assets = root.join("assets");
-            for hdr in [
-                assets.join("sky.hdr"),
-                assets.join("skybox.hdr"),
-                root.join("sky.hdr"),
-            ] {
-                if try_load_ibl_hdr(renderer, &hdr) {
-                    log::info!("RenderHost: IBL from HDR {}", hdr.display());
-                    return;
-                }
+            ViewportLighting::Project => {
+                let loaded = project_root.is_some_and(|root| {
+                    let baked = root.join(".redox/ibl");
+                    if IBL_KTX2_FILES.iter().all(|name| project_preview_file(root, &baked.join(name)).is_some())
+                        && try_load_ibl_ktx2(renderer, &baked)
+                    {
+                        renderer.set_skybox(true);
+                        return true;
+                    }
+                    let defaults = root.join("assets");
+                    let assets = assets_root.unwrap_or(&defaults);
+                    [
+                        assets.join("sky.hdr"), assets.join("skybox.hdr"),
+                        defaults.join("sky.hdr"), defaults.join("skybox.hdr"), root.join("sky.hdr"),
+                    ]
+                        .into_iter().any(|hdr| project_preview_file(root, &hdr)
+                            .is_some_and(|hdr| try_load_ibl_hdr(renderer, &hdr)))
+                });
+                if loaded { "Sky/IBL: project environment" }
+                else { "Sky/IBL: neutral preview; no project environment" }
             }
-        }
-        let dev = PathBuf::from("assets/foxrun/sky.hdr");
-        if dev.is_file() && try_load_ibl_hdr(renderer, &dev) {
-            log::info!("RenderHost: IBL from dev fallback {}", dev.display());
-        }
+        };
     }
+
 
     /// Writes the current viewport colour target to `path` (blocking readback).
     pub fn screenshot_to_png(&self, path: &Path) -> Result<(), String> {
@@ -523,22 +513,33 @@ impl RenderHost {
         self.poll_shader_edits();
 
         self.ensure_project_ibl(project_root, assets_root);
-        self.sync_vg_instance_transforms(draws);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
 
-        let toggle_hints = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+        let mut toggle_hints = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+        renderer.vg_use_vis_path = false;
+        self.editor_vg.begin(
+            self.runtime.vg_enabled
+                && self.vg_adapter_ok
+                && shading == ViewportShading::Lit
+                && camera.ortho_half.is_none()
+                && !self.runtime.fog_enabled
+                && !renderer.forward_gpu_cull,
+        );
         apply_editor_camera(renderer, camera);
         let plan = ViewportShadingPlan::resolve(shading);
         apply_shading_plan(renderer, &plan);
-        self.mesh_cache.clear_missing();
+        self.mesh_cache.begin_frame(renderer);
         self.wireframe_overlay.clear();
         self.object_scratch.clear();
         push_ground(&mut self.object_scratch, self.cube_mesh, self.ground_mat);
+        self.skinning.begin(world);
         push_draw_items(
             renderer,
             &mut self.mesh_cache,
+            &mut self.skinning,
+            &mut self.tint_graphs,
             assets_root,
             &mut self.object_scratch,
             draws,
@@ -548,7 +549,9 @@ impl RenderHost {
             self.selected_mat,
             &plan,
             &mut self.wireframe_overlay,
+            Some(&mut self.editor_vg),
         );
+        self.skinning.finish(renderer);
 
         seed_editor_gi_static_scene(
             renderer,
@@ -564,7 +567,36 @@ impl RenderHost {
             &mut self.editor_probe_dirty,
         );
 
-        let _ = renderer.render_frame_into(&self.object_scratch, target);
+        let replacements = self.editor_vg.end(renderer);
+        renderer.vg_use_vis_path = !replacements.is_empty();
+        // The visibility buffer and classic depth must share a single-sample
+        // target. Leave the regular Sharp AA path for classic-only views.
+        if self.runtime.fog_enabled {
+            if !renderer.taa_enabled {
+                renderer.enable_taa(true);
+            }
+        } else if renderer.aa_sharp == renderer.vg_use_vis_path {
+            renderer.set_aa_sharp(!renderer.vg_use_vis_path);
+        }
+        if self.runtime.vg_enabled && self.vg_adapter_ok {
+            toggle_hints.vg = if renderer.vg_use_vis_path {
+                "VG: baked cluster DAG (opaque); VSM uses source-mesh casters"
+            } else if self.runtime.fog_enabled {
+                "VG: classic mesh with the temporal fog path"
+            } else if shading != ViewportShading::Lit || camera.ortho_half.is_some() {
+                "VG: classic mesh in debug or orthographic view"
+            } else {
+                "VG: classic mesh; no eligible baked DAG in this view"
+            };
+        }
+        let _ = renderer.render_frame_into_with_vg_replacements(
+            &self.object_scratch,
+            replacements,
+            target,
+        );
+        if !self.runtime.procedural_sky {
+            toggle_hints.procedural_sky = self.preview_ibl_hint;
+        }
         self.last_stats.toggle_hints = toggle_hints
             .overlay_lines()
             .into_iter()
@@ -597,12 +629,33 @@ impl RenderHost {
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
             };
-            let _ = apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
-            self.mesh_cache.clear_missing();
+            let mut toggle_hints =
+                apply_viewport_runtime(renderer, &self.runtime, self.vg_adapter_ok);
+            if self.runtime.vg_enabled && self.vg_adapter_ok {
+                toggle_hints.vg = "VG: classic meshes in quad views";
+            }
+            if !self.runtime.procedural_sky {
+                toggle_hints.procedural_sky = self.preview_ibl_hint;
+            }
+            self.last_stats.toggle_hints = toggle_hints
+                .overlay_lines()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            renderer.vg_use_vis_path = false;
+            self.editor_vg.begin(false);
+            self.editor_vg.end(renderer);
+            if !self.runtime.fog_enabled && !renderer.aa_sharp {
+                renderer.set_aa_sharp(true);
+            }
+            self.mesh_cache.begin_frame(renderer);
             self.wireframe_overlay.clear();
+            self.skinning.begin(world);
             push_draw_items(
                 renderer,
                 &mut self.mesh_cache,
+                &mut self.skinning,
+                &mut self.tint_graphs,
                 assets_root,
                 &mut self.object_scratch,
                 draws,
@@ -612,7 +665,9 @@ impl RenderHost {
                 self.selected_mat,
                 &plan,
                 &mut self.wireframe_overlay,
+                None,
             );
+            self.skinning.finish(renderer);
             seed_editor_gi_static_scene(
                 renderer,
                 self.runtime.gi_enabled,
@@ -718,6 +773,12 @@ impl RenderHost {
         }
         queue.submit(Some(encoder.finish()));
     }
+}
+
+fn project_preview_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file()).then_some(path)
 }
 
 fn try_load_ibl_ktx2(renderer: &mut Renderer, dir: &Path) -> bool {
@@ -927,6 +988,8 @@ fn push_ground(out: &mut Vec<RenderObject>, mesh: usize, mat: usize) {
 fn push_draw_items(
     renderer: &mut Renderer,
     cache: &mut ViewportMeshCache,
+    skinning: &mut skinning::ViewportSkinning,
+    tint_graphs: &mut tint_graph::TintGraphs,
     assets_root: Option<&Path>,
     out: &mut Vec<RenderObject>,
     draws: &[ViewportDrawItem],
@@ -936,49 +999,103 @@ fn push_draw_items(
     selected_mat: usize,
     plan: &ViewportShadingPlan,
     wire_lines: &mut Vec<(Vec3, Vec3, [f32; 4])>,
+    mut editor_vg: Option<&mut vg::EditorVg>,
 ) {
     let wire_color = [0.35, 0.95, 1.0, 1.0];
     for item in draws {
-        let model = item.transform.matrix();
+        let model = item.editor_world.unwrap_or_else(|| item.transform.matrix());
         let has_path = item.mesh_path.is_some() || item.mesh_ref.is_some();
         let resolved = if has_path {
-            cache.resolve(renderer, assets_root, item)
+            cache.resolve_all(renderer, assets_root, item)
         } else {
             None
         };
-        let (mesh_index, material_index, bounds) = if let Some(r) = resolved {
-            if plan.wireframe_overlay {
-                wire_lines.extend(mesh_wireframe_lines(&r.cpu_mesh, model, wire_color));
+        if let Some(asset) = resolved {
+            if let Some((old, new)) = cache.mask_shadow_change(&asset.source_path) {
+                let changed: Vec<_> = [old, new].into_iter()
+                    .filter(|bounds| !bounds.is_empty())
+                    .map(|bounds| bounds.transform(model))
+                    .collect();
+                renderer.invalidate_shadow_region(&changed);
             }
-            // Selection highlight wins; otherwise per-entity overrides (F5-03)
-            // resolve to a cached managed slot over the glTF material slot.
-            let material_slot = if selected_id == Some(item.entity_id) {
-                selected_mat
-            } else if item.material_overrides.is_empty() {
-                r.material_slot
+            // The existing one-rig binding can replace one occurrence, not
+            // every occurrence of its mesh or any neighboring static draws.
+            // Retain the prior legacy single-draw fallback.
+            let skin_draw = asset.viewport_skin_draw.or_else(|| (asset.draws.len() == 1).then_some(0));
+            let (skin, skin_error) = if skin_draw.is_some() {
+                skinning.draw(renderer, item.entity_id, &asset.source_path)
             } else {
-                renderer.material_slot_with_overrides(r.material_slot, &item.material_overrides)
+                (None, None)
             };
-            (r.mesh_slot, material_slot, r.local_bounds.transform(model))
-        } else {
-            let mat = if selected_id == Some(item.entity_id) {
-                selected_mat
-            } else {
-                default_mat
-            };
-            let local = redox_math::Aabb::from_center_size(Vec3::ZERO, Vec3::splat(0.5));
-            (proxy_mesh, mat, local.transform(model))
-        };
+            if let Some(error) = skin_error {
+                cache.add_missing(item.entity_id, error);
+            }
+            for (i, (mesh, node_matrix)) in asset.draws.iter().enumerate() {
+                let part = &asset.meshes[*mesh];
+                let skin = skin.as_ref().filter(|_| skin_draw == Some(i));
+                // Skin matrices already place vertices in glTF scene space.
+                // Unlike static parts, the skinned mesh node's transform is
+                // ignored by glTF 2.0; the external actor still applies once.
+                let model = if skin.is_some() { model } else { model * *node_matrix };
+                if plan.wireframe_overlay && skin.is_none() {
+                    wire_lines.extend(mesh_wireframe_lines(&part.cpu_mesh, model, wire_color));
+                }
+                // Selection still addresses the whole ECS entity, and each
+                // primitive retains its own original material when not selected.
+                let selected = selected_id == Some(item.entity_id);
+                let assigned_slot = if selected { None } else {
+                    item.editor_material_graph.as_ref().and_then(|reference| reference.path.as_deref())
+                        .and_then(|path| assets_root.and_then(|root|
+                            tint_graphs.slot(renderer,part.material_slot,root,path,&item.material_overrides)))
+                };
+                let material_index = if selected {
+                    selected_mat
+                } else if let Some(slot) = assigned_slot {
+                    slot
+                } else if item.material_overrides.is_empty() {
+                    part.material_slot
+                } else {
+                    renderer.material_slot_with_overrides(
+                        part.material_slot, &item.material_overrides,
+                    )
+                };
+                // The editor VG replacement is entity-wide: an asset with
+                // multiple classic draw parts must not be partially replaced.
+                if asset.draws.len() == 1
+                    && skin.is_none()
+                    && assigned_slot.is_none()
+                    && selected_id != Some(item.entity_id)
+                    && item.material_overrides.is_empty()
+                    && let Some(vg) = editor_vg.as_deref_mut()
+                {
+                    vg.observe(renderer, part, item.entity_id, material_index, model);
+                }
+                out.push(RenderObject {
+                    id: cache.part_draw_id(item.entity_id, i, draws),
+                    shadow_class: redox_render::shadow::ShadowClass::Auto,
+                    deforms: skin.is_some(),
+                    pose_version: skin.as_ref().map_or(0, |skin| skin.version),
+                    model_matrix: model,
+                    color: [1.0; 4],
+                    mesh_index: skin.as_ref().map_or(part.mesh_slot, |skin| skin.slot),
+                    material_index,
+                    bounds: skin.as_ref().map_or(part.local_bounds, |skin| skin.local_bounds).transform(model),
+                });
+            }
+            continue;
+        }
+        let material_index = if selected_id == Some(item.entity_id) { selected_mat } else { default_mat };
+        let local = redox_math::Aabb::from_center_size(Vec3::ZERO, Vec3::splat(0.5));
         out.push(RenderObject {
             id: item.entity_id,
             shadow_class: redox_render::shadow::ShadowClass::Auto,
             deforms: false,
             pose_version: 0,
             model_matrix: model,
-            color: [1.0, 1.0, 1.0, 1.0],
-            mesh_index,
+            color: [1.0; 4],
+            mesh_index: proxy_mesh,
             material_index,
-            bounds,
+            bounds: local.transform(model),
         });
     }
 }

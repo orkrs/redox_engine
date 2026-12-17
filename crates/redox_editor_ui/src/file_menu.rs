@@ -22,6 +22,23 @@ use redox_editor_scene::validate::{
 };
 use redox_editor_scene::{Level, LoadReport};
 
+/// Opens a saved level using the active project assets without writing sidecars.
+pub fn open_project_level(
+    path: &Path,
+    registry: &redox_reflect::TypeRegistry,
+    world: &mut World,
+    assets_root: &Path,
+) -> Result<(Level, LoadReport), redox_editor_scene::LevelError> {
+    let assets = AssetRegistry::scan_read_only(assets_root).ok().map(|(assets, _)| assets);
+    match assets.as_ref() {
+        Some(assets) => Level::open_with_resolver(
+            path, registry, world, Some(assets_root),
+            Some(&|guid, hint| redox_editor_scene::asset_resolve::resolve_project_asset(assets, guid, hint)),
+        ),
+        None => Level::open_with_assets(path, registry, world, Some(assets_root)),
+    }
+}
+
 /// Window title when no level is open.
 const EDITOR_TITLE: &str = "RedOx Studio — Editor";
 
@@ -67,6 +84,7 @@ pub struct FileMenu {
     level: Option<Level>,
     project: Option<ProjectContext>,
     recent: RecentProjects,
+    recent_path: PathBuf,
     prompt: Option<PendingAction>,
     dialog: Option<PathDialog>,
     report: Vec<String>,
@@ -83,7 +101,11 @@ impl FileMenu {
     /// Creates the menu state and reads the recent-projects list. A broken list is logged and
     /// replaced by an empty one.
     pub fn new(queue: FileRequestQueue, ctx: &EditorContext) -> Self {
-        let recent = RecentProjects::load(RECENT_FILE).unwrap_or_else(|err| {
+        Self::with_recent_path(queue, ctx, PathBuf::from(RECENT_FILE))
+    }
+
+    fn with_recent_path(queue: FileRequestQueue, ctx: &EditorContext, recent_path: PathBuf) -> Self {
+        let recent = RecentProjects::load(&recent_path).unwrap_or_else(|err| {
             ctx.log.warn(format!("recent projects ignored: {err}"));
             RecentProjects::default()
         });
@@ -92,6 +114,7 @@ impl FileMenu {
             level: None,
             project: None,
             recent,
+            recent_path,
             prompt: None,
             dialog: None,
             report: Vec::new(),
@@ -259,7 +282,12 @@ impl FileMenu {
 
     /// Runs the requests queued since the last call.
     pub fn handle_requests(&mut self, ctx: &EditorContext, pie: &PieSession) {
-        for request in self.queue.take_all() {
+        let requests = self.queue.take_all();
+        if pie.blocks_persistent_save() {
+            if !requests.is_empty() { ctx.log.warn("stop Play before changing or saving the editor document"); }
+            return;
+        }
+        for request in requests {
             match request {
                 FileRequest::NewLevel => self.gated(PendingAction::NewLevel, ctx),
                 FileRequest::OpenLevel => self.gated(PendingAction::OpenLevel, ctx),
@@ -315,6 +343,7 @@ impl FileMenu {
         ctx: &EditorContext,
         pie: &PieSession,
     ) {
+        if pie.blocks_persistent_save() { return; }
         self.show_prompt(egui_ctx, ctx, pie);
         self.show_path_dialog(egui_ctx, ctx);
         self.show_report(egui_ctx);
@@ -456,7 +485,13 @@ impl FileMenu {
         let mut fresh = World::new();
         let (level, report) = {
             let registry = ctx.registry.lock();
-            Level::open(path, &registry, &mut fresh).map_err(|err| err.to_string())?
+            let opened = if let Some(project) = &self.project {
+                let assets = project.root().join(&project.manifest().assets_root);
+                open_project_level(path, &registry, &mut fresh, &assets)
+            } else {
+                Level::open(path, &registry, &mut fresh)
+            };
+            opened.map_err(|err| err.to_string())?
         };
         *ctx.world.lock() = fresh;
         self.last_load_report = report;
@@ -486,11 +521,9 @@ impl FileMenu {
                 .map(|name| (*name).to_string())
                 .collect(),
         };
-        let mut project =
-            ProjectContext::open_with_options(root, options).map_err(|err| err.to_string())?;
-        project.mark_opened().map_err(|err| err.to_string())?;
-        self.adopt_project(project, ctx);
-        Ok(())
+        let project = ProjectContext::open_read_only_with_options(root, options)
+            .map_err(|err| err.to_string())?;
+        self.adopt_project(project, ctx)
     }
 
     fn new_project(
@@ -505,35 +538,44 @@ impl FileMenu {
             .unwrap_or_else(|| "project".to_string());
         let project =
             ProjectContext::create(root, &name, template).map_err(|err| err.to_string())?;
-        self.adopt_project(project, ctx);
-        Ok(())
+        self.adopt_project(project, ctx)
     }
 
     /// Makes `project` the current project, remembers it in the recent list and opens its
     /// start scene. Warnings of the project and of the scene form the report.
-    fn adopt_project(&mut self, project: ProjectContext, ctx: &EditorContext) {
-        let mut report: Vec<String> = project
-            .warnings()
-            .iter()
-            .map(|warning| format!("{warning:?}"))
-            .collect();
-        let start_scene = project.start_scene_path().filter(|path| path.is_file());
+    fn adopt_project(&mut self, mut project: ProjectContext, ctx: &EditorContext) -> Result<(), String> {
+        let mut world = World::new();
+        let loaded = if let Some(path) = project.start_scene_path() {
+            let assets = project.root().join(&project.manifest().assets_root);
+            Some(open_project_level(&path, &ctx.registry.lock(), &mut world, &assets)
+                .map_err(|err| format!("{}: {err}", path.display()))?)
+        } else {
+            None
+        };
+        project.mark_opened().map_err(|err| err.to_string())?;
+
+        let mut report: Vec<_> = project.warnings().iter().map(|warning| format!("{warning:?}")).collect();
+        *ctx.world.lock() = world;
+        if let Some((level, load_report)) = loaded {
+            report.extend(report_lines(&load_report));
+            self.last_load_report = load_report;
+            self.install_level(level, ctx);
+        } else {
+            self.level = None;
+            self.last_load_report = LoadReport::default();
+            ctx.selection.lock().clear();
+            *ctx.undo.lock() = UndoStack::default();
+        }
         self.recent.push(project.root());
         self.save_recent(ctx);
-        ctx.log
-            .info(format!("project {} ready", project.manifest().name));
         self.project = Some(project);
-        if let Some(scene) = start_scene {
-            match self.load_level(&scene, ctx) {
-                Ok(lines) => report.extend(lines),
-                Err(message) => ctx.log.error(format!("start scene: {message}")),
-            }
-        }
         self.report = report;
+        *ctx.status.lock() = "validation_refresh".to_owned();
+        Ok(())
     }
 
     fn save_recent(&self, ctx: &EditorContext) {
-        if let Err(err) = self.recent.save(RECENT_FILE) {
+        if let Err(err) = self.recent.save(&self.recent_path) {
             ctx.log.warn(format!("recent projects not saved: {err}"));
         }
     }
@@ -751,3 +793,7 @@ impl AutosaveSource for LevelAutosave<'_> {
             .map_err(|err| err.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "file_menu/restored_workflow_tests.rs"]
+mod restored_workflow_tests;

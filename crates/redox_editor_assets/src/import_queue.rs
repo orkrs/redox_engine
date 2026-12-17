@@ -24,9 +24,27 @@ pub fn default_worker_count() -> usize {
         .clamp(1, MAX_IMPORT_WORKERS)
 }
 
+/// Lifecycle of a one-off file-producing job, separate from ordinary import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivedStatus {
+    Queued,
+    Running,
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
 /// Events reported by the queue; the service drains them in its tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImportEvent {
+    /// Explicit encode lifecycle; neither its source nor output is an ordinary
+    /// importer status change or evidence of source-sidecar freshness.
+    Derived {
+        source: PathBuf,
+        output: PathBuf,
+        guid: AssetGuid,
+        status: DerivedStatus,
+    },
     /// A worker started the job.
     Started {
         /// Absolute path of the source.
@@ -76,6 +94,7 @@ struct Pending {
     /// one-off jobs may key on a different file (e.g. a KTX2 encode keyed by
     /// its `.ktx2` output so it does not collide with the source's import).
     dedup_key: PathBuf,
+    derived: bool,
     guid: AssetGuid,
     importer: Arc<dyn AssetImporter>,
     settings: String,
@@ -85,7 +104,7 @@ struct Pending {
 #[derive(Default)]
 struct State {
     pending: Vec<Pending>,
-    active: HashMap<PathBuf, CancelToken>,
+    active: HashMap<(PathBuf, bool), CancelToken>,
     /// Path -> (guid, settings) of every submit, so `retry` re-runs the job
     /// with the settings it originally carried instead of an empty blob.
     known: HashMap<PathBuf, (AssetGuid, String)>,
@@ -148,7 +167,7 @@ impl ImportQueue {
         let Some(importer) = self.importers.for_path(&path) else {
             return false;
         };
-        self.submit_inner(path.clone(), guid, importer, settings, path)
+        self.submit_inner(path.clone(), guid, importer, settings, path, false)
     }
 
     /// Queues a job with an explicit importer instead of the registry one for
@@ -162,7 +181,7 @@ impl ImportQueue {
         importer: Arc<dyn AssetImporter>,
         dedup_key: PathBuf,
     ) -> bool {
-        self.submit_inner(path, guid, importer, String::new(), dedup_key)
+        self.submit_inner(path, guid, importer, String::new(), dedup_key, true)
     }
 
     fn submit_inner(
@@ -172,20 +191,29 @@ impl ImportQueue {
         importer: Arc<dyn AssetImporter>,
         settings: String,
         dedup_key: PathBuf,
+        derived: bool,
     ) -> bool {
         let mut state = lock(&self.shared);
         if state.shutdown
-            || state.active.contains_key(&dedup_key)
-            || state.pending.iter().any(|p| p.dedup_key == dedup_key)
+            || state.active.contains_key(&(dedup_key.clone(), derived))
+            || state.pending.iter().any(|p| p.dedup_key == dedup_key && p.derived == derived)
         {
             return false;
         }
         state.seq += 1;
         let seq = state.seq;
-        state.known.insert(path.clone(), (guid, settings.clone()));
+        if derived {
+            let _ = self.events_tx.send(ImportEvent::Derived {
+                source: path.clone(), output: dedup_key.clone(),
+                guid, status: DerivedStatus::Queued,
+            });
+        } else {
+            state.known.insert(path.clone(), (guid, settings.clone()));
+        }
         state.pending.push(Pending {
             path,
             dedup_key,
+            derived,
             guid,
             importer,
             settings,
@@ -210,7 +238,7 @@ impl ImportQueue {
     /// Returns `false` when the file is neither queued nor running.
     pub fn cancel(&self, path: &Path) -> bool {
         let mut state = lock(&self.shared);
-        if let Some(index) = state.pending.iter().position(|p| p.path.as_path() == path) {
+        if let Some(index) = state.pending.iter().position(|p| !p.derived && p.path.as_path() == path) {
             let job = state.pending.remove(index);
             drop(state);
             let _ = self.events_tx.send(ImportEvent::Cancelled {
@@ -219,7 +247,7 @@ impl ImportQueue {
             });
             return true;
         }
-        match state.active.get(path) {
+        match state.active.get(&(path.to_path_buf(), false)) {
             Some(token) => {
                 token.cancel();
                 true
@@ -274,7 +302,7 @@ fn next_job(shared: &Shared) -> Option<(Pending, CancelToken)> {
         if let Some(index) = pick(&state) {
             let job = state.pending.remove(index);
             let token = CancelToken::new();
-            state.active.insert(job.dedup_key.clone(), token.clone());
+            state.active.insert((job.dedup_key.clone(), job.derived), token.clone());
             return Some((job, token));
         }
         state = shared
@@ -290,6 +318,9 @@ fn pick(state: &State) -> Option<usize> {
         .pending
         .iter()
         .enumerate()
+        // Reading/importing and rewriting one output use distinct logical
+        // jobs, but should not race on validation/publication of that file.
+        .filter(|(_, job)| !state.active.contains_key(&(job.dedup_key.clone(), !job.derived)))
         .max_by_key(|(_, job)| {
             (
                 state.open.as_deref() == Some(job.path.as_path()),
@@ -308,14 +339,19 @@ fn run_job(
     let Pending {
         path,
         dedup_key,
+        derived,
         guid,
         importer,
         settings,
         seq: _,
     } = job;
-    let _ = events.send(ImportEvent::Started {
-        path: path.clone(),
-        guid,
+    let derived_event = |status| ImportEvent::Derived {
+        source: path.clone(), output: dedup_key.clone(), guid, status,
+    };
+    let _ = events.send(if derived {
+        derived_event(DerivedStatus::Running)
+    } else {
+        ImportEvent::Started { path: path.clone(), guid }
     });
     let request = ImportJob {
         path: path.clone(),
@@ -356,8 +392,24 @@ fn run_job(
             }
         }
     };
-    lock(shared).active.remove(&dedup_key);
+    let event = if derived {
+        let status = match event {
+            ImportEvent::Finished { .. } => DerivedStatus::Finished,
+            ImportEvent::Failed { message, .. } => DerivedStatus::Failed(message),
+            ImportEvent::Cancelled { .. } => DerivedStatus::Cancelled,
+            _ => unreachable!("worker outcome always terminal"),
+        };
+        derived_event(status)
+    } else {
+        event
+    };
+    // Publish completion under the same lock as release/next submission.
+    // The following request can never log Queued before this finish event.
+    let mut state = lock(shared);
+    state.active.remove(&(dedup_key, derived));
     let _ = events.send(event);
+    drop(state);
+    shared.wake.notify_all();
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {

@@ -412,3 +412,67 @@ fn changed_file_is_reimported_and_other_files_are_not() {
         "unchanged file must not be imported again"
     );
 }
+
+struct CompletedEncode;
+impl AssetImporter for CompletedEncode {
+    fn name(&self) -> &str { "probe-encode" }
+    fn extensions(&self) -> &[&str] { &["png"] }
+    fn version(&self) -> u32 { 1 }
+    fn import(&self, _job: &ImportJob, _cancel: &CancelToken) -> Result<ImportOutput, ImportError> {
+        Ok(ImportOutput { report: Default::default() })
+    }
+}
+
+struct BlockedKtx2Import;
+impl AssetImporter for BlockedKtx2Import {
+    fn name(&self) -> &str { "blocking-output-probe" }
+    fn extensions(&self) -> &[&str] { &["ktx2"] }
+    fn version(&self) -> u32 { 1 }
+    fn import(&self, job: &ImportJob, cancel: &CancelToken) -> Result<ImportOutput, ImportError> {
+        SlowImporter.import(job, cancel)
+    }
+}
+
+#[test]
+fn existing_ktx2_output_import_does_not_block_explicit_reencode() {
+    let dir = TempDir::new("ktx2_job_identity");
+    let source = dir.path().join("source.png");
+    let output = dir.path().join("source.ktx2");
+    let mut registry = ImporterRegistry::new();
+    registry.register(Arc::new(BlockedKtx2Import));
+    registry.register(Arc::new(CompletedEncode));
+    let queue = ImportQueue::new(registry, 2);
+    let guid = AssetGuid::new_random();
+    assert!(queue.submit(output.clone(), guid));
+    let mut events = Vec::new();
+    wait_events(&queue, &mut events, |events| has_started(events, &output));
+    assert!(has_started(&events, &output), "existing sibling import is actively blocked");
+    let accepted = queue.submit_custom(source.clone(), guid, Arc::new(CompletedEncode), output.clone());
+    eprintln!("Output importer active; independent encode accepted={accepted}");
+    assert!(accepted, "a read/import of an existing KTX2 is not a write/re-encode job");
+    assert_eq!(queue.pending_count(), 1);
+    assert!(!queue.submit_custom(source.clone(), guid, Arc::new(CompletedEncode), output.clone()),
+        "two writes to the same output must still deduplicate");
+    let independent = dir.path().join("independent.png");
+    assert!(queue.submit(independent.clone(), guid));
+    wait_events(&queue, &mut events, |events| outcome_of(events, &independent).is_some());
+    assert!(matches!(outcome_of(&events, &independent), Some(ImportEvent::Finished { .. })));
+    assert!(!events.iter().any(|e| matches!(e, ImportEvent::Derived {
+        status: redox_editor_assets::DerivedStatus::Running, ..
+    })), "a spare worker cannot run the writer while the output reader holds its slot");
+    assert!(events.iter().any(|e| matches!(e, ImportEvent::Derived {
+        status: redox_editor_assets::DerivedStatus::Queued, ..
+    })));
+    assert!(queue.cancel(&output), "release controlled ordinary importer");
+    wait_events(&queue, &mut events, |events| events.iter().any(|e| matches!(e,
+        ImportEvent::Derived { status: redox_editor_assets::DerivedStatus::Finished, .. }
+    )));
+    let phases: Vec<_> = events.iter().filter_map(|e| match e {
+        ImportEvent::Derived { status, source: src, output: out, .. }
+            if src == &source && out == &output => Some(status.clone()),
+        _ => None,
+    }).collect();
+    use redox_editor_assets::DerivedStatus::*;
+    assert_eq!(phases, vec![Queued, Running, Finished]);
+    eprintln!("Explicit encode lifecycle: {phases:?}");
+}

@@ -13,14 +13,13 @@
 //!   primitives they are suffixed `.p{index}` for uniqueness.
 //! - Node transforms are stored exactly as authored (local TRS); composing
 //!   world matrices from the hierarchy is the consumer's job.
-//! - `GltfMaterialData::base_color_texture_path` is only populated for
-//!   external URI textures; embedded textures are exposed positionally
-//!   through [`GltfSceneData::textures`] (document image order). Linking
-//!   embedded textures to materials is deferred to the render-side bridge.
-//! - External file references (separate `.bin` buffers, external image
-//!   files) are resolved by [`load_scene_from_path`] / [`AssetLoader::load_from_path`]
-//!   relative to the `.gltf` directory. Byte-only [`load_scene_from_bytes`] still
-//!   requires embedded `data:` URIs or a `.glb`.
+//! - Textures are exposed through [`GltfSceneData::textures`] in document
+//!   image order, with indices in the material slots. The legacy texture
+//!   path is not returned for source-backed loads.
+//! - External references resolve relative to the model's directory: loose
+//!   files use the filesystem, while [`AssetLoader::load_from_source`] reads
+//!   them only from the same asset source. Byte-only [`load_scene_from_bytes`]
+//!   cannot resolve sibling files.
 //! - Double-sided materials (`doubleSided: true`, MAT-08): triangle primitives get
 //!   back faces duplicated at load (reversed winding, negated normals/tangents), so
 //!   every render pass (prepass, shadows, velocity, VG) sees both sides without
@@ -39,6 +38,9 @@ use crate::loader::AssetLoader;
 
 mod materials;
 mod normalize;
+mod source;
+
+pub use source::gltf_dependency_path;
 
 use materials::convert_material;
 
@@ -135,8 +137,16 @@ pub struct GltfNodeData {
     pub rotation_quat: [f32; 4],
     /// Local scale `[x, y, z]`.
     pub scale: [f32; 3],
-    /// Index into [`GltfSceneData::meshes`] when the node carries a mesh.
+    /// Index of the first primitive of this node's document mesh in
+    /// [`GltfSceneData::meshes`]; not a raw glTF document mesh index.
     pub mesh_index: Option<usize>,
+    /// Number of contiguous primitives in the referenced mesh.
+    #[serde(default = "one_primitive")]
+    pub primitive_count: usize,
+}
+
+fn one_primitive() -> usize {
+    1
 }
 
 /// A decoded texture image converted to RGBA8.
@@ -155,6 +165,15 @@ pub struct GltfTextureData {
 /// Full payload produced by [`GltfLoader`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GltfSceneData {
+    /// Static occurrences in the default (or first declared) scene, as flat
+    /// primitive indices and column-major scene-space matrices. None retains
+    /// the legacy single-node fallback for documents without scene metadata.
+    #[serde(default)]
+    pub static_draws: Option<Vec<(usize, [[f32; 4]; 4])>>,
+    /// Occurrence in `static_draws` for exactly one skinned node with one primitive.
+    /// Viewport hint; static rendering and other importer consumers are unchanged.
+    #[serde(skip)]
+    pub viewport_skin_draw: Option<usize>,
     /// All mesh primitives in document order.
     pub meshes: Vec<GltfMeshData>,
     /// All materials in document order.
@@ -163,6 +182,20 @@ pub struct GltfSceneData {
     pub nodes: Vec<GltfNodeData>,
     /// All images in document order, converted to RGBA8.
     pub textures: Vec<GltfTextureData>,
+}
+
+impl GltfSceneData {
+    /// Primitives of the first mesh-bearing node, with the old first-primitive
+    /// fallback for documents without mesh-bearing nodes.
+    pub fn first_node_primitives(&self) -> &[GltfMeshData] {
+        let span = self.nodes.iter().find_map(|node| {
+            node.mesh_index.map(|start| (start, node.primitive_count))
+        });
+        let (start, count) = span.unwrap_or((0, 1));
+        start.checked_add(count)
+            .and_then(|end| self.meshes.get(start..end))
+            .unwrap_or_default()
+    }
 }
 
 /// Loads glTF 2.0 scenes (`.gltf` JSON or binary `.glb`) from raw bytes.
@@ -185,17 +218,65 @@ impl AssetLoader for GltfLoader {
         }
     }
 
+    fn load_from_source(
+        &self,
+        logical_path: &str,
+        bytes: &[u8],
+        source: &dyn crate::pak::AssetSource,
+    ) -> Result<Self::Asset, AssetError> {
+        let (document, buffers, images) = self::source::import(logical_path, bytes, source)?;
+        let mut scene = assemble_scene(document, buffers, images, None)?;
+        // This legacy compatibility field describes a filesystem path. A
+        // source-backed model already contains pixels and image-slot indices.
+        for material in &mut scene.materials {
+            material.base_color_texture_path = None;
+        }
+        Ok(scene)
+    }
+
     fn extensions(&self) -> Vec<&'static str> {
         vec!["gltf", "glb"]
     }
+}
+
+/// Lists external buffers and images referenced by a loose model, including absent files.
+pub fn loose_gltf_dependencies(path: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(model) = gltf::Gltf::open(path) else { return Vec::new() };
+    let base = path.parent().unwrap_or_else(|| Path::new(""));
+    let buffers = model.document.buffers().filter_map(|buffer| match buffer.source() {
+        gltf::buffer::Source::Uri(uri) => Some(uri),
+        _ => None,
+    });
+    let images = model.document.images().filter_map(|image| match image.source() {
+        gltf::image::Source::Uri { uri, .. } => Some(uri),
+        _ => None,
+    });
+    let mut paths: Vec<_> = buffers.chain(images)
+        .filter(|uri| !uri.starts_with("data:"))
+        .filter_map(|uri| {
+            let uri = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")).unwrap_or(uri);
+            urlencoding::decode(uri).ok().map(|name| base.join(name.as_ref()))
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// Parses a glTF document from a filesystem path, resolving sibling buffers
 /// and external image URIs relative to the file's directory.
 pub fn load_scene_from_path(path: &Path) -> Result<GltfSceneData, AssetError> {
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (document, buffers, images) = match gltf::import(path) {
-        Ok(imported) => imported,
+    let (document, buffers, images) = read_loose_gltf(path)?;
+    assemble_scene(document, buffers, images, Some(base_dir))
+}
+
+/// Reads the shared loose glTF payload for consumers such as animation
+/// importers. External buffers must satisfy declared lengths before padding.
+pub fn read_loose_gltf(path: &Path) -> Result<ImportedGltf, AssetError> {
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let model = match gltf::Gltf::open(path) {
+        Ok(model) => model,
         Err(error) => {
             // Retry once with `"texCoord": -1` repaired; the original error is
             // kept when the file has nothing to repair.
@@ -204,10 +285,12 @@ pub fn load_scene_from_path(path: &Path) -> Result<GltfSceneData, AssetError> {
             let fixed = normalize::fix_tex_coord_minus_one(&bytes).ok_or_else(|| {
                 AssetError::Gltf(format!("glTF import failed ({path:?}): {error}"))
             })?;
-            import_bytes(&fixed, Some(base_dir))?
+            gltf::Gltf::from_slice(&fixed).map_err(|error| {
+                AssetError::Gltf(format!("glTF import failed ({path:?}): {error}"))
+            })?
         }
     };
-    assemble_scene(document, buffers, images, Some(base_dir))
+    import_loose_model(model, base_dir)
 }
 
 /// Parses and converts a glTF document plus its embedded resources.
@@ -224,14 +307,61 @@ pub fn load_scene_from_bytes(bytes: &[u8]) -> Result<GltfSceneData, AssetError> 
 }
 
 /// Decoded document, buffers and images, as returned by the `gltf` crate.
-type Imported = (
+pub type ImportedGltf = (
     gltf::Document,
     Vec<gltf::buffer::Data>,
     Vec<gltf::image::Data>,
 );
 
+fn import_loose_model(
+    model: gltf::Gltf,
+    base: &Path,
+) -> Result<ImportedGltf, AssetError> {
+    let gltf::Gltf { document, mut blob } = model;
+    let to_error = |e: gltf::Error| AssetError::Gltf(format!("glTF import failed: {e}"));
+    let mut buffers = Vec::new();
+    for buffer in document.buffers() {
+        let source = buffer.source();
+        let data = match source {
+            gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:") => {
+                let path = if let Some(path) = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")) {
+                    std::path::PathBuf::from(path)
+                } else if !uri.contains(':') {
+                    let path = urlencoding::decode(uri)
+                        .map_err(|e| AssetError::Gltf(format!("invalid buffer URI {uri:?}: {e}")))?;
+                    base.join(path.as_ref())
+                } else {
+                    return Err(AssetError::Gltf(format!("unsupported buffer URI {uri:?}")));
+                };
+                let mut bytes = std::fs::read(&path)
+                    .map_err(|e| AssetError::LoadFailed(format!("{path:?}: {e}")))?;
+                // Check the bytes actually read, before adding alignment. The
+                // upstream convenience importer tests the already padded length.
+                if bytes.len() < buffer.length() {
+                    return Err(AssetError::Gltf(format!(
+                        "buffer {} at {path:?}: expected {} bytes but received {} bytes",
+                        buffer.index(), buffer.length(), bytes.len()
+                    )));
+                }
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                gltf::buffer::Data(bytes)
+            }
+            _ => gltf::buffer::Data::from_source_and_blob(source, Some(base), &mut blob)
+                .map_err(to_error)?,
+        };
+        if data.len() < buffer.length() {
+            return Err(to_error(gltf::Error::BufferLength {
+                buffer: buffer.index(), expected: buffer.length(), actual: data.len(),
+            }));
+        }
+        buffers.push(data);
+    }
+    let images = gltf::import_images(&document, Some(base), &buffers).map_err(to_error)?;
+    Ok((document, buffers, images))
+}
+
 /// Imports already-repaired glTF bytes; external URIs resolve against `base`.
-fn import_bytes(bytes: &[u8], base: Option<&Path>) -> Result<Imported, AssetError> {
+fn import_bytes(bytes: &[u8], base: Option<&Path>) -> Result<ImportedGltf, AssetError> {
     let to_error = |e: gltf::Error| AssetError::Gltf(format!("glTF import failed: {e}"));
     let gltf = gltf::Gltf::from_slice(bytes).map_err(to_error)?;
     let buffers = gltf::import_buffers(&gltf.document, base, gltf.blob).map_err(to_error)?;
@@ -247,12 +377,15 @@ fn assemble_scene(
 ) -> Result<GltfSceneData, AssetError> {
     let mut scene = GltfSceneData::default();
 
+    // glTF node indices refer to document meshes; this payload indexes primitives.
+    let mut primitive_ranges = Vec::with_capacity(document.meshes().len());
     for mesh in document.meshes() {
         let base_name = mesh
             .name()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("mesh_{}", mesh.index()));
         let primitive_count = mesh.primitives().count();
+        primitive_ranges.push((scene.meshes.len(), primitive_count));
         for primitive in mesh.primitives() {
             scene.meshes.push(read_primitive(
                 &primitive,
@@ -268,6 +401,8 @@ fn assemble_scene(
     }
 
     for node in document.nodes() {
+        let (first_primitive, primitive_count) = node.mesh()
+            .map(|mesh| primitive_ranges[mesh.index()]).unwrap_or_default();
         let (translation, rotation_quat, scale) = match node.transform() {
             gltf::scene::Transform::Decomposed {
                 translation,
@@ -284,8 +419,52 @@ fn assemble_scene(
             translation,
             rotation_quat,
             scale,
-            mesh_index: node.mesh().map(|mesh| mesh.index()),
+            mesh_index: (primitive_count != 0).then_some(first_primitive),
+            primitive_count,
         });
+    }
+
+    if let Some(selected) = document.default_scene().or_else(|| document.scenes().next()) {
+        let identity: [[f32; 4]; 4] = std::array::from_fn(|c| {
+            std::array::from_fn(|r| f32::from(c == r))
+        });
+        let mut draws = Vec::new();
+        let mut skinned_nodes = 0;
+        let mut viewport_skin_draw = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<_> = selected.nodes().map(|node| (node, identity)).collect();
+        stack.reverse();
+        while let Some((node, parent)) = stack.pop() {
+            if !seen.insert(node.index()) {
+                return Err(AssetError::Gltf(format!(
+                    "glTF scene contains repeated or cyclic node {}", node.index()
+                )));
+            }
+            // Keep the original matrix instead of round-tripping through TRS.
+            let local = node.transform().matrix();
+            let model = std::array::from_fn(|c| {
+                std::array::from_fn(|r| (0..4).map(|k| parent[k][r] * local[c][k]).sum())
+            });
+            if let Some(mesh) = node.mesh() {
+                let (start, count) = primitive_ranges[mesh.index()];
+                if node.skin().is_some() {
+                    skinned_nodes += 1;
+                    if count == 1 {
+                        viewport_skin_draw = Some(draws.len());
+                    }
+                }
+                draws.extend((start..start + count).map(|primitive| {
+                    (primitive, model)
+                }));
+            }
+            let children_start = stack.len();
+            stack.extend(node.children().map(|child| (child, model)));
+            stack[children_start..].reverse();
+        }
+        scene.static_draws = Some(draws);
+        if skinned_nodes == 1 {
+            scene.viewport_skin_draw = viewport_skin_draw;
+        }
     }
 
     for (index, image_data) in images.iter().enumerate() {

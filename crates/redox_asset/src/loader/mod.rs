@@ -16,7 +16,7 @@ pub use basis::{BasisTarget, basis_file_format, basis_file_to_ktx2, uastc_dfd};
 pub use basis::{EncodeMode, EncodeOptions, EncodeShape, encode_basis, encode_ktx2};
 pub use gltf_loader::{
     GltfAlphaMode, GltfLoader, GltfMaterialData, GltfMeshData, GltfNodeData, GltfSceneData,
-    GltfTextureData, GltfTextureRef, GltfUvTransform, load_scene_from_path,
+    GltfTextureData, GltfTextureRef, GltfUvTransform, gltf_dependency_path, load_scene_from_path, loose_gltf_dependencies, ImportedGltf, read_loose_gltf,
 };
 pub use image_loader::ImageLoader;
 #[cfg(any(test, feature = "testing"))]
@@ -42,6 +42,19 @@ pub trait AssetLoader: Send + Sync + 'static {
         bytes: &[u8],
     ) -> Result<Self::Asset, AssetError> {
         let _ = path;
+        self.load(bytes)
+    }
+
+    /// Loads bytes supplied by an asset source, with an optional mechanism to
+    /// read related assets from that same source. The default uses only bytes
+    /// and never consults the loose filesystem.
+    fn load_from_source(
+        &self,
+        logical_path: &str,
+        bytes: &[u8],
+        source: &dyn crate::pak::AssetSource,
+    ) -> Result<Self::Asset, AssetError> {
+        let _ = (logical_path, source);
         self.load(bytes)
     }
 

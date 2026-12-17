@@ -56,6 +56,12 @@ pub struct Material {
     pub subsurface: Option<SubsurfaceProfile>,
     /// Masked surface: shadow casters discard texels with alpha below 0.5.
     pub alpha_test: bool,
+    /// Optional explicit (non-dithered) alpha cutoff, as used by glTF MASK.
+    pub alpha_cutoff: Option<f32>,
+    /// Base opacity factor used by explicit masks. Defaults to 1.
+    pub base_alpha: f32,
+    /// Explicit straight-alpha blend without stochastic coverage (glTF BLEND).
+    pub straight_alpha: bool,
     /// Screen-space refraction of the scene behind the surface (glass, water); `None` = off.
     pub refraction: Option<Refraction>,
     /// Both faces are shaded (foliage, cards). Back faces get the normal and tangent mirrored
@@ -145,7 +151,7 @@ pub struct MaterialUniform {
     pub coat_tint: [f32; 4],
     /// Subsurface scatter colour (rgb), scatter radius in mm (w).
     pub sss_color: [f32; 4],
-    /// Subsurface wrap factor (x), pad (yzw).
+    /// Subsurface wrap (x), refraction (yz), explicit mask cutoff (w).
     pub sss_params: [f32; 4],
 }
 
@@ -173,6 +179,10 @@ pub mod material_flags {
     pub const DOUBLE_SIDED: u32 = 1 << 9;
     /// Static lightmap is bound and should be sampled in the indirect term.
     pub const HAS_LIGHTMAP: u32 = 1 << 10;
+    /// A deterministic alpha cutout, independent of stochastic coverage.
+    pub const EXPLICIT_ALPHA_MASK: u32 = 1 << 11;
+    /// Straight alpha composited in the ordered transparent pass.
+    pub const STRAIGHT_ALPHA: u32 = 1 << 12;
 }
 
 /// Coat IOR used when a coat is enabled without an explicit IOR.
@@ -198,6 +208,9 @@ impl Material {
             anisotropy: 0.0,
             subsurface: None,
             alpha_test: false,
+            alpha_cutoff: None,
+            base_alpha: 1.0,
+            straight_alpha: false,
             refraction: None,
             double_sided: false,
         }
@@ -293,7 +306,10 @@ impl Material {
     /// Converts to the GPU uniform layout.
     pub fn to_uniform(&self, _device: &wgpu::Device) -> MaterialUniform {
         let mut flags = 0;
-        if self.alpha_test {
+        if self.straight_alpha {
+            flags |= material_flags::STRAIGHT_ALPHA;
+        }
+        if self.alpha_test || self.alpha_cutoff.is_some() {
             flags |= material_flags::ALPHA_TEST;
         }
         if self.texture_index.is_some() {
@@ -341,8 +357,17 @@ impl Material {
             sss_params[2] = r.strength;
         }
 
+        if let Some(cutoff) = self.alpha_cutoff {
+            flags |= material_flags::EXPLICIT_ALPHA_MASK;
+            sss_params[3] = cutoff;
+        }
         MaterialUniform {
-            base_color: [self.base_color.x, self.base_color.y, self.base_color.z, 1.0],
+            base_color: [
+                self.base_color.x,
+                self.base_color.y,
+                self.base_color.z,
+                self.base_alpha,
+            ],
             emissive: [self.emissive.x, self.emissive.y, self.emissive.z, 0.0],
             metallic: self.metallic,
             roughness: self.roughness,

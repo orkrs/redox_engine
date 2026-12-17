@@ -2,7 +2,7 @@
 
 use redox_ecs::{Entity, World};
 use redox_editor_core::CommandRegistry;
-use redox_editor_debugger::{PieRunMode, plan_standalone, prepare_pie_world};
+use redox_editor_debugger::{PieRunMode, plan_standalone};
 use redox_editor_plugins::PluginHost;
 use redox_editor_ui::{EditorDock, EditorUiCtx};
 use redox_editor_viewport::ViewportShading;
@@ -54,6 +54,7 @@ pub(crate) fn run_command(
     plugin_host: Option<&mut PluginHost>,
     commands: &mut CommandRegistry,
     isolate_plugin_panics: bool,
+    project_root: Option<&std::path::Path>,
     id: &str,
 ) {
     if commands.contains(id) {
@@ -79,38 +80,30 @@ pub(crate) fn run_command(
                 ui_ctx.log("[WARN] PIE blocked: fix validation errors first");
                 return;
             }
-            let mut pie = ui_ctx.pie.lock();
-            let mut world = ui_ctx.core.world.lock();
-            let registry = ui_ctx.core.registry.lock();
-            if pie.running && pie.paused {
-                pie.resume();
-            } else if !pie.running {
-                let settings = redox_editor_core::settings::EditorSettings::default().pie;
-                let status = ui_ctx.core.status.lock();
-                let project_root = status.strip_prefix("project:").map(std::path::Path::new);
-                prepare_pie_world(&settings, project_root, &registry, &mut world);
-                pie.start_with_mode(&world, &registry, PieRunMode::Play);
-                ui_ctx.log("[INFO] PIE started");
+            if let Err(err) = ui_ctx.start_editor_play(project_root, PieRunMode::Play) {
+                ui_ctx.log(format!("[ERROR] Play did not start: {err}"));
             }
         }
-        "pie_simulate" => {
-            let mut pie = ui_ctx.pie.lock();
-            let world = ui_ctx.core.world.lock();
-            let registry = ui_ctx.core.registry.lock();
-            if !pie.running {
-                pie.start_with_mode(&world, &registry, PieRunMode::Simulate);
-                ui_ctx.log("[INFO] PIE simulate started");
+        "pie_simulate" | "pie_step" => {
+            if let Err(err) = ui_ctx.start_editor_play(project_root, PieRunMode::Simulate) {
+                ui_ctx.log(format!("[ERROR] Simulation did not start: {err}"));
+                return;
             }
-        }
-        "pie_step" => {
-            let mut pie = ui_ctx.pie.lock();
-            let mut world = ui_ctx.core.world.lock();
-            let registry = ui_ctx.core.registry.lock();
-            if !pie.running {
-                pie.start_with_mode(&world, &registry, PieRunMode::Simulate);
+            if id == "pie_step" {
+                let mut pie = ui_ctx.pie.lock();
+                let mut world = ui_ctx.core.world.lock();
+                let registry = ui_ctx.core.registry.lock();
+                pie.pause();
+                pie.step(&mut world, &registry, &mut |world, _| {
+                    if let Some(entity) = *ui_ctx.demo_agent.lock()
+                        && let Some(agent) = world.get_component_mut::<redox_gameplay::StateTreeComponent>(entity)
+                    {
+                        let mut graph = ui_ctx.graph.lock();
+                        agent.tick_with_distance(graph.distance_preview, 1.0 / 60.0);
+                        graph.sync_from_agent(agent);
+                    }
+                });
             }
-            pie.step(&mut world, &registry, &mut |_, _| {});
-            ui_ctx.log(format!("[INFO] PIE step (frame {})", pie.frame_count));
         }
         "pie_standalone" => {
             let project = ui_ctx
@@ -134,14 +127,7 @@ pub(crate) fn run_command(
                 }
             }
         }
-        "pie_stop" => {
-            let mut pie = ui_ctx.pie.lock();
-            let mut world = ui_ctx.core.world.lock();
-            let registry = ui_ctx.core.registry.lock();
-            pie.stop(&mut world, &registry);
-            ui_ctx.time_travel.lock().frames.clear();
-            ui_ctx.log("[INFO] PIE stopped — world restored");
-        }
+        "pie_stop" => ui_ctx.stop_editor_play(),
         "bake_meshlets" => {
             *ui_ctx.core.status.lock() = "bake_meshlets".into();
         }
