@@ -264,6 +264,17 @@ pub struct ScanReport {
     pub damaged: Vec<PathBuf>,
 }
 
+/// Metadata problems discovered by a scan that leaves all files untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnlyScanReport {
+    /// Assets whose sidecar is missing; they are left out of the GUID registry.
+    pub missing: Vec<PathBuf>,
+    /// Assets whose existing GUID is already claimed by an earlier sorted path.
+    pub duplicates: Vec<PathBuf>,
+    /// Assets whose sidecar could not be parsed.
+    pub damaged: Vec<PathBuf>,
+}
+
 /// Maps GUIDs to asset paths (relative to the registry root, `/`-separated).
 #[derive(Debug)]
 pub struct AssetRegistry {
@@ -278,23 +289,11 @@ pub struct AssetRegistry {
 impl AssetRegistry {
     /// Scans `root` recursively, creating missing sidecars and repairing duplicate GUIDs.
     pub fn scan(root: impl Into<PathBuf>) -> Result<(Self, ScanReport), RegistryError> {
-        let root = root.into();
-        let mut files = Vec::new();
-        collect_files(&root, &mut files)?;
-        files.sort();
-
-        let mut registry = Self {
-            root,
-            by_guid: HashMap::new(),
-            by_path: BTreeMap::new(),
-            statuses: BTreeMap::new(),
-            scene_refs: BTreeMap::new(),
-            folder_changes: Vec::new(),
-        };
+        let (mut registry, files) = Self::prepare_scan(root.into())?;
         let mut report = ScanReport::default();
         for file in files {
             let rel = registry.relative(&file);
-            let meta = match read_meta(&file) {
+            let mut meta = match read_meta(&file) {
                 Ok(Some(meta)) => meta,
                 Ok(None) => {
                     let meta = new_meta(&file)?;
@@ -308,19 +307,53 @@ impl AssetRegistry {
                 }
                 Err(e) => return Err(e),
             };
-            let mut meta = meta;
             if registry.by_guid.contains_key(&meta.guid) {
                 meta.guid = registry.fresh_guid();
                 write_meta(&file, &meta)?;
                 report.regenerated.push(PathBuf::from(&rel));
             }
-            registry
-                .statuses
-                .insert(rel.clone(), status_from_meta(&meta));
-            registry.by_guid.insert(meta.guid, rel.clone());
-            registry.by_path.insert(rel, meta.guid);
+            registry.insert_entry(&rel, &meta);
         }
         Ok((registry, report))
+    }
+
+    /// Reads existing metadata only. Missing or damaged entries and later duplicates
+    /// are reported without assigning new GUIDs or writing sidecars.
+    pub fn scan_read_only(
+        root: impl Into<PathBuf>,
+    ) -> Result<(Self, ReadOnlyScanReport), RegistryError> {
+        let (mut registry, files) = Self::prepare_scan(root.into())?;
+        let mut report = ReadOnlyScanReport::default();
+        for file in files {
+            let rel = registry.relative(&file);
+            match read_meta(&file) {
+                Ok(Some(meta)) if registry.by_guid.contains_key(&meta.guid) => {
+                    report.duplicates.push(PathBuf::from(rel));
+                }
+                Ok(Some(meta)) => {
+                    registry.insert_entry(&rel, &meta);
+                }
+                Ok(None) => report.missing.push(PathBuf::from(rel)),
+                Err(RegistryError::BadMeta { .. }) => report.damaged.push(PathBuf::from(rel)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((registry, report))
+    }
+
+    fn prepare_scan(root: PathBuf) -> Result<(Self, Vec<PathBuf>), RegistryError> {
+        let mut files = Vec::new();
+        collect_files(&root, &mut files)?;
+        files.sort();
+        let registry = Self {
+            root,
+            by_guid: HashMap::new(),
+            by_path: BTreeMap::new(),
+            statuses: BTreeMap::new(),
+            scene_refs: BTreeMap::new(),
+            folder_changes: Vec::new(),
+        };
+        Ok((registry, files))
     }
 
     fn fresh_guid(&self) -> AssetGuid {

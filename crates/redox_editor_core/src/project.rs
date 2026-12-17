@@ -266,7 +266,23 @@ impl ProjectContext {
         root: impl AsRef<Path>,
         options: ProjectOpenOptions,
     ) -> Result<Self, ProjectError> {
-        let root = root.as_ref().to_path_buf();
+        Self::open_impl(root.as_ref(), options, true)
+    }
+
+    /// Reads and validates the project without creating backups or modifying its manifest.
+    ///
+    /// Older supported manifests are kept in their original form; regular editor open
+    /// remains responsible for any migration on disk.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, ProjectError> {
+        Self::open_impl(root.as_ref(), ProjectOpenOptions::default(), false)
+    }
+
+    fn open_impl(
+        root: &Path,
+        options: ProjectOpenOptions,
+        migrate_on_disk: bool,
+    ) -> Result<Self, ProjectError> {
+        let root = root.to_path_buf();
         let manifest_path = root.join(MANIFEST_FILE);
         let text = fs::read_to_string(&manifest_path).map_err(|source| {
             if source.kind() == ErrorKind::NotFound {
@@ -295,8 +311,8 @@ impl ProjectContext {
                     current: ENGINE_VERSION.to_string(),
                 });
             }
-            Ordering::Less => migrate(&manifest_path, &mut manifest)?,
-            Ordering::Equal => {}
+            Ordering::Less if migrate_on_disk => migrate(&manifest_path, &mut manifest)?,
+            Ordering::Less | Ordering::Equal => {}
         }
         let warnings = check_references(&root, &manifest, &options.loadable_plugins);
         Ok(Self {

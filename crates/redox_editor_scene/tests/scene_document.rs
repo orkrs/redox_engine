@@ -424,11 +424,89 @@ fn two_entities_with_the_same_guid_are_refused() {
         ]),
     );
     let mut world = World::new();
+    let existing = world.spawn();
+    world.add_component(existing, Name("already open".into()));
+    let tick = world.change_tick();
 
     let error = SceneDocument::open(&path, &registry(), &mut world)
         .expect_err("duplicate guids must not open");
 
     assert!(matches!(error, SceneError::Invalid { .. }));
+    assert_eq!(world.all_entities().collect::<Vec<_>>(), vec![existing]);
+    assert_eq!(
+        world.get_component::<Name>(existing).unwrap().0,
+        "already open"
+    );
+    assert_eq!(world.change_tick(), tick);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn component_decode_error_does_not_mutate_world_or_fire_hooks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct StrictValue;
+    impl Reflect for StrictValue {
+        fn type_name() -> &'static str {
+            "StrictValue"
+        }
+
+        fn to_value(&self) -> ReflectValue {
+            ReflectValue::Struct {
+                type_name: Self::type_name().into(),
+                fields: Vec::new(),
+            }
+        }
+
+        fn apply(&mut self, _: &ReflectValue) -> Result<(), redox_reflect::ReflectError> {
+            Err(redox_reflect::ReflectError::msg("invalid fixture value"))
+        }
+    }
+
+    let dir = temp_dir("invalid_component");
+    let path = dir.join("main.scene.ron");
+    write_scene(
+        &path,
+        &scene_with(vec![
+            SceneEntity {
+                guid: Some(EntityGuid::new_random()),
+                components: vec![Name("staged".into()).to_value()],
+                unknown_components: Vec::new(),
+            },
+            SceneEntity {
+                guid: Some(EntityGuid::new_random()),
+                components: vec![StrictValue.to_value()],
+                unknown_components: Vec::new(),
+            },
+        ]),
+    );
+    let mut registry = registry();
+    registry.register::<StrictValue>();
+    let mut world = World::new();
+    let existing = world.spawn();
+    world.add_component(existing, Name("already open".into()));
+    let tick = world.change_tick();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hook_calls);
+    world.on_add::<Name>(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let error = SceneDocument::open(&path, &registry, &mut world).expect_err("invalid component");
+    assert!(
+        error
+            .to_string()
+            .contains("component StrictValue: invalid fixture value")
+    );
+    assert_eq!(world.all_entities().collect::<Vec<_>>(), vec![existing]);
+    assert_eq!(
+        world.get_component::<Name>(existing).unwrap().0,
+        "already open"
+    );
+    assert_eq!(world.change_tick(), tick);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
