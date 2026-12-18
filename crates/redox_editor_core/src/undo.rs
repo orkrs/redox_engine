@@ -731,7 +731,10 @@ impl UndoStack {
         let now = self.clock.now();
         self.forget_saved_redo();
         self.undone.clear();
-        if may_merge && self.merge_into_last(&command, now) {
+        // A saved state is a history boundary, even during rapid edits of
+        // the same property. Rewriting that step would keep the cursor at
+        // saved_at and make the unsaved value appear clean.
+        if may_merge && self.is_dirty() && self.merge_into_last(&command, now) {
             self.last_push = Some(now);
             return;
         }

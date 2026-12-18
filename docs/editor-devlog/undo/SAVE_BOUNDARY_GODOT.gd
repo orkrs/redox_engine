@@ -1,0 +1,30 @@
+extends SceneTree
+
+func edit(history: UndoRedo, actor: Node2D, x: float, merge_mode: int):
+    history.create_action("Move X", merge_mode)
+    history.add_do_property(actor, "position", Vector2(x, 0))
+    history.add_undo_property(actor, "position", actor.position)
+    history.commit_action()
+
+func _initialize():
+    var actor = Node2D.new()
+    var history = UndoRedo.new()
+    edit(history, actor, 1, UndoRedo.MERGE_DISABLE)
+    var packed = PackedScene.new()
+    assert(packed.pack(actor) == OK)
+    assert(ResourceSaver.save(packed, "res://saved.tscn") == OK)
+    var saved = load("res://saved.tscn").instantiate()
+    assert(saved.position.x == 1)
+    var saved_version = history.get_version()
+    edit(history, actor, 2, UndoRedo.MERGE_DISABLE)
+    edit(history, actor, 3, UndoRedo.MERGE_ENDS)
+    assert(history.get_version() != saved_version)
+    assert(history.undo())
+    assert(actor.position.x == saved.position.x)
+    assert(history.get_version() == saved_version)
+    assert(history.redo())
+    assert(actor.position.x == 3)
+    print("GODOT_SAVE_BOUNDARY saved 1; undo 1; redo 3")
+    saved.free()
+    actor.free()
+    quit()

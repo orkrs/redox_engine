@@ -645,3 +645,29 @@ fn limit_evicts_the_oldest_steps_and_keeps_the_order() {
     assert!(undo.undo(&mut world, &registry));
     assert!(!undo.undo(&mut world, &registry));
 }
+
+#[test]
+fn rapid_edit_after_save_does_not_replace_the_saved_history_step() {
+    let registry=registry();
+    let mut world=World::new();
+    let clock=Arc::new(ManualClock::new());
+    let mut undo=UndoStack::with_clock(100,clock.clone());
+    let guid=EntityGuid(901);
+    spawn_with_transform(&mut world,guid,0.);
+    edit_x(&registry,&mut world,&mut undo,guid,1.);
+    let saved=registry.to_ron(&world).unwrap();
+    undo.mark_saved();
+    clock.advance(Duration::from_millis(100));
+    edit_x(&registry,&mut world,&mut undo,guid,2.);
+    assert!(undo.is_dirty(),"rapid edit after saving must not appear clean");
+    clock.advance(Duration::from_millis(100));
+    edit_x(&registry,&mut world,&mut undo,guid,3.);
+    assert_eq!(undo.len(),2,"post-save edits can still merge with each other");
+    assert!(undo.undo(&mut world,&registry));
+    assert_eq!(translation_x(&world,guid),Some(1.));
+    assert!(!undo.is_dirty());
+    assert_eq!(registry.to_ron(&world).unwrap(),saved);
+    assert!(undo.redo(&mut world,&registry));
+    assert_eq!(translation_x(&world,guid),Some(3.));
+    assert!(undo.is_dirty());
+}
