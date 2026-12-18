@@ -439,7 +439,11 @@ impl TabViewer for TabViewerImpl<'_> {
                 drop(selection);
                 drop(registry);
                 drop(world);
+                let scene_commands = std::mem::take(&mut outliner.scene_commands);
                 drop(outliner);
+                for command in scene_commands {
+                    command.run(&self.ui_ctx.core);
+                }
                 if !actions.is_empty() {
                     self.ui_ctx.pending_actions.lock().extend(actions);
                 }
@@ -783,5 +787,84 @@ mod tests {
                 "missing tab after ensure_tabs: {tab}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod outliner_context_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, epaint::Shape};
+    use redox_scene::{EntityGuid, Name};
+
+    fn text_position(shape: &Shape, text: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(label) if label.galley.job.text == text => {
+                Some(label.pos + label.galley.rect.center().to_vec2())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| text_position(s, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn actual_outliner_dock_dispatches_context_duplicate_and_delete() {
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let core = redox_editor_core::EditorContext::new(registry);
+        let original_guid = EntityGuid(612);
+        {
+            let mut world = core.world.lock();
+            let entity = world.spawn();
+            world.add_component(entity, original_guid);
+            world.add_component(entity, Name("Dock Actor".into()));
+        }
+        let ui_ctx = EditorUiCtx::new(
+            core.clone(), Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                events, ..Default::default()
+            }, |ui| {
+                let mut dock = TabViewerImpl {
+                    ui_ctx: &ui_ctx, viewport_tex_id: None, viewport_rect: None, assets: None,
+                };
+                dock.ui(ui, &mut Tab::Outliner);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let find = |out: &egui::FullOutput, text| out.shapes.iter().find_map(|s| text_position(&s.shape,text));
+        let click = |button, pos| {
+            for pressed in [true, false] {
+                frame(vec![Event::PointerMoved(pos),Event::PointerButton {
+                    pos, button, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        frame(vec![]);
+        let source = find(&frame(vec![]),"Dock Actor").unwrap();
+        click(PointerButton::Secondary, source);
+        let duplicate = find(&frame(vec![]),"Duplicate").unwrap();
+        eprintln!("OUTLINER_CONTEXT_DUPLICATE_CLICK_ENTER");
+        click(PointerButton::Primary, duplicate);
+        eprintln!("OUTLINER_CONTEXT_DUPLICATE_CLICK_RETURN");
+        assert_eq!(core.world.lock().all_entities().count(),2);
+        assert_eq!(core.undo.lock().len(),1);
+        let duplicate = core.selection.lock().primary.unwrap();
+        let copied = *core.world.lock().get_component::<EntityGuid>(duplicate).unwrap();
+        assert_ne!(copied, original_guid);
+
+        let source = find(&frame(vec![]),"Dock Actor").unwrap();
+        click(PointerButton::Secondary, source);
+        let delete = find(&frame(vec![]),"Delete").unwrap();
+        click(PointerButton::Primary, delete);
+        let mut world = core.world.lock();
+        assert!(redox_editor_core::GuidResolver::resolve(&world, original_guid).is_none());
+        assert!(redox_editor_core::GuidResolver::resolve(&world, copied).is_some());
+        assert_eq!(core.undo.lock().len(),2);
+        assert!(core.undo.lock().undo(&mut world,&core.registry.lock()));
+        assert!(redox_editor_core::GuidResolver::resolve(&world, original_guid).is_some());
     }
 }

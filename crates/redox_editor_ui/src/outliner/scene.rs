@@ -168,7 +168,7 @@ fn draw_row(
             }
             response.context_menu(|ui| {
                 scene_context_menu(
-                    ui, row.guid, entity, core, index, selection, model, flat, actions,
+                    ui, row.guid, core, index, selection, model, flat, actions, &mut panel.scene_commands,
                 );
             });
             response.dnd_set_drag_payload(OutlinerDragPayload(row.guid));
@@ -211,24 +211,24 @@ pub fn duplicate_outliner_button(ui: &mut egui::Ui,core: &EditorContext,entity: 
 fn scene_context_menu(
     ui: &mut egui::Ui,
     guid: EntityGuid,
-    entity: Entity,
     core: &EditorContext,
     index: &GuidIndex,
     selection: &Selection,
     model: &redox_editor_scene::OutlinerModel,
     flat: &[FlatRow],
     actions: &mut Vec<OutlinerAction>,
+    commands: &mut Vec<super::SceneCommand>,
 ) {
     if ui.button("Rename…").clicked() {
         panel_begin_rename(core, guid);
         ui.close();
     }
-    if duplicate_outliner_button(ui,core,entity).clicked() {
+    if ui.button("Duplicate").clicked() {
+        commands.push(super::SceneCommand::Duplicate(guid));
         ui.close();
     }
     if ui.button("Delete").clicked() {
-        core.selection.lock().set_primary(Some(entity));
-        let _ = core.commands.lock().run(core, "delete");
+        commands.push(super::SceneCommand::Delete(guid));
         ui.close();
     }
     ui.separator();

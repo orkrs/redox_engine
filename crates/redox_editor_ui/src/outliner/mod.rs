@@ -15,6 +15,26 @@ use redox_scene::{EntityGuid, PartitionCell};
 
 pub use scene::{OutlinerDragPayload,duplicate_outliner_button};
 
+#[derive(Clone, Copy)]
+pub(crate) enum SceneCommand {
+    Duplicate(EntityGuid),
+    Delete(EntityGuid),
+}
+
+impl SceneCommand {
+    pub(crate) fn run(self, core: &EditorContext) {
+        let (guid, command) = match self {
+            Self::Duplicate(guid) => (guid, "duplicate"),
+            Self::Delete(guid) => (guid, "delete"),
+        };
+        let target = redox_editor_core::GuidResolver::resolve(&core.world.lock(), guid);
+        if let Some(target) = target {
+            core.selection.lock().set_primary(Some(target));
+            let _ = core.commands.lock().run(core, command);
+        }
+    }
+}
+
 /// Panel listing scene entities or world cells.
 #[derive(Default)]
 pub struct OutlinerPanel {
@@ -32,6 +52,7 @@ pub struct OutlinerPanel {
     pub validation_errors: HashSet<EntityGuid>,
     /// Number of warnings already logged this session.
     pub(crate) warned_count: usize,
+    pub(crate) scene_commands: Vec<SceneCommand>,
     /// Rows in the last flat list (metrics).
     pub flat_len: usize,
     /// Rows drawn last frame (virtual list).
