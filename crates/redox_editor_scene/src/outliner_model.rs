@@ -253,7 +253,10 @@ fn visible_guids(
     for guid in matched {
         visible.insert(guid);
         add_ancestors(model, guid, &mut visible);
-        if !name_needle.is_empty() {
+        // A bare name search exposes the matching branch for browsing.
+        // Component and error filters are restrictive: unrelated children
+        // are not matches and cannot become accidental selection targets.
+        if !name_needle.is_empty() && component_needle.is_empty() && !filter.errors_only {
             add_descendants(model, guid, &mut visible);
         }
     }
@@ -574,6 +577,26 @@ mod tests {
         );
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].guid, a);
+    }
+
+    #[test]
+    fn additional_outliner_filters_do_not_include_unmatched_descendants() {
+        let mut world = World::new();
+        let (a, b, c) = spawn_chain_world(&mut world);
+        let mut index = GuidIndex::new();
+        index.rebuild(&world);
+        world.add_component(index.get(a).unwrap(), Camera::default());
+        let errors = HashSet::from([a]);
+        let model = build(&world, &index, &errors);
+        let registry = registry();
+        let names = |filter| {
+            flatten(&model, &world, &registry, &filter, &errors, &HashSet::new())
+                .into_iter().map(|row| row.guid).collect::<Vec<_>>()
+        };
+        assert_eq!(names(OutlinerFilter {name:"a".into(),component:"camera".into(),errors_only:false}),vec![a]);
+        assert_eq!(names(OutlinerFilter {name:"a".into(),component:String::new(),errors_only:true}),vec![a]);
+        assert_eq!(names(OutlinerFilter {name:"a".into(),..Default::default()}),vec![a,b,c]);
+        assert_eq!(names(OutlinerFilter {name:"c".into(),..Default::default()}),vec![a,b,c]);
     }
 
     #[test]
