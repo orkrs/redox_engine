@@ -621,3 +621,42 @@ fn saving_without_a_file_asks_for_save_as() {
 
     assert!(matches!(error, SceneError::Invalid { .. }));
 }
+
+#[test]
+fn save_after_external_change_refuses_without_touching_either_copy() {
+    let dir = temp_dir("external_change");
+    let path = dir.join("shared.scene.ron");
+    let copy = dir.join("draft.scene.ron");
+    let registry = registry();
+    let mut baseline = World::new();
+    SceneDocument::new("Baseline").save_as(&path, &registry, &mut baseline).unwrap();
+    let original = fs::read(&path).unwrap();
+
+    let mut draft = World::new();
+    let (mut document, _) = SceneDocument::open(&path, &registry, &mut draft).unwrap();
+    let actor = draft.spawn();
+    draft.add_component(actor, Name("Unsaved work".into()));
+    let mut external = World::new();
+    SceneDocument::new("External edit").save_as(&path, &registry, &mut external).unwrap();
+    let updated = fs::read(&path).unwrap();
+    assert_ne!(original, updated);
+
+    assert!(document.save(&registry, &mut draft).is_err(),
+        "ordinary Save must not overwrite an external revision");
+    assert!(document.save_as(&path, &registry, &mut draft).is_err());
+    assert_eq!(fs::read(&path).unwrap(), updated);
+    assert_eq!(draft.get_component::<Name>(actor).unwrap().0, "Unsaved work");
+    assert!(draft.get_component::<EntityGuid>(actor).is_none());
+    fs::remove_file(&path).unwrap();
+    assert!(document.save(&registry, &mut draft).is_err());
+    assert!(!path.exists(), "ordinary Save must not resurrect an externally deleted file");
+    fs::write(&path, &updated).unwrap();
+
+    document.save_as(&copy, &registry, &mut draft).unwrap();
+    document.save(&registry, &mut draft).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), updated);
+    let mut reopened = World::new();
+    SceneDocument::open(copy, &registry, &mut reopened).unwrap();
+    assert!(reopened.query::<&Name>().iter(&reopened).any(|name| name.0 == "Unsaved work"));
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -32,6 +32,12 @@ pub enum SceneError {
         #[source]
         source: std::io::Error,
     },
+    /// The scene bytes no longer match the source observed at open or last save.
+    #[error("scene changed on disk: {}; reopen it or save your draft to a different file", .path.display())]
+    SourceChanged {
+        /// File that was not overwritten.
+        path: PathBuf,
+    },
     /// The file is not valid RON for the scene format.
     #[error("cannot parse {} at line {line}, column {column}: {message}", .path.display())]
     Parse {
@@ -143,6 +149,8 @@ pub struct SceneDocument {
     /// Version found on disk when it was older than the current one. The next save keeps a
     /// copy of the old file first.
     migrated_from: Option<u32>,
+    /// Exact scene bytes observed on open or written by the last successful save.
+    saved_source: Option<Vec<u8>>,
     /// Unknown components per entity, as read from the file.
     unknown: HashMap<EntityGuid, Vec<ReflectValue>>,
 }
@@ -155,6 +163,7 @@ impl SceneDocument {
             name: name.into(),
             format_version: SCENE_FORMAT_VERSION,
             migrated_from: None,
+            saved_source: None,
             unknown: HashMap::new(),
         }
     }
@@ -218,6 +227,7 @@ impl SceneDocument {
             name: file.name,
             format_version: SCENE_FORMAT_VERSION,
             migrated_from: (found < SCENE_FORMAT_VERSION).then_some(found),
+            saved_source: Some(text.into_bytes()),
             unknown,
         };
         Ok((document, report))
@@ -231,6 +241,7 @@ impl SceneDocument {
         let path = self.path.clone().ok_or_else(|| SceneError::Invalid {
             reason: "the scene has no file yet; use save_as".into(),
         })?;
+        self.verify_saved_source(&path)?;
         self.write_to(&path, registry, world)
     }
 
@@ -243,6 +254,12 @@ impl SceneDocument {
         world: &mut World,
     ) -> Result<(), SceneError> {
         let path = path.as_ref();
+        if self.path.as_deref().is_some_and(|current| {
+            current == path || current.canonicalize().ok()
+                .is_some_and(|resolved| path.canonicalize().ok().as_ref() == Some(&resolved))
+        }) {
+            self.verify_saved_source(path)?;
+        }
         self.write_to(path, registry, world)?;
         self.path = Some(path.to_path_buf());
         Ok(())
@@ -262,6 +279,18 @@ impl SceneDocument {
             .map_err(|err| SceneError::Serialize(err.to_string()))
     }
 
+    fn verify_saved_source(&self, path: &Path) -> Result<(), SceneError> {
+        let Some(expected) = &self.saved_source else { return Ok(()) };
+        match fs::read(path) {
+            Ok(actual) if &actual == expected => Ok(()),
+            Ok(_) => Err(SceneError::SourceChanged { path: path.to_owned() }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(SceneError::SourceChanged { path: path.to_owned() })
+            }
+            Err(error) => Err(io_error(path, error)),
+        }
+    }
+
     fn write_to(
         &mut self,
         path: &Path,
@@ -276,6 +305,7 @@ impl SceneDocument {
         write_atomic(path, text.as_bytes()).map_err(|source| io_error(path, source))?;
         self.format_version = SCENE_FORMAT_VERSION;
         self.migrated_from = None;
+        self.saved_source = Some(text.into_bytes());
         Ok(())
     }
 
