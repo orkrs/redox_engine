@@ -72,11 +72,14 @@ impl ConsolePanel {
             let mut input = ctx.console_input.lock();
             let response = ui.add(
                 egui::TextEdit::singleline(&mut input.text)
+                    // The console owns Enter; a normal single-line editor
+                    // would drop focus before the command can be submitted.
+                    .return_key(None)
                     .hint_text("command: help, shading <mode>, pie <action>, goto <id>")
                     .desired_width(380.0),
             );
             if response.has_focus() {
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                     input.submit();
                 } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                     input.history_up();
@@ -125,5 +128,64 @@ impl ConsolePanel {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, epaint::Shape};
+
+    fn prompt_position(shape: &Shape) -> Option<Pos2> {
+        match shape {
+            Shape::Text(label) if label.galley.job.text.starts_with("command: help") => {
+                Some(label.pos + label.galley.rect.center().to_vec2())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(prompt_position),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn console_enter_submits_once_and_keeps_keyboard_history_available() {
+        let core = EditorContext::new(redox_reflect::TypeRegistry::new());
+        let ui = EditorUiCtx::new(
+            core.clone(), std::sync::Arc::new(Default::default()), std::sync::Arc::new(Default::default()),
+        );
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 540.))),
+                events, ..Default::default()
+            }, |panel| ConsolePanel::show(panel, &ui, &core));
+            out.textures_delta.clear();
+            out
+        };
+        let _ = frame(vec![]);
+        let pos = frame(vec![]).shapes.iter().find_map(|s| prompt_position(&s.shape)).unwrap();
+        for pressed in [true, false] {
+            let _ = frame(vec![Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        let _ = frame(vec![Event::Text("help".into())]);
+        assert_eq!(ui.console_input.lock().text, "help");
+        let key = |key| {
+            for pressed in [true, false] {
+                let _ = frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+            }
+        };
+        key(Key::Enter);
+        assert_eq!(ui.console_input.lock().submitted.take().as_deref(), Some("help"),
+            "Enter must submit the command even when TextEdit normally surrenders focus");
+        assert!(ui.console_input.lock().text.is_empty());
+        assert_eq!(ui.console_input.lock().history.len(), 1);
+        let _ = frame(vec![]);
+        assert!(ui.console_input.lock().submitted.is_none());
+
+        key(Key::ArrowUp);
+        assert_eq!(ui.console_input.lock().text, "help");
+        key(Key::Enter);
+        assert_eq!(ui.console_input.lock().submitted.take().as_deref(), Some("help"));
+        assert_eq!(ui.console_input.lock().history.len(), 2);
     }
 }
