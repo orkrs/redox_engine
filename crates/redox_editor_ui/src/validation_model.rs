@@ -105,6 +105,13 @@ impl ValidationPanelModel {
         undo: &mut redox_editor_core::UndoStack,
     ) -> Result<ValidationPanelAction, redox_editor_core::UndoError> {
         use redox_editor_scene::validate::ValidationActionResult;
+        // A report is an observation, not permission to repeat an old fix.
+        if action == IssueUserAction::Fix
+            && matches!(issue.fix, Some(redox_editor_scene::validate::ValidationFix::AddDefaultCamera))
+            && world.query::<&redox_render::Camera>().iter(world).next().is_some()
+        {
+            return Ok(ValidationPanelAction::None);
+        }
         match apply_issue_action(issue, action, world, registry, undo)? {
             ValidationActionResult::Select(guid) => Ok(ValidationPanelAction::Select(guid)),
             ValidationActionResult::Open(path) => Ok(ValidationPanelAction::Open(path)),

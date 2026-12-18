@@ -87,6 +87,7 @@ impl ValidationPanel {
                         if let Ok(act) =
                             model.apply_action(issue, IssueUserAction::Fix, world, registry, undo)
                         {
+                            refresh = true;
                             actions.push(act);
                         }
                     }
@@ -103,5 +104,70 @@ fn filter_label(filter: SeverityFilter) -> &'static str {
         SeverityFilter::All => "All",
         SeverityFilter::WarnPlus => "Warn+",
         SeverityFilter::Errors => "Errors",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, epaint::Shape};
+    use redox_editor_scene::{Level, register_scene_components};
+    use redox_render::Camera;
+
+    fn button(shape: &Shape) -> Option<Pos2> {
+        match shape {
+            Shape::Text(label) if label.galley.job.text == "Fix" => {
+                Some(label.pos + label.galley.rect.center().to_vec2())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(button),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn stale_fix_camera_row_does_not_create_two_cameras_or_two_undo_steps() {
+        let mut world = redox_ecs::World::new();
+        let mut registry = redox_reflect::TypeRegistry::new();
+        register_scene_components(&mut registry);
+        let mut selection = Selection::default();
+        let mut history = redox_editor_core::UndoStack::default();
+        let level = Level::new_scene("No camera", &registry, &world);
+        let mut model = ValidationPanelModel::default();
+        model.validate_open_level(&world, &registry, &level, None, None, None);
+
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut refresh = false;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 540.))),
+                events, ..Default::default()
+            }, |ui| {
+                (_, refresh) = ValidationPanel::show(ui, &mut model, &mut selection, &mut world, &registry, &mut history);
+            });
+            out.textures_delta.clear();
+            (out, refresh)
+        };
+        let _ = frame(vec![]);
+        let pos = frame(vec![]).0.shapes.iter().find_map(|s| button(&s.shape)).unwrap();
+        let mut click = || {
+            let mut refresh = false;
+            for pressed in [true, false] {
+                (_, refresh) = frame(vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            refresh
+        };
+        let first = click();
+        let second = click(); // Simulate the still-stale report until host revalidation.
+        drop(click);
+        drop(frame);
+        assert_eq!(world.query::<&Camera>().iter(&world).count(), 1,
+            "a stale validation Fix must not spawn a second camera");
+        assert_eq!(history.len(), 1);
+        assert!(first && second, "issue panel must ask the host to refresh its stale report");
+        assert!(history.undo(&mut world, &registry));
+        assert_eq!(world.query::<&Camera>().iter(&world).count(), 0);
+        assert!(history.redo(&mut world, &registry));
+        assert_eq!(world.query::<&Camera>().iter(&world).count(), 1);
     }
 }
