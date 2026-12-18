@@ -192,7 +192,7 @@ impl EditorApp {
         }
         let after_requests = Instant::now();
 
-        let mut draws = collect_editor_viewport_draws(&self.core.world.lock());
+        let mut draws = collect_main_viewport_draws(&self.core.world.lock());
         if let Some(assets) = &self.assets {
             crate::render_entities::resolve_project_draws(&mut draws, assets.registry());
         }
@@ -1333,6 +1333,23 @@ mod playing_catalog_tests {
     }
 }
 
+/// Outliner visibility is an actor-local editor flag (including for Isolate).
+/// Compose the hierarchy first so hiding a parent mesh does not remove its
+/// transform from a still-visible child. Render and picking share this list.
+fn collect_main_viewport_draws(world: &redox_ecs::World) -> Vec<redox_editor_viewport::ViewportDrawItem> {
+    use redox_editor_core::Visibility;
+    let hidden: std::collections::HashSet<_> = world
+        .query::<(redox_ecs::Entity, &Visibility)>()
+        .iter(world)
+        .filter_map(|(entity, visibility)| (!visibility.0).then_some(entity.id()))
+        .collect();
+    let mut draws = collect_editor_viewport_draws(world);
+    if !hidden.is_empty() {
+        draws.retain(|draw| !hidden.contains(&draw.entity_id));
+    }
+    draws
+}
+
 fn viewport_pick_models(draws: &[redox_editor_viewport::ViewportDrawItem]) -> impl Iterator<Item = (u32, Mat4)> + '_ {
     draws.iter().map(|draw| (draw.entity_id, draw.editor_world.unwrap_or_else(|| draw.transform.matrix())))
 }
@@ -1427,4 +1444,57 @@ fn nested_world_proxy_can_be_picked_at_the_rendered_position() {
     assert_eq!(viewport_click_hit(viewport_pick_models(&draws),rendered,Vec3::NEG_Z,normal,None),Some(child.id()));
     assert_eq!(viewport_click_hit(viewport_pick_models(&draws),rendered,Vec3::NEG_Z,ctrl,None),Some(child.id()));
     assert_eq!(viewport_click_hit(viewport_pick_models(&draws),local,Vec3::NEG_Z,normal,None),None);
+}
+
+#[test]
+fn outliner_hidden_actor_leaves_viewport_draws_and_pick_after_reopen() {
+    use redox_editor_core::{GuidResolver, UndoStack};
+    use redox_editor_scene::{SceneDocument, outliner_ops::apply_visibility};
+    use redox_scene::EntityGuid;
+
+    let root = std::env::temp_dir().join(format!("redox-visibility-{}", EntityGuid::new_random()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let file = root.join("Overlap.scene.ron");
+    let mut registry = redox_reflect::TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let mut world = redox_ecs::World::new();
+    let mut undo = UndoStack::default();
+    let near = EntityGuid(401);
+    let far = EntityGuid(402);
+    for (guid, z) in [(near, 2.), (far, 0.)] {
+        let actor = world.spawn();
+        world.add_component(actor, guid);
+        world.add_component(actor, Transform::from_translation(Vec3::new(0., 0., z)));
+    }
+    let verify = |world: &redox_ecs::World, hidden: bool| {
+        let near_id = GuidResolver::resolve(world, near).unwrap().id();
+        let far_id = GuidResolver::resolve(world, far).unwrap().id();
+        let draws = collect_main_viewport_draws(world);
+        assert!(draws.iter().any(|d| d.entity_id == far_id));
+        assert_eq!(draws.iter().any(|d| d.entity_id == near_id), !hidden,
+            "Outliner Hide must remove the actor from the actual editor draw list");
+        assert_eq!(viewport_click_hit(viewport_pick_models(&draws), Vec3::new(0.,0.,5.),
+            Vec3::NEG_Z, egui::Modifiers::NONE, None), Some(if hidden {far_id} else {near_id}));
+        assert_eq!(crate::render_entities::collect_viewport_draws(world).len(), 2,
+            "runtime/CLI draw behavior was not changed");
+    };
+    verify(&world, false);
+    apply_visibility(&mut world, &registry, &mut undo, near, false, "Hide").unwrap();
+    assert_eq!(undo.len(), 1);
+    verify(&world, true);
+    assert!(undo.undo(&mut world, &registry));
+    verify(&world, false);
+    assert!(undo.redo(&mut world, &registry));
+    verify(&world, true);
+    SceneDocument::new("Overlap").save_as(&file, &registry, &mut world).unwrap();
+    let saved = std::fs::read(&file).unwrap();
+    let mut reopened = redox_ecs::World::new();
+    SceneDocument::open(&file, &registry, &mut reopened).unwrap();
+    verify(&reopened, true);
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
 }
