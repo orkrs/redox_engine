@@ -1,5 +1,6 @@
 //! Import dialog model: file pick, metadata probe and queue confirmation (EDT-B4 step 2).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use redox_asset::AssetGuid;
@@ -89,9 +90,19 @@ impl Default for ImportDialogModel {
 impl ImportDialogModel {
     /// Starts preview for absolute paths mapped under `assets_root`.
     pub fn begin_paths(paths: impl IntoIterator<Item = PathBuf>, assets_root: &Path) -> Self {
+        let Ok(root) = assets_root.canonicalize() else {
+            return Self::default();
+        };
+        let mut seen = HashSet::new();
         let rows: Vec<ImportDialogRow> = paths
             .into_iter()
-            .filter_map(|source| build_row(source, assets_root))
+            .filter_map(|source| {
+                let source = source.canonicalize().ok()?;
+                if !source.is_file() || !source.starts_with(&root) || !seen.insert(source.clone()) {
+                    return None;
+                }
+                build_row(source, &root)
+            })
             .collect();
         let phase = if rows.is_empty() {
             ImportDialogPhase::Picking
@@ -179,12 +190,9 @@ fn build_row(source: PathBuf, assets_root: &Path) -> Option<ImportDialogRow> {
 
 fn relative_under(root: &Path, file: &Path) -> Option<String> {
     let rel = file.strip_prefix(root).ok()?;
-    Some(
-        rel.components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
+    let names = rel.components().map(|component| component.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?;
+    (!names.is_empty()).then(|| names.join("/"))
 }
 
 fn probe_file(path: &Path, kind: AssetKind) -> (String, ImportPreview) {
