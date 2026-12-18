@@ -20,7 +20,7 @@ pub(crate) enum SceneCommand {
     Delete(EntityGuid),
     Visibility(EntityGuid, bool),
     Lock(EntityGuid, bool),
-    ReparentToRoot(EntityGuid),
+    Reparent { child: EntityGuid, parent: Option<EntityGuid> },
     Isolate(Vec<EntityGuid>),
 }
 
@@ -49,14 +49,14 @@ impl SceneCommand {
                 }
                 return;
             }
-            Self::ReparentToRoot(guid) => {
+            Self::Reparent { child, parent } => {
                 let mut world = core.world.lock();
                 let registry = core.registry.lock();
                 let mut undo = core.undo.lock();
                 if let Err(error) = redox_editor_scene::outliner_ops::reparent(
-                    &mut undo, &mut world, &registry, guid, None, true,
+                    &mut undo, &mut world, &registry, child, parent, true,
                 ) {
-                    core.log.warn(format!("Reparent to root failed: {error}"));
+                    core.log.warn(format!("Reparent failed: {error}"));
                 }
                 return;
             }

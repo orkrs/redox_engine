@@ -19,4 +19,7 @@ func _sample() -> void:
 	var valid := child.get_parent() == scene and child.global_transform.is_equal_approx(previous)
 	valid = valid and child.global_position.is_equal_approx(Vector3(0, 3, -5))
 	print("GODOT_REPARENT_TO_ROOT_KEEP_WORLD ", valid, " origin=", child.global_position)
+	child.reparent(parent, true)
+	valid = valid and child.get_parent() == parent and child.global_transform.is_equal_approx(previous)
+	print("GODOT_REPARENT_ONTO_PARENT_KEEP_WORLD ", valid, " origin=", child.global_position)
 	quit(0 if valid else 1)

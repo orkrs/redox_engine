@@ -11,9 +11,6 @@ use redox_editor_scene::outliner_model::{
     FlatRow, OUTLINER_ROW_HEIGHT, OutlinerFilter, SelectionModifiers, build, flatten,
     invert_selection, select_children, select_range, visible_row_range,
 };
-use redox_editor_scene::outliner_ops::{
-    reparent as reparent_undo,
-};
 use redox_reflect::TypeRegistry;
 use redox_scene::EntityGuid;
 
@@ -83,7 +80,7 @@ pub fn show_scene(
                     index,
                     &mut actions,
                 ) {
-                    // reparent was applied
+                    // Reparent queued for after the dock releases its locks.
                 }
             }
             let tail = flat.len().saturating_sub(visible.range.end);
@@ -146,7 +143,7 @@ fn draw_row(
             if node.has_error {
                 label.push_str(" ⚠");
             }
-            let response = ui.selectable_label(selected, label);
+            let response = ui.add(egui::Button::selectable(selected, label).sense(egui::Sense::click_and_drag()));
             if response.clicked() {
                 let modifiers = ui.input(|input| SelectionModifiers {
                     ctrl: input.modifiers.ctrl || input.modifiers.mac_cmd,
@@ -172,23 +169,14 @@ fn draw_row(
                 );
             });
             response.dnd_set_drag_payload(OutlinerDragPayload(row.guid));
-            if let Some(payload) = response.dnd_release_payload::<OutlinerDragPayload>() {
-                if payload.0 != row.guid {
-                    let mut world_guard = core.world.lock();
-                    let mut undo_guard = core.undo.lock();
-                    let registry_guard = core.registry.lock();
-                    match reparent_undo(
-                        &mut undo_guard,
-                        &mut world_guard,
-                        &registry_guard,
-                        payload.0,
-                        Some(row.guid),
-                        true,
-                    ) {
-                        Ok(()) => reparented = true,
-                        Err(error) => core.log.warn(format!("Reparent failed: {error}")),
-                    }
-                }
+            if let Some(payload) = response.dnd_release_payload::<OutlinerDragPayload>()
+                && payload.0 != row.guid
+            {
+                panel.scene_commands.push(super::SceneCommand::Reparent {
+                    child: payload.0,
+                    parent: Some(row.guid),
+                });
+                reparented = true;
             }
             let _ = world;
             let _ = undo;
@@ -233,7 +221,7 @@ fn scene_context_menu(
     }
     ui.separator();
     if ui.button("Reparent to root").clicked() {
-        commands.push(super::SceneCommand::ReparentToRoot(guid));
+        commands.push(super::SceneCommand::Reparent { child: guid, parent: None });
         ui.close();
     }
     if ui.button("Hide").clicked() {

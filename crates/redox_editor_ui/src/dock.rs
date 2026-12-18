@@ -855,6 +855,9 @@ mod outliner_context_tests {
         let duplicate = core.selection.lock().primary.unwrap();
         let copied = *core.world.lock().get_component::<EntityGuid>(duplicate).unwrap();
         assert_ne!(copied, original_guid);
+        // Keep the second real click deterministic: the command may give
+        // both rows the same label, so distinguish the copy in the fixture.
+        core.world.lock().get_component_mut::<Name>(duplicate).unwrap().0 = "Dock Copy".into();
 
         let source = find(&frame(vec![]),"Dock Actor").unwrap();
         click(PointerButton::Secondary, source);
@@ -1093,5 +1096,89 @@ mod outliner_context_tests {
         choose();
         assert_eq!(hidden(),[false,false,false,true],"empty Isolate must not hide every actor");
         assert_eq!(core.undo.lock().len(),0);
+    }
+
+    #[test]
+    fn actual_outliner_drag_preserves_world_pose_and_rejects_cycle() {
+        use redox_ecs::Parent;
+        use redox_math::{Quat, Transform, Vec3};
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let core = redox_editor_core::EditorContext::new(registry);
+        let parent_pose = Transform {
+            translation: Vec3::new(4.,2.,-3.),
+            rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(2.),
+        };
+        let original = Transform::from_translation(Vec3::new(0.,3.,-5.));
+        let (parent, child) = {
+            let mut world = core.world.lock();
+            let parent = world.spawn();
+            let child = world.spawn();
+            for (entity, guid, name, pose) in [
+                (parent, 915, "Target Actor", parent_pose),
+                (child, 916, "Drag Source", original),
+            ] {
+                world.add_component(entity, EntityGuid(guid));
+                world.add_component(entity, Name(name.into()));
+                world.add_component(entity, pose);
+            }
+            (parent, child)
+        };
+        let ui_ctx = EditorUiCtx::new(
+            core.clone(), Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        ui_ctx.outliner.lock().expanded.insert(EntityGuid(915));
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                events, ..Default::default()
+            }, |ui| {
+                let mut dock = TabViewerImpl {
+                    ui_ctx: &ui_ctx, viewport_tex_id: None, viewport_rect: None, assets: None,
+                };
+                dock.ui(ui, &mut Tab::Outliner);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let drag = |from, to| {
+            let rows = frame(vec![]);
+            let pos = |text| rows.shapes.iter().find_map(|s| text_position(&s.shape, text)).unwrap();
+            let (start,target) = (pos(from),pos(to));
+            let button = |pos,pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(start),button(start,true)]);
+            // Start horizontally so the containing vertical ScrollArea does
+            // not interpret this gesture as scrolling.
+            frame(vec![Event::PointerMoved(start + Vec2::new(24.,0.))]);
+            assert!(egui::DragAndDrop::has_payload_of_type::<crate::outliner::OutlinerDragPayload>(&ctx),
+                "a real pointer drag on an Outliner row must publish a drag payload");
+            frame(vec![Event::PointerMoved(target)]);
+            frame(vec![Event::PointerMoved(target),button(target,false)]);
+        };
+        frame(vec![]);
+        drag("Drag Source","Target Actor");
+        assert_eq!(core.undo.lock().len(),1);
+        {
+            let world = core.world.lock();
+            assert_eq!(world.get_component::<Parent>(child).unwrap().0,parent);
+            let actual = parent_pose.matrix() * world.get_component::<Transform>(child).unwrap().matrix();
+            for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!((actual.transform_point3(point) - original.matrix().transform_point3(point)).length() < 1e-4);
+            }
+        }
+        drag("Target Actor","Drag Source");
+        assert_eq!(core.undo.lock().len(),1);
+        let mut world = core.world.lock();
+        assert!(world.get_component::<Parent>(parent).is_none());
+        assert_eq!(world.get_component::<Parent>(child).unwrap().0,parent);
+        assert!(core.undo.lock().undo(&mut world,&core.registry.lock()));
+        assert!(world.get_component::<Parent>(child).is_none());
+        assert_eq!(*world.get_component::<Transform>(child).unwrap(),original);
+        assert!(core.undo.lock().redo(&mut world,&core.registry.lock()));
+        assert_eq!(world.get_component::<Parent>(child).unwrap().0,parent);
     }
 }
