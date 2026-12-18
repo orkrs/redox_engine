@@ -666,20 +666,7 @@ impl EditorApp {
                         });
                         drop(world);
                         if let Some(entity) = entity {
-                            if let Some(t) = self
-                                .core
-                                .world
-                                .lock()
-                                .get_component::<Transform>(entity)
-                                .copied()
-                            {
-                                self.camera
-                                    .lock()
-                                    .focus_on(redox_math::Aabb::from_center_size(
-                                        t.translation,
-                                        Vec3::splat(2.0),
-                                    ));
-                            }
+                            crate::commands::focus_scene_actor(&self.ui_ctx, entity, 2.0);
                         }
                     }
                     OutlinerAction::RevertActor { cell, id } => {

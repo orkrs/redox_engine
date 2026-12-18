@@ -26,23 +26,33 @@ pub(crate) fn collect_transforms(world: &World) -> Vec<(u32, Transform)> {
     out
 }
 
+pub(crate) fn focus_scene_actor(ui_ctx: &EditorUiCtx, entity: Entity, size: f32) {
+    let center = {
+        use redox_ecs::hierarchy::Parent;
+        let world = ui_ctx.core.world.lock();
+        if !world.is_alive(entity) {
+            return;
+        }
+        let Some(draw) = crate::render_entities::collect_editor_viewport_draws(&world)
+            .into_iter().find(|draw| draw.entity_id == entity.id()) else {
+            return;
+        };
+        // A missing composed result means the hierarchy is not renderable
+        // as a proper branch (e.g. a stale parent or cycle).
+        if world.get_component::<Parent>(entity).is_some() && draw.editor_world.is_none() {
+            return;
+        }
+        draw.editor_world.map_or(draw.transform.translation, |matrix| matrix.transform_point3(Vec3::ZERO))
+    };
+    if center.is_finite() {
+        ui_ctx.camera.lock().focus_on(redox_math::Aabb::from_center_size(center, Vec3::splat(size)));
+    }
+}
+
 pub(crate) fn focus_selection(ui_ctx: &EditorUiCtx) {
-    let sel = ui_ctx.core.selection.lock().primary;
-    if let Some(e) = sel
-        && let Some(t) = ui_ctx
-            .core
-            .world
-            .lock()
-            .get_component::<Transform>(e)
-            .copied()
-    {
-        ui_ctx
-            .camera
-            .lock()
-            .focus_on(redox_math::Aabb::from_center_size(
-                t.translation,
-                Vec3::splat(1.0),
-            ));
+    let selected = ui_ctx.core.selection.lock().primary;
+    if let Some(entity) = selected {
+        focus_scene_actor(ui_ctx, entity, 1.0);
     }
 }
 
@@ -198,4 +208,47 @@ pub(crate) fn run_command(
         }
         other => ui_ctx.log(format!("[WARN] Unknown command: {other}")),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn focus_selected_nested_actor_uses_the_rendered_world_pivot() {
+    use redox_editor_core::{EditorContext, GuidResolver};
+    use redox_editor_scene::SceneDocument;
+    use redox_math::Quat;
+    use redox_scene::EntityGuid;
+    let mut registry = redox_reflect::TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let core = EditorContext::new(registry);
+    let editor = EditorUiCtx::new(core.clone(), Default::default(), Default::default());
+    let path=std::env::temp_dir().join(format!("redox-focus-{}.scene.ron",EntityGuid::new_random()));
+    {
+        let mut world = core.world.lock();
+        let parent=world.spawn();
+        let child=world.spawn();
+        world.add_component(parent,EntityGuid(601));
+        world.add_component(child,EntityGuid(602));
+        world.add_component(parent,Transform{
+            translation:Vec3::new(8.,3.,1.),rotation:Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            scale:Vec3::new(2.,1.,3.),
+        });
+        world.add_component(child,Transform::from_translation(Vec3::new(2.,1.,-1.)));
+        redox_ecs::hierarchy::set_parent(&mut world,child,parent);
+        SceneDocument::new("Focus fixture").save_as(&path,&core.registry.lock(),&mut world).unwrap();
+    }
+    let bytes=std::fs::read(&path).unwrap();
+    let mut world=World::new();
+    SceneDocument::open(&path,&core.registry.lock(),&mut world).unwrap();
+    let child=GuidResolver::resolve(&world,EntityGuid(602)).unwrap();
+    *core.world.lock()=world;
+    core.selection.lock().set_primary(Some(child));
+    focus_selection(&editor);
+    let expected=Vec3::new(5.,4.,-3.);
+    assert!(editor.camera.lock().pivot.abs_diff_eq(expected,1e-5),"selected child must use its rendered world position");
+    focus_scene_actor(&editor,child,2.);
+    assert!(editor.camera.lock().pivot.abs_diff_eq(expected,1e-5));
+    assert_eq!(core.undo.lock().len(),0);
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    std::fs::remove_file(path).unwrap();
+    eprintln!("FOCUS_WORLD_PIVOT {:?}",expected);
 }
