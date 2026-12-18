@@ -938,4 +938,87 @@ mod outliner_context_tests {
         assert!(undo.undo(&mut world,&registry));
         assert!(!is_hidden(&world,selected));
     }
+
+    #[test]
+    fn actual_outliner_reparent_to_root_preserves_world_pose_and_undo() {
+        use redox_ecs::Parent;
+        use redox_math::{Quat, Transform, Vec3};
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let core = redox_editor_core::EditorContext::new(registry);
+        let parent_pose = Transform {
+            translation: Vec3::new(4.,2.,-3.),
+            rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(2.),
+        };
+        let local = Transform::from_translation(Vec3::new(1.,0.5,-2.));
+        let (parent, child) = {
+            let mut world = core.world.lock();
+            let parent = world.spawn();
+            let child = world.spawn();
+            for (entity, guid, name, pose) in [
+                (parent, 911, "Parent Actor", parent_pose),
+                (child, 912, "Nested Actor", local),
+            ] {
+                world.add_component(entity, EntityGuid(guid));
+                world.add_component(entity, Name(name.into()));
+                world.add_component(entity, pose);
+            }
+            redox_ecs::set_parent(&mut world, child, parent);
+            (parent, child)
+        };
+        let ui_ctx = EditorUiCtx::new(
+            core.clone(), Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        ui_ctx.outliner.lock().expanded.insert(EntityGuid(911));
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                events, ..Default::default()
+            }, |ui| {
+                let mut dock = TabViewerImpl {
+                    ui_ctx: &ui_ctx, viewport_tex_id: None, viewport_rect: None, assets: None,
+                };
+                dock.ui(ui, &mut Tab::Outliner);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |button, pos| {
+            for pressed in [true, false] {
+                frame(vec![Event::PointerMoved(pos),Event::PointerButton {
+                    pos, button, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        frame(vec![]);
+        let row = frame(vec![]);
+        let pos = row.shapes.iter().find_map(|s| text_position(&s.shape, "Nested Actor")).unwrap();
+        click(PointerButton::Secondary, pos);
+        let popup = frame(vec![]);
+        let pos = popup.shapes.iter().find_map(|s| text_position(&s.shape, "Reparent to root")).unwrap();
+        eprintln!("OUTLINER_REPARENT_ROOT_CLICK_ENTER");
+        click(PointerButton::Primary, pos);
+        eprintln!("OUTLINER_REPARENT_ROOT_CLICK_RETURN");
+
+        let expected = parent_pose.matrix() * local.matrix();
+        let mut world = core.world.lock();
+        let mut undo = core.undo.lock();
+        let registry = core.registry.lock();
+        let verify_root = |world: &redox_ecs::World| {
+            assert!(world.get_component::<Parent>(child).is_none());
+            let actual = world.get_component::<Transform>(child).unwrap().matrix();
+            for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!((actual.transform_point3(point) - expected.transform_point3(point)).length() < 1e-4);
+            }
+        };
+        verify_root(&world);
+        assert_eq!(undo.len(),1);
+        assert!(undo.undo(&mut world,&registry));
+        assert_eq!(world.get_component::<Parent>(child).unwrap().0,parent);
+        assert_eq!(*world.get_component::<Transform>(child).unwrap(),local);
+        assert!(undo.redo(&mut world,&registry));
+        verify_root(&world);
+    }
 }

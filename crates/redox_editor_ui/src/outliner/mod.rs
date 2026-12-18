@@ -21,12 +21,24 @@ pub(crate) enum SceneCommand {
     Delete(EntityGuid),
     Visibility(EntityGuid, bool),
     Lock(EntityGuid, bool),
+    ReparentToRoot(EntityGuid),
 }
 
 impl SceneCommand {
     pub(crate) fn run(self, core: &EditorContext) {
         let (guid, command) = match self {
             Self::Duplicate(guid) => (guid, "duplicate"),
+            Self::ReparentToRoot(guid) => {
+                let mut world = core.world.lock();
+                let registry = core.registry.lock();
+                let mut undo = core.undo.lock();
+                if let Err(error) = redox_editor_scene::outliner_ops::reparent(
+                    &mut undo, &mut world, &registry, guid, None, true,
+                ) {
+                    core.log.warn(format!("Reparent to root failed: {error}"));
+                }
+                return;
+            }
             Self::Delete(guid) => (guid, "delete"),
             Self::Visibility(guid, visible) => {
                 let mut world = core.world.lock();

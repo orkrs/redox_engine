@@ -233,10 +233,7 @@ fn scene_context_menu(
     }
     ui.separator();
     if ui.button("Reparent to root").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let _ = reparent_undo(&mut undo, &mut world, &registry, guid, None, true);
+        commands.push(super::SceneCommand::ReparentToRoot(guid));
         ui.close();
     }
     if ui.button("Hide").clicked() {
