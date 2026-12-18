@@ -336,6 +336,27 @@ pub fn pick_unit_cubes(entities: &[(u32, Transform)], origin: Vec3, dir: Vec3) -
     best_id
 }
 
+/// Pick the next ray-hit unit cube behind the selected one, wrapping to
+/// the closest. Equal depths are resolved by entity ID, not draw order.
+pub fn cycle_unit_cubes(
+    entities: &[(u32, Transform)], origin: Vec3, dir: Vec3, selected: Option<u32>,
+) -> Option<u32> {
+    if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-12 {
+        return None;
+    }
+    let mut hits: Vec<_> = entities.iter().filter_map(|(id, pose)| {
+        let inverse = invert_affine(pose.matrix())?;
+        let local_origin = inverse.transform_point3(origin);
+        let local_direction = inverse.transform_vector3(dir);
+        let distance = ray_aabb_t(local_origin, local_direction, Vec3::splat(-0.5), Vec3::splat(0.5))?;
+        (distance.is_finite() && distance >= 0.0).then_some((distance, *id))
+    }).collect();
+    hits.sort_unstable_by(|(a, a_id),(b, b_id)| a.total_cmp(b).then(a_id.cmp(b_id)));
+    let next = selected.and_then(|id| hits.iter().position(|(_, hit)| *hit == id))
+        .map_or(0, |i| (i + 1) % hits.len());
+    hits.get(next).map(|(_,id)| *id)
+}
+
 /// Result of mapping a click in the full quad texture to a camera ray.
 #[derive(Clone, Copy, Debug)]
 pub struct QuadPickRay {

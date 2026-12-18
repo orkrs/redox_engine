@@ -883,7 +883,8 @@ impl EditorApp {
     fn pick_on_click(&mut self, entities: &[(u32, Transform)]) {
         let is_click = self.egui_ctx.input(|i| i.pointer.primary_clicked());
         let hover_pos = self.egui_ctx.input(|i| i.pointer.hover_pos());
-        let alt = self.egui_ctx.input(|i| i.modifiers.alt);
+        let modifiers = self.egui_ctx.input(|i| i.modifiers);
+        let alt = modifiers.alt;
         if is_click
             && !alt
             && self.gizmo.lock().handle.is_none()
@@ -914,6 +915,7 @@ impl EditorApp {
                         vp.size,
                     )
                 };
+                let selected = self.core.selection.lock().primary.map(|entity| entity.id());
                 if brush_on {
                     // Hit y=0 plane
                     if dir.y.abs() > 1e-4 {
@@ -970,7 +972,10 @@ impl EditorApp {
                             self.core.undo.lock().commit();
                         }
                     }
-                } else if let Some(id) = pick_unit_cubes(entities, origin, dir) {
+                } else if let Some(id) = viewport_click_hit(
+                    entities, origin, dir, modifiers,
+                    selected,
+                ) {
                     if let Some(entity) = resolve_entity(&self.core.world.lock(), id) {
                         self.core.selection.lock().set_primary(Some(entity));
                         self.ui_ctx.log(format!(
@@ -1339,4 +1344,69 @@ mod playing_catalog_tests {
         assert_eq!(std::fs::read(&b_binary).unwrap(),repaired_bin);
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+fn viewport_click_hit(
+    entities: &[(u32, Transform)], origin: Vec3, direction: Vec3,
+    modifiers: egui::Modifiers, selected: Option<u32>,
+) -> Option<u32> {
+    if modifiers.ctrl && !modifiers.shift && !modifiers.alt {
+        redox_editor_viewport::cycle_unit_cubes(entities, origin, direction, selected)
+    } else {
+        pick_unit_cubes(entities, origin, direction)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alt_free_control_click_cycles_saved_overlapping_cube_actors() {
+    use redox_editor_core::{EditorContext,GuidResolver};
+    use redox_editor_scene::SceneDocument;
+    use redox_scene::EntityGuid;
+    let file=std::env::temp_dir().join(format!("redox-depth-cycle-{}.scene.ron",EntityGuid::new_random()));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+    let _cleanup=Cleanup(file.clone());
+    let mut registry=redox_reflect::TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let core=EditorContext::new(registry);
+    {
+        let mut w=core.world.lock();
+        for (id,x,z) in [(202,0.,0.),(201,0.,2.),(203,3.,1.)] {
+            let e=w.spawn();
+            w.add_component(e,EntityGuid(id));
+            w.add_component(e,Transform {translation:Vec3::new(x,0.,z),..Default::default()});
+        }
+        SceneDocument::new("Overlapping boxes").save_as(&file,&core.registry.lock(),&mut w).unwrap();
+        let mut reopened=redox_ecs::World::new();
+        SceneDocument::open(&file,&core.registry.lock(),&mut reopened).unwrap();
+        *w=reopened;
+    }
+    let saved=std::fs::read(&file).unwrap();
+    let w=core.world.lock();
+    let actor=|guid|GuidResolver::resolve(&w,EntityGuid(guid)).unwrap();
+    let near=actor(201).id();
+    let far=actor(202).id();
+    let decoy=actor(203).id();
+    let mut entities:Vec<_> = [202,203,201].map(|guid|{
+        let e=actor(guid);
+        (e.id(),*w.get_component::<Transform>(e).unwrap())
+    }).into();
+    let control=egui::Modifiers{ctrl:true,..Default::default()};
+    let normal=egui::Modifiers::NONE;
+    let hit=|objects:&[(u32,Transform)],mods,prev|viewport_click_hit(
+        objects,Vec3::new(0.,0.,5.),Vec3::NEG_Z,mods,prev);
+    assert_eq!(hit(&entities,normal,Some(far)),Some(near));
+    assert_eq!(hit(&entities,control,Some(decoy)),Some(near));
+    assert_eq!(hit(&entities,control,Some(u32::MAX)),Some(near));
+    assert_eq!(hit(&entities,control,Some(near)),Some(far));
+    assert_eq!(hit(&entities,control,Some(far)),Some(near));
+    assert_eq!(viewport_click_hit(&entities,Vec3::new(8.,0.,5.),Vec3::NEG_Z,control,Some(near)),None);
+    entities[0].1.translation.z=2.;
+    entities.reverse();
+    assert_eq!(hit(&entities,control,None),Some(near.min(far)));
+    drop(w);
+    assert_eq!(core.undo.lock().len(),0);
+    assert_eq!(std::fs::read(&file).unwrap(),saved);
+    eprintln!("DEPTH_CYCLE saved actors GUID 201 → 202 → 201; normal nearest, decoy/stale restart, empty miss, stable ties");
 }

@@ -37,7 +37,7 @@ pub use brush::{BrushSettings, BrushStroke, place_on_surface, scatter_poses, sca
 pub use camera::EditorCamera;
 pub use gizmo::{GizmoAxis, GizmoHandle, GizmoMode, GizmoSpace, GizmoState, GridSettings};
 pub use picker::{
-    EntityPicker, QuadPickRay, pick_entity_in_quad_pane, pick_in_quad_pane, pick_unit_cubes,
+    cycle_unit_cubes, EntityPicker, QuadPickRay, pick_entity_in_quad_pane, pick_in_quad_pane, pick_unit_cubes,
     quad_pane_at_uv, quad_pane_cameras,
 };
 pub use shading::{ShadingAvailability, ViewportShadingPlan, apply_shading_plan};
