@@ -68,6 +68,7 @@ struct PathDialog {
     text: String,
     template: ProjectTemplate,
     error: Option<String>,
+    after_save: Option<PendingAction>,
 }
 
 /// What the user did in a path dialog during one frame.
@@ -288,6 +289,10 @@ impl FileMenu {
             return;
         }
         for request in requests {
+            if self.dialog.as_ref().is_some_and(|dialog| dialog.after_save.is_some()) {
+                ctx.log.warn("answer the open Save As dialog first");
+                break;
+            }
             match request {
                 FileRequest::NewLevel => self.gated(PendingAction::NewLevel, ctx),
                 FileRequest::OpenLevel => self.gated(PendingAction::OpenLevel, ctx),
@@ -305,7 +310,7 @@ impl FileMenu {
     /// Called when the window asks to close. Returns `true` when the window may close now;
     /// otherwise the unsaved-changes prompt is opened and a later confirmed Quit closes it.
     pub fn request_quit(&mut self, ctx: &EditorContext) -> bool {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.dialog.as_ref().is_some_and(|dialog| dialog.after_save.is_some()) {
             return false;
         }
         if file_state::needs_save_prompt(self.is_dirty(ctx)) {
@@ -380,8 +385,13 @@ impl FileMenu {
             PromptOutcome::Abort => {}
             PromptOutcome::Continue => self.perform(action, ctx),
             PromptOutcome::SaveThenContinue => {
+                let needs_path = self.level.as_ref().is_some_and(|level| level.path().is_none());
                 if self.save_level(ctx, pie) {
                     self.perform(action, ctx);
+                } else if needs_path && let Some(dialog) = &mut self.dialog
+                    && dialog.purpose == PathPurpose::SaveAs
+                {
+                    dialog.after_save = Some(action);
                 }
             }
         }
@@ -599,6 +609,7 @@ impl FileMenu {
             text,
             template: ProjectTemplate::ThreeDStarter,
             error: None,
+            after_save: None,
         });
     }
 
@@ -613,7 +624,13 @@ impl FileMenu {
                 self.report = self.load_level(&path, ctx)?;
                 Ok(())
             }
-            PathPurpose::SaveAs => self.save_level_as(&path, ctx),
+            PathPurpose::SaveAs => {
+                self.save_level_as(&path, ctx)?;
+                if let Some(action) = dialog.after_save {
+                    self.perform(action, ctx);
+                }
+                Ok(())
+            }
             PathPurpose::OpenProject => self.open_project(&path, ctx),
             PathPurpose::NewProject => self.new_project(&path, dialog.template, ctx),
         }

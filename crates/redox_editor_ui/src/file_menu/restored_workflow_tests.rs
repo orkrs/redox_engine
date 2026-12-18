@@ -138,3 +138,59 @@ fn failed_project_switch_preserves_both_projects_until_retry() {
         manifest
     );
 }
+
+#[test]
+fn untitled_save_then_close_waits_for_successful_save_as() {
+    let (scratch, ui, mut files, _project) = fixture();
+    files.new_level(&ui.core);
+    let guid=redox_scene::EntityGuid(811);
+    {
+        let mut world=ui.core.world.lock();
+        let actor=world.spawn();
+        world.add_component(actor,guid);
+        world.add_component(actor,redox_scene::Name("Preserve me".into()));
+    }
+    files.queue.push(FileRequest::CloseLevel);
+    files.handle_requests(&ui.core,&ui.pie.lock());
+    assert_eq!(files.prompt,Some(PendingAction::CloseLevel));
+    files.answer_prompt(PromptAnswer::Save,&ui.core,&ui.pie.lock());
+    files.queue.push(FileRequest::NewLevel);
+    files.handle_requests(&ui.core,&ui.pie.lock());
+    assert_eq!(files.prompt,None,"do not replace the active save continuation");
+    assert!(!files.request_quit(&ui.core));
+    let mut dialog=files.dialog.take().expect("Save As is required");
+    assert_eq!(dialog.purpose,PathPurpose::SaveAs);
+    dialog.text=scratch.0.display().to_string(); // Writing a scene over a directory fails.
+    assert!(files.confirm_dialog(&dialog,&ui.core).is_err());
+    assert!(files.level.is_some());
+    assert_eq!(ui.core.world.lock().all_entities().count(),1);
+    let destination=scratch.0.join("preserved.scene.ron");
+    dialog.text=destination.display().to_string();
+    files.confirm_dialog(&dialog,&ui.core).unwrap();
+    assert!(files.level.is_none(),"original Close request continues only after Save As");
+    assert_eq!(ui.core.world.lock().all_entities().count(),0);
+    files.load_level(&destination,&ui.core).unwrap();
+    let world=ui.core.world.lock();
+    let actor=redox_editor_core::GuidResolver::resolve(&world,guid).unwrap();
+    assert_eq!(world.get_component::<redox_scene::Name>(actor).unwrap().0,"Preserve me");
+}
+
+#[test]
+fn cancelling_save_as_does_not_leak_the_deferred_close() {
+    let (scratch,ui,mut files,_project)=fixture();
+    files.new_level(&ui.core);
+    {
+        let mut world=ui.core.world.lock();
+        let actor=world.spawn();
+        world.add_component(actor,redox_scene::Name("Keep draft".into()));
+    }
+    files.gated(PendingAction::CloseLevel,&ui.core);
+    files.answer_prompt(PromptAnswer::Save,&ui.core,&ui.pie.lock());
+    // The dialog owns the deferred operation; cancellation drops the dialog.
+    drop(files.dialog.take().expect("pending Save As"));
+    files.open_path_dialog_with(PathPurpose::SaveAs,scratch.0.join("draft.scene.ron").display().to_string());
+    let ordinary=files.dialog.take().unwrap();
+    files.confirm_dialog(&ordinary,&ui.core).unwrap();
+    assert!(files.level.is_some());
+    assert_eq!(ui.core.world.lock().all_entities().count(),1);
+}
