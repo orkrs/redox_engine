@@ -30,6 +30,7 @@ redox_editor_plugins = { path = "../redox_editor_plugins", version = "0.2.0+wgpu
 redox_core = { path = "../redox_core", version = "0.2.0+wgpu", features = ["alloc-count"] }
 redox_ecs = { path = "../redox_ecs", version = "0.2.0+wgpu" }
 redox_reflect = { path = "../redox_reflect", version = "0.2.0+wgpu" }
+redox_matgraph = { path = "../redox_matgraph", version = "0.2.0+wgpu" }
 redox_math = { path = "../redox_math", version = "0.2.0+wgpu" }
 redox_scene = { path = "../redox_scene", version = "0.2.0+wgpu" }
 redox_render = { path = "../redox_render", version = "0.2.0+wgpu" }
@@ -57,6 +58,5 @@ bytemuck = { workspace = true }
 [dev-dependencies]
 # Scenario tests (EDT-A7). Other editor crates are already normal dependencies above.
 redox_editor_assets = { path = "../redox_editor_assets", version = "0.2.0+wgpu" }
-redox_matgraph = { path = "../redox_matgraph", version = "0.2.0+wgpu" }
 image = { workspace = true }
 serde_json = "1"
