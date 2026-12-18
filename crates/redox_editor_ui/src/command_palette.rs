@@ -14,6 +14,7 @@ pub struct CommandPalette {
     pub query: String,
     /// All available commands.
     pub commands: Vec<Command>,
+    keyboard_row: usize,
 }
 
 impl Default for CommandPalette {
@@ -132,6 +133,7 @@ impl Default for CommandPalette {
             open: false,
             query: String::new(),
             commands,
+            keyboard_row: 0,
         }
     }
 }
@@ -159,6 +161,7 @@ impl CommandPalette {
         self.open = !self.open;
         if self.open {
             self.query.clear();
+            self.keyboard_row = 0;
         }
     }
 
@@ -175,13 +178,16 @@ impl CommandPalette {
             .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
             .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label("Ctrl+P · @entity  #asset  >command");
+                ui.label("Ctrl+P · ↑/↓ to select · Enter to run · Esc to close");
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
                         .desired_width(f32::INFINITY)
                         .hint_text("> Bake Meshlets"),
                 );
                 resp.request_focus();
+                if resp.changed() {
+                    self.keyboard_row = 0;
+                }
 
                 let q = self.query.to_lowercase();
                 let filtered: Vec<_> = self
@@ -192,25 +198,39 @@ impl CommandPalette {
                     })
                     .collect();
 
+                let (up, down, enter, escape) = ui.input(|input| (
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                    input.key_pressed(egui::Key::Enter),
+                    input.key_pressed(egui::Key::Escape),
+                ));
+                let last = filtered.len().saturating_sub(1);
+                self.keyboard_row = self.keyboard_row.min(last);
+                if up {
+                    self.keyboard_row = self.keyboard_row.saturating_sub(1);
+                } else if down {
+                    self.keyboard_row = (self.keyboard_row + 1).min(last);
+                }
                 egui::ScrollArea::vertical()
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        for cmd in filtered {
-                            if ui.selectable_label(false, &cmd.label).clicked() {
+                        for (row, cmd) in filtered.iter().enumerate() {
+                            let selected = row == self.keyboard_row;
+                            let response = ui.selectable_label(selected, &cmd.label);
+                            if selected && (up || down) {
+                                response.scroll_to_me(None);
+                            }
+                            if response.clicked() {
                                 result = Some(cmd.id.clone());
                                 close = true;
                             }
                         }
                     });
 
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if escape {
+                    result = None;
                     close = true;
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && let Some(cmd) = self.commands.iter().find(|c| {
-                        q.is_empty() || c.label.to_lowercase().contains(&q) || c.id.contains(&q)
-                    })
-                {
+                } else if enter && result.is_none() && let Some(cmd) = filtered.get(self.keyboard_row) {
                     result = Some(cmd.id.clone());
                     close = true;
                 }
@@ -220,4 +240,33 @@ impl CommandPalette {
         }
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_palette_confirms_highlighted_row_and_cancel_wins() {
+    use egui::{Context, Event, Key, Modifiers, RawInput};
+    let mut palette = CommandPalette::default();
+    let ctx = Context::default();
+    let frame = |palette: &mut CommandPalette, events| {
+        let mut result = None;
+        let mut output = ctx.run_ui(RawInput {events, focused:true, ..Default::default()}, |ui| {
+            result = palette.show(ui.ctx());
+        });
+        output.textures_delta.clear();
+        result
+    };
+    let key = |key| Event::Key {
+        key, physical_key:Some(key), pressed:true, repeat:false, modifiers:Modifiers::NONE,
+    };
+    palette.toggle();
+    assert_eq!(frame(&mut palette, vec![]),None);
+    assert_eq!(frame(&mut palette,vec![Event::Text("bake".into())]),None);
+    assert_eq!(frame(&mut palette,vec![key(Key::ArrowDown)]),None);
+    assert_eq!(frame(&mut palette,vec![key(Key::Enter)]).as_deref(),Some("bake_report"));
+    assert!(!palette.open);
+    palette.toggle();
+    assert_eq!(frame(&mut palette,vec![]),None);
+    assert_eq!(frame(&mut palette,vec![key(Key::Enter),key(Key::Escape)]),None);
+    assert!(!palette.open);
 }
