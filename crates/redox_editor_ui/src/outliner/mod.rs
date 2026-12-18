@@ -19,6 +19,8 @@ pub use scene::{OutlinerDragPayload,duplicate_outliner_button};
 pub(crate) enum SceneCommand {
     Duplicate(EntityGuid),
     Delete(EntityGuid),
+    Visibility(EntityGuid, bool),
+    Lock(EntityGuid, bool),
 }
 
 impl SceneCommand {
@@ -26,6 +28,29 @@ impl SceneCommand {
         let (guid, command) = match self {
             Self::Duplicate(guid) => (guid, "duplicate"),
             Self::Delete(guid) => (guid, "delete"),
+            Self::Visibility(guid, visible) => {
+                let mut world = core.world.lock();
+                let registry = core.registry.lock();
+                let mut undo = core.undo.lock();
+                let label = if visible { "Show" } else { "Hide" };
+                if let Err(error) = redox_editor_scene::outliner_ops::apply_visibility(
+                    &mut world, &registry, &mut undo, guid, visible, label,
+                ) {
+                    core.log.warn(format!("{label} failed: {error}"));
+                }
+                return;
+            }
+            Self::Lock(guid, locked) => {
+                let mut world = core.world.lock();
+                let registry = core.registry.lock();
+                let mut undo = core.undo.lock();
+                if let Err(error) = redox_editor_scene::outliner_ops::apply_lock(
+                    &mut world, &registry, &mut undo, guid, locked,
+                ) {
+                    core.log.warn(format!("Lock state change failed: {error}"));
+                }
+                return;
+            }
         };
         let target = redox_editor_core::GuidResolver::resolve(&core.world.lock(), guid);
         if let Some(target) = target {

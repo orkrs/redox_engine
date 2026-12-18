@@ -12,7 +12,7 @@ use redox_editor_scene::outliner_model::{
     invert_selection, select_children, select_range, visible_row_range,
 };
 use redox_editor_scene::outliner_ops::{
-    apply_lock, apply_visibility, isolate, reparent as reparent_undo,
+    isolate, reparent as reparent_undo,
 };
 use redox_reflect::TypeRegistry;
 use redox_scene::EntityGuid;
@@ -240,31 +240,19 @@ fn scene_context_menu(
         ui.close();
     }
     if ui.button("Hide").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let _ = apply_visibility(&mut world, &registry, &mut undo, guid, false, "Hide");
+        commands.push(super::SceneCommand::Visibility(guid, false));
         ui.close();
     }
     if ui.button("Show").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let _ = apply_visibility(&mut world, &registry, &mut undo, guid, true, "Show");
+        commands.push(super::SceneCommand::Visibility(guid, true));
         ui.close();
     }
     if ui.button("Lock").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let _ = apply_lock(&mut world, &registry, &mut undo, guid, true);
+        commands.push(super::SceneCommand::Lock(guid, true));
         ui.close();
     }
     if ui.button("Unlock").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let _ = apply_lock(&mut world, &registry, &mut undo, guid, false);
+        commands.push(super::SceneCommand::Lock(guid, false));
         ui.close();
     }
     if ui.button("Focus").clicked() {

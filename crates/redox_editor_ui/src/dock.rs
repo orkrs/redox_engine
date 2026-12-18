@@ -867,4 +867,75 @@ mod outliner_context_tests {
         assert!(core.undo.lock().undo(&mut world,&core.registry.lock()));
         assert!(redox_editor_core::GuidResolver::resolve(&world, original_guid).is_some());
     }
+
+    #[test]
+    fn actual_outliner_dock_dispatches_hide_show_lock_unlock_and_undo() {
+        use redox_editor_scene::outliner_ops::{is_hidden, is_locked};
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let core = redox_editor_core::EditorContext::new(registry);
+        let selected = {
+            let mut world = core.world.lock();
+            let entity = world.spawn();
+            world.add_component(entity, EntityGuid(720));
+            world.add_component(entity, Name("Panel Actor".into()));
+            entity
+        };
+        let ui_ctx = EditorUiCtx::new(
+            core.clone(), Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                events, ..Default::default()
+            }, |ui| {
+                let mut dock = TabViewerImpl {
+                    ui_ctx: &ui_ctx, viewport_tex_id: None, viewport_rect: None, assets: None,
+                };
+                dock.ui(ui, &mut Tab::Outliner);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |button, pos| {
+            for pressed in [true, false] {
+                frame(vec![Event::PointerMoved(pos),Event::PointerButton {
+                    pos, button, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let choose = |row, action| {
+            let out = frame(vec![]);
+            let pos = out.shapes.iter().find_map(|s| text_position(&s.shape, row)).unwrap();
+            click(PointerButton::Secondary, pos);
+            let out = frame(vec![]);
+            let pos = out.shapes.iter().find_map(|s| text_position(&s.shape, action)).unwrap();
+            eprintln!("OUTLINER_CONTEXT_{action}_CLICK_ENTER");
+            click(PointerButton::Primary, pos);
+            eprintln!("OUTLINER_CONTEXT_{action}_CLICK_RETURN");
+        };
+        frame(vec![]);
+        choose("Panel Actor", "Hide");
+        assert!(is_hidden(&core.world.lock(), selected));
+        assert_eq!(core.undo.lock().len(),1);
+        choose("Panel Actor (hidden)", "Show");
+        assert!(!is_hidden(&core.world.lock(), selected));
+        choose("Panel Actor", "Lock");
+        assert!(is_locked(&core.world.lock(), selected));
+        choose("Panel Actor 🔒", "Unlock");
+        assert!(!is_locked(&core.world.lock(), selected));
+        let mut world = core.world.lock();
+        let mut undo = core.undo.lock();
+        let registry = core.registry.lock();
+        assert_eq!(undo.len(),4);
+        assert!(undo.undo(&mut world,&registry));
+        assert!(is_locked(&world,selected));
+        assert!(undo.undo(&mut world,&registry));
+        assert!(!is_locked(&world,selected));
+        assert!(undo.undo(&mut world,&registry));
+        assert!(is_hidden(&world,selected));
+        assert!(undo.undo(&mut world,&registry));
+        assert!(!is_hidden(&world,selected));
+    }
 }
