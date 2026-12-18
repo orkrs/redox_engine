@@ -32,6 +32,11 @@ pub fn advance_previews(world: &mut World, delta: f32) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SkinScrubSession {
+    audition_only: bool,
+}
+
 /// Responses to the real Inspector controls, useful for input integration tests.
 pub struct PreviewWidgets {
     pub transport: egui::Response,
@@ -39,6 +44,12 @@ pub struct PreviewWidgets {
     pub timeline: egui::Response,
     pub clips: egui::Response,
     pub clip_rows: Vec<(String, egui::Rect)>,
+    /// Changes whether scrubbing writes scene history.
+    pub audition_only: egui::Response,
+    /// Explicitly makes the auditioned time the startup pose.
+    pub commit_pose: Option<egui::Response>,
+    /// Restores the saved time without an edit.
+    pub reset_pose: Option<egui::Response>,
 }
 
 fn author_pose(
@@ -110,6 +121,12 @@ fn show_entity(
         ui.weak("Saved clip is no longer in the source. Showing the bind pose; choose a current clip to update this scene.");
     }
     let duration = catalog.duration(&saved.clip);
+    let mut session=world.get_component::<SkinScrubSession>(entity).copied().unwrap_or_default();
+    let audition_only=ui.checkbox(&mut session.audition_only,"Scrub without saving");
+    if audition_only.changed() && !session.audition_only {
+        transport.playing=false;
+        transport.time=saved.time.clamp(0.,duration.max(0.));
+    }
     let (play, looping) = ui.horizontal(|ui| {
         let play = ui.add_enabled(
             duration > 0.0, egui::Button::new(if transport.playing { "Pause" } else { "Play" }),
@@ -131,8 +148,22 @@ fn show_entity(
         transport.playing = false;
         transport.time = edit;
     }
-    if timeline.drag_stopped() || (timeline.changed() && !timeline.is_pointer_button_down_on()) {
-        let next = SceneAnimationPreview { clip: saved.clip.clone(), time: edit };
+    let released=timeline.drag_stopped() || (timeline.changed() && !timeline.is_pointer_button_down_on());
+    let (commit_pose,reset_pose)=if session.audition_only {
+        let (commit,reset)=ui.horizontal(|ui|{
+            let commit=ui.add_enabled(duration.is_finite() && duration>0. && transport.time!=saved.time && !transport.playing,
+                egui::Button::new("Save preview pose"));
+            let reset=ui.button("Return to saved pose");
+            (commit,reset)
+        }).inner;
+        if reset.clicked() {
+            transport.playing=false;
+            transport.time=saved.time.clamp(0.,duration.max(0.));
+        }
+        (Some(commit),Some(reset))
+    } else {(None,None)};
+    if (!session.audition_only && released) || commit_pose.as_ref().is_some_and(egui::Response::clicked) {
+        let next = SceneAnimationPreview { clip: saved.clip.clone(), time: transport.time };
         author_pose(world, entity, undo, saved, next.clone(), "Set preview pose");
         transport.synchronize(&next);
     }
@@ -140,9 +171,11 @@ fn show_entity(
         ui.ctx().request_repaint();
     }
     ui.small(format!("{:.3} / {:.3} s", transport.time, duration));
-    ui.weak("Play and Loop are temporary. Scrubbing pauses and saves the pose on release.");
+    ui.weak(if session.audition_only {"Scrubbing is temporary until Save preview pose."}
+        else {"Play and Loop are temporary. Scrubbing pauses and saves the pose on release."});
     world.add_component(entity, transport);
-    Some(PreviewWidgets { transport: play, looping, timeline, clips, clip_rows })
+    world.add_component(entity, session);
+    Some(PreviewWidgets { transport: play, looping, timeline, clips, clip_rows, audition_only, commit_pose, reset_pose })
 }
 
 #[cfg(test)]
@@ -193,4 +226,65 @@ mod tests {
         assert_eq!(world.get_component::<SceneAnimationPreview>(unselected).unwrap().time, 0.0);
         assert_eq!(undo.entries().len(), 1);
     }
+}
+
+#[test]
+fn imported_scrub_audition_does_not_author_until_explicit_save() {
+    use egui::{Context,Event,Modifiers,PointerButton,Pos2,RawInput,Rect};
+    let mut world=World::new();
+    let actor=world.spawn();
+    let peer=world.spawn();
+    for entity in [actor,peer] {
+        world.add_component(entity,SkinPreviewClips(vec![("Lift".into(),1.)]));
+        world.add_component(entity,SceneAnimationPreview{clip:"Lift".into(),time:0.});
+    }
+    let ctx=Context::default();
+    let mut undo=UndoStack::default();
+    let mut registry=redox_reflect::TypeRegistry::new();
+    registry.register::<SceneAnimationPreview>();
+    let frame=|world:&mut World,undo:&mut UndoStack,events| {
+        let mut controls=[Rect::ZERO;4];
+        let mut output=ctx.run_ui(RawInput{events,focused:true,screen_rect:Some(
+            Rect::from_min_size(Pos2::ZERO,egui::vec2(900.,620.))),..Default::default()},|ui|{
+            let shown=show(ui,world,actor,undo).unwrap();
+            controls=[shown.audition_only.rect,shown.timeline.rect,
+                shown.commit_pose.map_or(Rect::ZERO,|r|r.rect),
+                shown.reset_pose.map_or(Rect::ZERO,|r|r.rect)];
+        });
+        output.textures_delta.clear();
+        controls
+    };
+    let click=|world:&mut World,undo:&mut UndoStack,pos|{
+        for pressed in [true,false] {frame(world,undo,vec![Event::PointerMoved(pos),Event::PointerButton{
+            pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE,
+        }]);}
+    };
+    let state=|w:&World|{
+        let saved=w.get_component::<SceneAnimationPreview>(actor).unwrap();
+        (saved.time,w.get_component::<SkinPreviewTransport>(actor).unwrap().sampled_time(saved))
+    };
+    frame(&mut world,&mut undo,vec![]);
+    let controls=frame(&mut world,&mut undo,vec![]);
+    click(&mut world,&mut undo,controls[0].center());
+    let controls=frame(&mut world,&mut undo,vec![]);
+    let time=egui::pos2(controls[1].left()+70.,controls[1].center().y);
+    click(&mut world,&mut undo,time);
+    let (saved,sampled)=state(&world);
+    assert_eq!(saved,0.);
+    assert!(sampled>0.25 && sampled<=1.);
+    assert!(!undo.is_dirty() && undo.is_empty());
+    assert_eq!(world.get_component::<SceneAnimationPreview>(peer).unwrap().time,0.);
+    let controls=frame(&mut world,&mut undo,vec![]);
+    click(&mut world,&mut undo,controls[3].center());
+    assert_eq!(state(&world),(0.,0.));
+    assert!(undo.is_empty());
+    click(&mut world,&mut undo,time);
+    let controls=frame(&mut world,&mut undo,vec![]);
+    click(&mut world,&mut undo,controls[2].center());
+    assert_eq!(state(&world),(sampled,sampled));
+    assert_eq!(undo.len(),1);
+    assert!(undo.undo(&mut world,&registry));
+    assert_eq!(state(&world),(0.,0.));
+    assert_eq!(world.get_component::<SceneAnimationPreview>(peer).unwrap().time,0.);
+    eprintln!("IMPORT_AUDITION saved 0; temporary preview {sampled:.3}; reset 0; explicit commit one undo");
 }
