@@ -89,6 +89,7 @@ fn show_entity(
     ui: &mut egui::Ui, world: &mut World, entity: Entity, undo: &mut UndoStack,
 ) -> Option<PreviewWidgets> {
     let catalog = world.get_component::<SkinPreviewClips>(entity)?.clone();
+    let editable = world.get_component::<redox_editor_core::markers::Locked>(entity).is_none();
     let mut saved = world.get_component::<SceneAnimationPreview>(entity)?.clone();
     let mut transport = world.get_component::<SkinPreviewTransport>(entity)
         .cloned().unwrap_or_else(|| SkinPreviewTransport::new(&saved));
@@ -98,7 +99,8 @@ fn show_entity(
     ui.strong("Imported animation preview");
     let mut selected = None;
     let mut clip_rows = Vec::new();
-    let clips = egui::ComboBox::from_id_salt(("imported_clip", entity.id()))
+    let clips = ui.add_enabled_ui(editable, |ui| {
+        egui::ComboBox::from_id_salt(("imported_clip", entity.id()))
         .selected_text(&saved.clip)
         .show_ui(ui, |ui| {
             for (name, _) in &catalog.0 {
@@ -108,8 +110,9 @@ fn show_entity(
                     selected = Some(name.clone());
                 }
             }
-        }).response;
-    if let Some(clip) = selected {
+        }).response
+    }).inner;
+    if editable && let Some(clip) = selected {
         let next = SceneAnimationPreview { clip, time: 0.0 };
         author_pose(world, entity, undo, saved, next.clone(), "Choose preview clip");
         saved = next;
@@ -122,8 +125,12 @@ fn show_entity(
     }
     let duration = catalog.duration(&saved.clip);
     let mut session=world.get_component::<SkinScrubSession>(entity).copied().unwrap_or_default();
-    let audition_only=ui.checkbox(&mut session.audition_only,"Scrub without saving");
-    if audition_only.changed() && !session.audition_only {
+    let mut audition = !editable || session.audition_only;
+    let audition_only = ui.add_enabled(editable, egui::Checkbox::new(&mut audition, "Scrub without saving"));
+    if audition_only.changed() {
+        session.audition_only = audition;
+    }
+    if audition_only.changed() && !audition {
         transport.playing=false;
         transport.time=saved.time.clamp(0.,duration.max(0.));
     }
@@ -149,9 +156,9 @@ fn show_entity(
         transport.time = edit;
     }
     let released=timeline.drag_stopped() || (timeline.changed() && !timeline.is_pointer_button_down_on());
-    let (commit_pose,reset_pose)=if session.audition_only {
+    let (commit_pose,reset_pose)=if audition {
         let (commit,reset)=ui.horizontal(|ui|{
-            let commit=ui.add_enabled(duration.is_finite() && duration>0. && transport.time!=saved.time && !transport.playing,
+            let commit=ui.add_enabled(editable && duration.is_finite() && duration>0. && transport.time!=saved.time && !transport.playing,
                 egui::Button::new("Save preview pose"));
             let reset=ui.button("Return to saved pose");
             (commit,reset)
@@ -162,7 +169,7 @@ fn show_entity(
         }
         (Some(commit),Some(reset))
     } else {(None,None)};
-    if (!session.audition_only && released) || commit_pose.as_ref().is_some_and(egui::Response::clicked) {
+    if editable && ((!audition && released) || commit_pose.as_ref().is_some_and(egui::Response::clicked)) {
         let next = SceneAnimationPreview { clip: saved.clip.clone(), time: transport.time };
         author_pose(world, entity, undo, saved, next.clone(), "Set preview pose");
         transport.synchronize(&next);
@@ -171,7 +178,8 @@ fn show_entity(
         ui.ctx().request_repaint();
     }
     ui.small(format!("{:.3} / {:.3} s", transport.time, duration));
-    ui.weak(if session.audition_only {"Scrubbing is temporary until Save preview pose."}
+    ui.weak(if !editable {"Locked actor: scrubbing is temporary; the saved clip and pose cannot be changed here."}
+        else if audition {"Scrubbing is temporary until Save preview pose."}
         else {"Play and Loop are temporary. Scrubbing pauses and saves the pose on release."});
     world.add_component(entity, transport);
     world.add_component(entity, session);
@@ -287,4 +295,58 @@ fn imported_scrub_audition_does_not_author_until_explicit_save() {
     assert_eq!(state(&world),(0.,0.));
     assert_eq!(world.get_component::<SceneAnimationPreview>(peer).unwrap().time,0.);
     eprintln!("IMPORT_AUDITION saved 0; temporary preview {sampled:.3}; reset 0; explicit commit one undo");
+}
+
+#[test]
+fn locked_skin_preview_remains_scrubbable_without_authoring() {
+    use egui::{Context,Event,Modifiers,PointerButton,Pos2,RawInput,Rect};
+    use redox_editor_core::markers::Locked;
+    let mut world = World::new();
+    let actor = world.spawn();
+    world.add_component(actor, Locked);
+    world.add_component(actor, SkinPreviewClips(vec![("Lift".into(), 1.), ("Other".into(), 1.)]));
+    world.add_component(actor, SceneAnimationPreview { clip: "Lift".into(), time: 0. });
+    let ctx = Context::default();
+    let mut undo = UndoStack::default();
+    let frame = |world: &mut World, undo: &mut UndoStack, events| {
+        let mut controls = None;
+        let mut output = ctx.run_ui(RawInput { events, focused: true, screen_rect: Some(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(900.,620.))), ..Default::default()
+        }, |ui| { controls = show(ui,world,actor,undo); });
+        output.textures_delta.clear();
+        controls.unwrap()
+    };
+    let click = |world: &mut World, undo: &mut UndoStack, pos| {
+        for pressed in [true, false] {
+            frame(world, undo, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            }]);
+        }
+    };
+    let _ = frame(&mut world, &mut undo, vec![]);
+    let rect = frame(&mut world, &mut undo, vec![]).timeline.rect;
+    click(&mut world, &mut undo, egui::pos2(rect.left() + 70., rect.center().y));
+    let state = |world: &World| {
+        let authored = world.get_component::<SceneAnimationPreview>(actor).unwrap();
+        let cursor = world.get_component::<SkinPreviewTransport>(actor).unwrap();
+        (authored.time, cursor.sampled_time(authored))
+    };
+    assert_eq!(state(&world).0, 0., "locked preview scrub must not write an authored time");
+    assert!(state(&world).1 > 0.25);
+    assert!(!undo.is_dirty() && undo.is_empty());
+    let controls = frame(&mut world, &mut undo, vec![]);
+    assert!(!controls.clips.enabled());
+    assert!(!controls.audition_only.enabled());
+    assert!(!controls.commit_pose.unwrap().enabled());
+    click(&mut world, &mut undo, controls.reset_pose.unwrap().rect.center());
+    assert_eq!(state(&world), (0.,0.));
+
+    world.remove_component::<Locked>(actor);
+    let controls = frame(&mut world, &mut undo, vec![]);
+    assert!(controls.clips.enabled());
+    assert!(controls.commit_pose.is_none(), "prior legacy scrub preference is restored");
+    let rect = controls.timeline.rect;
+    click(&mut world, &mut undo, egui::pos2(rect.left() + 70., rect.center().y));
+    assert!(state(&world).0 > 0.25);
+    assert_eq!(undo.len(), 1);
 }
