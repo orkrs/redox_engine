@@ -381,7 +381,7 @@ impl AssetBrowserPanel {
                     if response.clicked() {
                         clicked = Some(entry.guid);
                     }
-                    if response.double_clicked() && entry.kind == AssetKind::Material {
+                    if response.double_clicked() && actions_for(entry).contains(&AssetAction::Open) {
                         dbl_open = Some(entry.clone());
                     }
                     if let Some(status) = &entry.status {
@@ -533,6 +533,11 @@ impl AssetBrowserPanel {
             entry.guid,
             status_text(entry.status.as_ref())
         ));
+        if matches!(entry.status, Some(AssetStatus::Missing)) {
+            ui.weak("Source file is missing. Restore it to re-enable asset actions.");
+            return None;
+        }
+        let actions = actions_for(&entry);
         let abs = root.join(&entry.path);
         if cfg!(target_os = "linux")
             && entry.path.to_ascii_lowercase().ends_with(".gltf")
@@ -544,7 +549,7 @@ impl AssetBrowserPanel {
             });
         }
         if entry.kind == AssetKind::Mesh {
-            if ui.button("Spawn selected").clicked() {
+            if actions.contains(&AssetAction::Spawn) && ui.button("Spawn selected").clicked() {
                 spawn = Some(AssetSpawnRequest::new(abs.clone()));
             }
             self.ensure_gltf_meta(&abs);
@@ -565,7 +570,7 @@ impl AssetBrowserPanel {
             }
         }
         if entry.kind == AssetKind::Material {
-            if ui.button("Open in Material Editor").clicked() {
+            if actions.contains(&AssetAction::Open) && ui.button("Open in Material Editor").clicked() {
                 self.material_opens.push(MaterialOpenRequest {
                     path: abs.clone(),
                     guid: Some(entry.guid),
@@ -985,5 +990,57 @@ mod namesake_rows {
         assert_eq!(chosen.guid, original.iter().find(|(p,_)|p=="second/Shared.gltf").unwrap().1);
         assert_eq!(spawn.unwrap().path, root.join("second/Shared.gltf"));
         assert_eq!(registry.iter().map(|(p,g)| (p.to_owned(), g)).collect::<Vec<_>>(),original);
+    }
+
+    #[test]
+    fn missing_selected_namesake_does_not_offer_spawn_and_recovers_by_guid() {
+        let root = std::env::temp_dir().join(format!(
+            "redox-browser-missing-{}", redox_scene::EntityGuid::new_random()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../redox_asset/tests/data/gltf_node_instances.gltf");
+        for dir in ["first", "second"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::copy(&src, root.join(dir).join("Shared.gltf")).unwrap();
+        }
+        let (mut registry, _) = AssetRegistry::scan(&root).unwrap();
+        let selected = registry.iter().find(|(p,_)| *p == "second/Shared.gltf").unwrap().1;
+        let mut panel = AssetBrowserPanel::default();
+        panel.refresh(&registry);
+        panel.model.select(Some(selected));
+        let ctx = egui::Context::default();
+        let render = |panel: &mut AssetBrowserPanel| {
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                ..Default::default()
+            }, |ui| { assert!(panel.show(ui).is_none()); });
+            output.textures_delta.clear();
+            output
+        };
+        let has = |frame: &egui::FullOutput, text| frame.shapes.iter()
+            .any(|shape| text_position(&shape.shape, text).is_some());
+        let _ = render(&mut panel);
+        assert!(has(&render(&mut panel), "Spawn selected"));
+
+        let deleted = root.join("second/Shared.gltf");
+        std::fs::remove_file(&deleted).unwrap();
+        registry.apply_event(&redox_asset::AssetEvent::Removed(deleted.clone()));
+        panel.refresh(&registry);
+        let frame = render(&mut panel);
+        assert!(!has(&frame, "Spawn selected"), "missing selection must not offer Spawn");
+        assert!(has(&frame, "first/Shared.gltf"), "unrelated namesake remains available");
+        let entry = panel.model.selected().unwrap();
+        assert_eq!(entry.guid, selected);
+        assert!(matches!(entry.status, Some(AssetStatus::Missing)));
+        assert!(panel.take_requests().is_empty());
+
+        std::fs::copy(src, &deleted).unwrap();
+        registry.apply_event(&redox_asset::AssetEvent::Created(deleted));
+        panel.refresh(&registry);
+        assert_eq!(panel.model.selected().unwrap().guid, selected);
+        assert!(has(&render(&mut panel), "Spawn selected"));
     }
 }
