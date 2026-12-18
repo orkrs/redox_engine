@@ -11,7 +11,7 @@ use redox_editor_core::EditorContext;
 use redox_editor_core::UndoStack;
 use redox_editor_core::autosave::AutosaveSource;
 use redox_editor_core::file_commands::{FileRequest, FileRequestQueue};
-use redox_editor_core::file_state::{self, PendingAction, PromptAnswer, PromptOutcome, SaveTarget};
+use redox_editor_core::file_state::{self, PromptAnswer, PromptOutcome, SaveTarget};
 use redox_editor_core::project::{ProjectContext, ProjectOpenOptions, RECENT_FILE, RecentProjects};
 use redox_editor_core::project_template::ProjectTemplate;
 use redox_editor_debugger::PieSession;
@@ -41,6 +41,32 @@ pub fn open_project_level(
 
 /// Window title when no level is open.
 const EDITOR_TITLE: &str = "RedOx Studio — Editor";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingAction {
+    NewLevel,
+    OpenLevel,
+    OpenIndexedLevel { root: PathBuf, relative: PathBuf },
+    CloseLevel,
+    OpenProject,
+    NewProject,
+    Quit,
+}
+
+fn indexed_level_path(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if !relative.components().all(|part| matches!(part, Component::Normal(_)))
+        || !relative.to_str().is_some_and(|s| s.ends_with(".scene.ron"))
+    {
+        return Err("invalid indexed scene path".to_owned());
+    }
+    let root = root.canonicalize().map_err(|err| err.to_string())?;
+    let path = root.join(relative).canonicalize().map_err(|err| err.to_string())?;
+    if !path.starts_with(&root) || !path.is_file() {
+        return Err("indexed scene is outside the assets root or is not a file".to_owned());
+    }
+    Ok(path)
+}
 
 /// What a path dialog is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +380,33 @@ impl FileMenu {
         self.show_report(egui_ctx);
     }
 
+    /// Opens a saved scene reported by the active asset index through the
+    /// same unsaved-changes and Play guards as the File menu.
+    pub fn request_indexed_scene(
+        &mut self, root: &Path, relative: &Path, ctx: &EditorContext, pie: &PieSession,
+    ) {
+        if pie.blocks_persistent_save() || self.dialog.is_some() || self.prompt.is_some() {
+            ctx.log.warn("stop Play or finish the open file dialog before opening an indexed scene");
+            return;
+        }
+        let target = match indexed_level_path(root, relative) {
+            Ok(path) => path,
+            Err(error) => {
+                ctx.log.warn(format!("Cannot open indexed scene {}: {error}", relative.display()));
+                return;
+            }
+        };
+        if self.level.as_ref().and_then(Level::path).and_then(|path| path.canonicalize().ok())
+            .is_some_and(|open| open == target)
+        {
+            ctx.log.info(format!("Scene {} is already open", relative.display()));
+            return;
+        }
+        self.gated(PendingAction::OpenIndexedLevel {
+            root: root.to_owned(), relative: relative.to_owned(),
+        }, ctx);
+    }
+
     fn gated(&mut self, action: PendingAction, ctx: &EditorContext) {
         if self.prompt.is_some() {
             ctx.log.warn("answer the open prompt first");
@@ -370,6 +423,12 @@ impl FileMenu {
         match action {
             PendingAction::NewLevel => self.new_level(ctx),
             PendingAction::OpenLevel => self.open_path_dialog(PathPurpose::OpenLevel),
+            PendingAction::OpenIndexedLevel { root, relative } => {
+                match indexed_level_path(&root, &relative).and_then(|path| self.load_level(&path, ctx)) {
+                    Ok(report) => self.report = report,
+                    Err(error) => ctx.log.warn(format!("Cannot open indexed scene {}: {error}", relative.display())),
+                }
+            }
             PendingAction::CloseLevel => self.close_level(ctx),
             PendingAction::OpenProject => self.open_path_dialog(PathPurpose::OpenProject),
             PendingAction::NewProject => self.open_path_dialog(PathPurpose::NewProject),
@@ -626,7 +685,7 @@ impl FileMenu {
             }
             PathPurpose::SaveAs => {
                 self.save_level_as(&path, ctx)?;
-                if let Some(action) = dialog.after_save {
+                if let Some(action) = dialog.after_save.clone() {
                     self.perform(action, ctx);
                 }
                 Ok(())
@@ -637,7 +696,7 @@ impl FileMenu {
     }
 
     fn show_prompt(&mut self, egui_ctx: &egui::Context, ctx: &EditorContext, pie: &PieSession) {
-        let Some(action) = self.prompt else {
+        let Some(action) = self.prompt.as_ref() else {
             return;
         };
         let mut answer: Option<PromptAnswer> = None;
@@ -650,6 +709,9 @@ impl FileMenu {
                     "Save changes to the level before {}?",
                     action_label(action)
                 ));
+                if let PendingAction::OpenIndexedLevel { relative, .. } = action {
+                    ui.label(relative.display().to_string());
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         answer = Some(PromptAnswer::Save);
@@ -770,10 +832,10 @@ fn report_lines(report: &LoadReport) -> Vec<String> {
 }
 
 /// The question in the prompt: what the user was about to do.
-fn action_label(action: PendingAction) -> &'static str {
+fn action_label(action: &PendingAction) -> &'static str {
     match action {
         PendingAction::NewLevel => "creating a new level",
-        PendingAction::OpenLevel => "opening another level",
+        PendingAction::OpenLevel | PendingAction::OpenIndexedLevel { .. } => "opening another level",
         PendingAction::CloseLevel => "closing the level",
         PendingAction::OpenProject => "opening another project",
         PendingAction::NewProject => "creating a new project",

@@ -194,3 +194,54 @@ fn cancelling_save_as_does_not_leak_the_deferred_close() {
     assert!(files.level.is_some());
     assert_eq!(ui.core.world.lock().all_entities().count(),1);
 }
+
+#[test]
+fn report_open_scene_uses_exact_path_and_preserves_a_dirty_draft() {
+    let (scratch, ui, mut files, _project) = fixture();
+    let root = scratch.0.join("indexed-rooms");
+    for folder in ["first", "second"] {
+        let path = root.join(folder).join("Same.scene.ron");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut world = World::new();
+        let actor = world.spawn();
+        world.add_component(actor, redox_scene::Name(folder.into()));
+        redox_editor_scene::SceneDocument::new(folder)
+            .save_as(&path, &ui.core.registry.lock(), &mut world).unwrap();
+    }
+    files.new_level(&ui.core);
+    {
+        let mut world = ui.core.world.lock();
+        let e = world.spawn();
+        world.add_component(e, redox_scene::Name("draft".into()));
+    }
+    let relative = Path::new("second/Same.scene.ron");
+    let request = |files: &mut FileMenu, path| files.request_indexed_scene(
+        &root, path, &ui.core, &ui.pie.lock()
+    );
+    request(&mut files, Path::new("../Same.scene.ron"));
+    assert!(files.prompt.is_none());
+    request(&mut files, relative);
+    assert!(matches!(files.prompt, Some(PendingAction::OpenIndexedLevel { .. })));
+    files.answer_prompt(PromptAnswer::Cancel, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().title(), "untitled");
+    assert!(files.is_dirty(&ui.core));
+
+    request(&mut files, relative);
+    files.answer_prompt(PromptAnswer::DontSave, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().path(), Some(root.join(relative).as_path()));
+    {
+        let mut world = ui.core.world.lock();
+        let e = world.spawn();
+        world.add_component(e, redox_scene::Name("another draft".into()));
+    }
+    request(&mut files, relative);
+    assert!(files.prompt.is_none(), "requesting already open scene must not reload the draft");
+    assert!(files.is_dirty(&ui.core));
+
+    let corrupt = root.join("first/Same.scene.ron");
+    request(&mut files, Path::new("first/Same.scene.ron"));
+    fs::write(&corrupt, b"invalid scene").unwrap();
+    files.answer_prompt(PromptAnswer::DontSave, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().path(), Some(root.join(relative).as_path()));
+    assert!(files.is_dirty(&ui.core), "failed load cannot replace the draft");
+}

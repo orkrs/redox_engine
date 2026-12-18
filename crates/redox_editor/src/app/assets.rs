@@ -500,11 +500,9 @@ impl EditorApp {
                 self.ui_ctx.assets.lock().model.select(guid);
             }
             ReportAction::OpenScene(path) => {
-                let guid = service.guid_of(&path);
-                self.ui_ctx.assets.lock().model.select(guid);
-                self.ui_ctx.log(format!(
-                    "[INFO] Scene {path} selected; opening scenes arrives with the scene document (EDT-A2)"
-                ));
+                self.files.request_indexed_scene(
+                    service.registry().root(), Path::new(&path), &self.core, &self.ui_ctx.pie.lock(),
+                );
             }
             ReportAction::RepairSidecar(path) => match service.repair_sidecar(&path) {
                 Ok(changes) => {
