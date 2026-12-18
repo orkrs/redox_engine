@@ -261,44 +261,43 @@ pub fn check_recovery(
         }
     }
     let dir = autosave_dir(query.project_root);
-    let mut autosaves = list_autosaves(&dir, &file_stem_for(query.level));
-    let Some((_, newest)) = autosaves.pop() else {
-        return RecoveryCheck::Clean;
-    };
-    let Ok(autosave_time) = fs::metadata(&newest).and_then(|meta| meta.modified()) else {
-        log.warn(format!("cannot read the time of {}", newest.display()));
-        return RecoveryCheck::Clean;
-    };
     let level_time = query
         .level_path
         .and_then(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok());
-    if level_time.is_some_and(|level| autosave_time <= level) {
-        return RecoveryCheck::Clean;
-    }
-    let bytes = match fs::read(&newest) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            log.warn(format!("cannot read autosave {}: {err}", newest.display()));
-            return RecoveryCheck::Clean;
+    for (_, candidate) in list_autosaves(&dir, &file_stem_for(query.level)).into_iter().rev() {
+        let Ok(autosave_time) = fs::metadata(&candidate).and_then(|meta| meta.modified()) else {
+            log.warn(format!("cannot read the time of {}", candidate.display()));
+            continue;
+        };
+        if level_time.is_some_and(|level| autosave_time <= level) {
+            continue;
         }
-    };
-    if !is_valid(&bytes) {
-        log.warn(format!(
-            "autosave {} is damaged; it is moved to {DISCARDED_DIR} and not offered",
-            newest.display()
-        ));
-        if let Err(err) = move_to_discarded(&dir, &newest, query.now) {
-            log.error(format!("cannot move the damaged autosave: {err}"));
+        let bytes = match fs::read(&candidate) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                log.warn(format!("cannot read autosave {}: {err}", candidate.display()));
+                continue;
+            }
+        };
+        if !is_valid(&bytes) {
+            log.warn(format!(
+                "autosave {} is damaged; it is moved to {DISCARDED_DIR} and not offered",
+                candidate.display()
+            ));
+            if let Err(err) = move_to_discarded(&dir, &candidate, query.now) {
+                log.error(format!("cannot move the damaged autosave: {err}"));
+            }
+            continue;
         }
-        return RecoveryCheck::Clean;
+        return RecoveryCheck::Offer(RecoveryOffer {
+            level: query.level.to_string(),
+            level_path: query.level_path.map(Path::to_path_buf),
+            autosave_path: candidate,
+            autosave_time,
+            level_time,
+        });
     }
-    RecoveryCheck::Offer(RecoveryOffer {
-        level: query.level.to_string(),
-        level_path: query.level_path.map(Path::to_path_buf),
-        autosave_path: newest,
-        autosave_time,
-        level_time,
-    })
+    RecoveryCheck::Clean
 }
 
 /// Carries out the user's choice.

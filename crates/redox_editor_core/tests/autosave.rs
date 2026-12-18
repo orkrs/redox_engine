@@ -549,3 +549,39 @@ fn an_alive_pid_with_a_stale_heartbeat_offers_recovery() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn damaged_newest_autosave_falls_back_to_latest_usable_checkpoint() {
+    let root = temp_project("damaged-newest");
+    let level = write_level_file(&root, b"(saved original)");
+    let dir = autosave_dir(&root);
+    fs::create_dir_all(&dir).unwrap();
+    let older = dir.join("main.1.scene.ron");
+    let valid = dir.join("main.2.scene.ron");
+    let damaged = dir.join("main.3.scene.ron");
+    let write = |path: &Path, time: u64, bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(time))
+        ).unwrap();
+    };
+    write(&older, 10, b"(older than saved)");
+    write(&level, 20, b"(saved original)");
+    write(&valid, 30, b"(latest usable)");
+    write(&damaged, 40, b"<<< truncated");
+    write_lock(&root, &lock_with_heartbeat(1_000)).unwrap();
+    let log = EditorLog::new();
+    let q = query(&root, Some(&level), 1_300);
+    let RecoveryCheck::Offer(offer) = check_recovery(&q, &looks_like_ron, &log) else {
+        panic!("older but still newer-than-save checkpoint should be offered");
+    };
+    assert_eq!(offer.autosave_path, valid);
+    assert_eq!(fs::read(&offer.autosave_path).unwrap(), b"(latest usable)");
+    assert_eq!(fs::read(dir.join("discarded/1300/main.3.scene.ron")).unwrap(), b"<<< truncated");
+    assert_eq!(fs::read(&level).unwrap(), b"(saved original)");
+    assert!(read_lock(&root).unwrap().is_some(), "discovery must not accept recovery");
+    write(&level, 35, b"(newer saved original)");
+    assert_eq!(check_recovery(&q, &looks_like_ron, &log), RecoveryCheck::Clean);
+    assert!(older.exists() && valid.exists(), "an older checkpoint is not discarded");
+    let _ = fs::remove_dir_all(&root);
+}
