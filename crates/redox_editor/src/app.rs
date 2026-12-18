@@ -392,13 +392,8 @@ impl EditorApp {
                 cam.proj_matrix(),
                 vp.size,
             );
-            if let Some(t) = self
-                .core
-                .world
-                .lock()
-                .get_component::<Transform>(sel)
-                .copied()
-            {
+            let pose = viewport_editable_transform(&self.core.world.lock(), sel);
+            if let Some(t) = pose {
                 let mut gizmo = self.gizmo.lock();
                 gizmo.hovered = gizmo.pick_handle(origin, dir, t.translation, t.rotation);
             }
@@ -424,13 +419,8 @@ impl EditorApp {
                     cam.proj_matrix(),
                     vp.size,
                 );
-                let entity_pos = self
-                    .core
-                    .world
-                    .lock()
-                    .get_component::<Transform>(sel)
-                    .map(|t| t.translation)
-                    .unwrap_or(Vec3::ZERO);
+                let Some(entity_pos) = viewport_editable_transform(&self.core.world.lock(), sel)
+                    .map(|t| t.translation) else { return };
                 let cam_forward = cam.forward();
                 if let Some(offset) =
                     self.gizmo
@@ -489,13 +479,8 @@ impl EditorApp {
                                 cam.proj_matrix(),
                                 vp.size,
                             );
-                            if let Some(t) = self
-                                .core
-                                .world
-                                .lock()
-                                .get_component::<Transform>(sel)
-                                .copied()
-                            {
+                            let pose = viewport_editable_transform(&self.core.world.lock(), sel);
+                            if let Some(t) = pose {
                                 let forward = cam.forward();
                                 let mut gizmo_guard = self.gizmo.lock();
                                 // The dock's Local toggle is the space source of truth.
@@ -522,6 +507,7 @@ impl EditorApp {
                     self.core.undo.lock().commit();
                     if *self.ui_ctx.surface_snap.lock()
                         && let Some(e) = self.core.selection.lock().primary
+                        && viewport_editable_transform(&self.core.world.lock(), e).is_some()
                     {
                         *self.ui_ctx.core.status.lock() = format!("snap:{}", e.id());
                     }
@@ -645,4 +631,16 @@ impl EditorApp {
             _ => {}
         }
     }
+}
+
+
+fn viewport_editable_transform(
+    world: &redox_ecs::World,
+    actor: redox_ecs::Entity,
+) -> Option<Transform> {
+    use redox_editor_scene::outliner_ops::{is_locked, is_pickable};
+    if is_locked(world, actor) || !is_pickable(world, actor) {
+        return None;
+    }
+    world.get_component::<Transform>(actor).copied()
 }

@@ -824,6 +824,8 @@ impl EditorApp {
                             label: Some("lines_encoder"),
                         });
                 let gizmo_pose = selected_id.and_then(|id| {
+                    let actor = resolve_entity(&world, id)?;
+                    super::viewport_editable_transform(&world, actor)?;
                     entities
                         .iter()
                         .find(|(eid, _)| *eid == id)
@@ -959,10 +961,10 @@ impl EditorApp {
                             self.core.undo.lock().commit();
                         }
                     }
-                } else if let Some(id) = viewport_click_hit(
-                    viewport_pick_models(draws), origin, dir, modifiers,
-                    selected,
-                ) {
+                } else if let Some(id) = {
+                    let world = self.core.world.lock();
+                    viewport_click_hit(viewport_unlocked_pick_models(&world, draws), origin, dir, modifiers, selected)
+                } {
                     if let Some(entity) = resolve_entity(&self.core.world.lock(), id) {
                         self.core.selection.lock().set_primary(Some(entity));
                         self.ui_ctx.log(format!(
@@ -1354,6 +1356,18 @@ fn viewport_pick_models(draws: &[redox_editor_viewport::ViewportDrawItem]) -> im
     draws.iter().map(|draw| (draw.entity_id, draw.editor_world.unwrap_or_else(|| draw.transform.matrix())))
 }
 
+fn viewport_unlocked_pick_models<'a>(
+    world: &'a redox_ecs::World,
+    draws: &'a [redox_editor_viewport::ViewportDrawItem],
+) -> impl Iterator<Item = (u32, Mat4)> + 'a {
+    let locked: std::collections::HashSet<_> = world
+        .query::<(redox_ecs::Entity, &redox_editor_core::markers::Locked)>()
+        .iter(world)
+        .map(|(actor, _)| actor.id())
+        .collect();
+    viewport_pick_models(draws).filter(move |(id, _)| !locked.contains(id))
+}
+
 fn viewport_click_hit(
     entities: impl IntoIterator<Item = (u32, Mat4)>, origin: Vec3, direction: Vec3,
     modifiers: egui::Modifiers, selected: Option<u32>,
@@ -1497,4 +1511,52 @@ fn outliner_hidden_actor_leaves_viewport_draws_and_pick_after_reopen() {
     SceneDocument::open(&file, &registry, &mut reopened).unwrap();
     verify(&reopened, true);
     assert_eq!(std::fs::read(&file).unwrap(), saved);
+}
+
+
+#[test]
+fn outliner_lock_keeps_mesh_visible_but_excludes_pick_and_gizmo() {
+    use redox_editor_core::{GuidResolver, UndoStack};
+    use redox_editor_scene::{SceneDocument, outliner_ops::apply_lock};
+    use redox_scene::EntityGuid;
+    let mut registry = redox_reflect::TypeRegistry::new();
+    redox_editor_scene::register_scene_components(&mut registry);
+    let mut world = redox_ecs::World::new();
+    let mut undo = UndoStack::default();
+    let near = EntityGuid(501);
+    let far = EntityGuid(502);
+    for (guid, z) in [(near, 2.), (far, 0.)] {
+        let actor = world.spawn();
+        world.add_component(actor, guid);
+        world.add_component(actor, Transform::from_translation(Vec3::new(0., 0., z)));
+    }
+    let verify = |world: &redox_ecs::World, locked| {
+        let a = GuidResolver::resolve(world, near).unwrap();
+        let b = GuidResolver::resolve(world, far).unwrap();
+        let draws = collect_main_viewport_draws(world);
+        assert_eq!(draws.len(), 2, "locked actors still render");
+        assert_eq!(super::viewport_editable_transform(world, a).is_none(), locked);
+        assert!(super::viewport_editable_transform(world, b).is_some());
+        for mods in [egui::Modifiers::NONE, egui::Modifiers{ctrl:true,..Default::default()}] {
+            assert_eq!(viewport_click_hit(viewport_unlocked_pick_models(world, &draws),
+                Vec3::new(0.,0.,5.), Vec3::NEG_Z, mods, None),
+                Some(if locked {b.id()} else {a.id()}));
+        }
+        assert_eq!(world.get_component::<Transform>(a).unwrap().translation.z, 2.);
+    };
+    verify(&world, false);
+    apply_lock(&mut world, &registry, &mut undo, near, true).unwrap();
+    verify(&world, true);
+    assert_eq!(undo.len(), 1);
+    assert!(undo.undo(&mut world, &registry));
+    verify(&world, false);
+    assert!(undo.redo(&mut world, &registry));
+    verify(&world, true);
+    let file = std::env::temp_dir().join(format!("redox-lock-{}.scene.ron", EntityGuid::new_random()));
+    SceneDocument::new("Locked overlap").save_as(&file, &registry, &mut world).unwrap();
+    let mut reopened = redox_ecs::World::new();
+    let result = SceneDocument::open(&file, &registry, &mut reopened);
+    std::fs::remove_file(file).unwrap();
+    result.unwrap();
+    verify(&reopened, true);
 }
