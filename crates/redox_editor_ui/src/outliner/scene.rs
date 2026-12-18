@@ -12,7 +12,7 @@ use redox_editor_scene::outliner_model::{
     invert_selection, select_children, select_range, visible_row_range,
 };
 use redox_editor_scene::outliner_ops::{
-    isolate, reparent as reparent_undo,
+    reparent as reparent_undo,
 };
 use redox_reflect::TypeRegistry;
 use redox_scene::EntityGuid;
@@ -266,15 +266,13 @@ fn scene_context_menu(
         invert_selection(&mut sel, flat, index);
         ui.close();
     }
-    if ui.button("Isolate selection").clicked() {
-        let mut world = core.world.lock();
-        let mut undo = core.undo.lock();
-        let registry = core.registry.lock();
-        let selected = core.selection.lock().set.clone();
-        let _ = isolate(&mut undo, &mut world, &registry, index, &selected);
+    let targets = selection.set.iter().map(|&entity| index.guid_of(entity))
+        .collect::<Option<Vec<_>>>().filter(|targets| !targets.is_empty());
+    let isolate = ui.add_enabled(targets.is_some(), egui::Button::new("Isolate selection"));
+    if isolate.clicked() && let Some(targets) = targets {
+        commands.push(super::SceneCommand::Isolate(targets));
         ui.close();
     }
-    let _ = selection;
 }
 
 fn panel_begin_rename(core: &EditorContext, guid: EntityGuid) {

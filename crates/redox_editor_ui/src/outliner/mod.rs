@@ -15,19 +15,40 @@ use redox_scene::{EntityGuid, PartitionCell};
 
 pub use scene::{OutlinerDragPayload,duplicate_outliner_button};
 
-#[derive(Clone, Copy)]
 pub(crate) enum SceneCommand {
     Duplicate(EntityGuid),
     Delete(EntityGuid),
     Visibility(EntityGuid, bool),
     Lock(EntityGuid, bool),
     ReparentToRoot(EntityGuid),
+    Isolate(Vec<EntityGuid>),
 }
 
 impl SceneCommand {
     pub(crate) fn run(self, core: &EditorContext) {
         let (guid, command) = match self {
             Self::Duplicate(guid) => (guid, "duplicate"),
+            Self::Isolate(guids) => {
+                let mut world = core.world.lock();
+                let mut index = GuidIndex::new();
+                index.rebuild(&world);
+                let Some(selected) = guids.into_iter().map(|guid| index.get(guid))
+                    .collect::<Option<HashSet<_>>>() else {
+                    core.log.warn("Isolate cancelled: a selected actor no longer exists");
+                    return;
+                };
+                if selected.is_empty() {
+                    return;
+                }
+                let registry = core.registry.lock();
+                let mut undo = core.undo.lock();
+                if let Err(error) = redox_editor_scene::outliner_ops::isolate(
+                    &mut undo, &mut world, &registry, &index, &selected,
+                ) {
+                    core.log.warn(format!("Isolate failed: {error}"));
+                }
+                return;
+            }
             Self::ReparentToRoot(guid) => {
                 let mut world = core.world.lock();
                 let registry = core.registry.lock();

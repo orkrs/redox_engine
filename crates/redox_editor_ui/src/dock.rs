@@ -1021,4 +1021,77 @@ mod outliner_context_tests {
         assert!(undo.redo(&mut world,&registry));
         verify_root(&world);
     }
+
+    #[test]
+    fn actual_outliner_isolate_uses_selection_and_undo_preserves_prior_hiding() {
+        use redox_editor_core::Visibility;
+        use redox_editor_scene::outliner_ops::is_hidden;
+        let mut registry = redox_reflect::TypeRegistry::new();
+        redox_editor_scene::register_scene_components(&mut registry);
+        let core = redox_editor_core::EditorContext::new(registry);
+        let actors: Vec<_> = {
+            let mut world = core.world.lock();
+            ["Keep A","Keep B","Other actor","Already hidden"].into_iter().enumerate()
+                .map(|(i,name)| {
+                    let entity = world.spawn();
+                    world.add_component(entity, EntityGuid(1900 + i as u128));
+                    world.add_component(entity, Name(name.into()));
+                    if i == 3 { world.add_component(entity, Visibility(false)); }
+                    entity
+                }).collect()
+        };
+        core.selection.lock().replace([actors[0],actors[1]]);
+        let ui_ctx = EditorUiCtx::new(
+            core.clone(), Arc::new(Default::default()), Arc::new(Default::default()),
+        );
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+                events, ..Default::default()
+            }, |ui| {
+                let mut dock = TabViewerImpl {
+                    ui_ctx: &ui_ctx, viewport_tex_id: None, viewport_rect: None, assets: None,
+                };
+                dock.ui(ui, &mut Tab::Outliner);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |button, pos| {
+            for pressed in [true, false] {
+                frame(vec![Event::PointerMoved(pos),Event::PointerButton {
+                    pos, button, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let choose = || {
+            let rows = frame(vec![]);
+            let pos = rows.shapes.iter().find_map(|s| text_position(&s.shape, "Other actor")).unwrap();
+            click(PointerButton::Secondary, pos);
+            let menu = frame(vec![]);
+            let pos = menu.shapes.iter().find_map(|s| text_position(&s.shape, "Isolate selection")).unwrap();
+            eprintln!("OUTLINER_ISOLATE_CLICK_ENTER");
+            click(PointerButton::Primary, pos);
+            eprintln!("OUTLINER_ISOLATE_CLICK_RETURN");
+        };
+        frame(vec![]);
+        choose();
+        let hidden = || {
+            let world = core.world.lock();
+            actors.iter().map(|&actor| is_hidden(&world,actor)).collect::<Vec<_>>()
+        };
+        assert_eq!(hidden(),[false,false,true,true]);
+        assert_eq!(core.selection.lock().set.len(),2);
+        assert!(core.selection.lock().set.contains(&actors[0]));
+        assert!(core.selection.lock().set.contains(&actors[1]));
+        assert_eq!(core.undo.lock().len(),1);
+        assert!(core.undo.lock().undo(&mut core.world.lock(),&core.registry.lock()));
+        assert_eq!(hidden(),[false,false,false,true]);
+
+        core.selection.lock().clear();
+        choose();
+        assert_eq!(hidden(),[false,false,false,true],"empty Isolate must not hide every actor");
+        assert_eq!(core.undo.lock().len(),0);
+    }
 }
