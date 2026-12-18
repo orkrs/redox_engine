@@ -374,7 +374,7 @@ impl AssetBrowserPanel {
                     } else {
                         ui.painter().rect_filled(thumb, 2.0, swatch(entry.kind));
                     }
-                    let label = format!("{}  [{}]", entry.name, entry.kind.label());
+                    let label = format!("{}  [{}]", entry.path, entry.kind.label());
                     let response = ui
                         .selectable_label(selected == Some(entry.guid), label)
                         .on_hover_text(format!("{}\n{}", entry.path, entry.guid));
@@ -914,5 +914,76 @@ mod folder_dialog_tests {
         click(&mut panel,confirm);
         assert!(panel.take_requests().is_empty());
         assert_eq!(panel.folder_move.as_ref().unwrap().error.as_deref(),Some("target folder already exists"));
+    }
+}
+
+#[cfg(test)]
+mod namesake_rows {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, epaint::Shape};
+
+    fn text_position(shape: &Shape, text: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(label) if label.galley.job.text.starts_with(text) => {
+                Some(label.pos + label.galley.rect.center().to_vec2())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| text_position(s, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn visible_paths_select_and_spawn_the_exact_namesake() {
+        let root = std::env::temp_dir().join(format!(
+            "redox-browser-namesakes-{}", redox_scene::EntityGuid::new_random()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../redox_asset/tests/data/gltf_node_instances.gltf");
+        for dir in ["first", "second"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::copy(&src, root.join(dir).join("Shared.gltf")).unwrap();
+        }
+        let (registry, _) = AssetRegistry::scan(&root).unwrap();
+        let original: Vec<_> = registry.iter().map(|(p,g)| (p.to_owned(), g)).collect();
+        let mut panel = AssetBrowserPanel::default();
+        panel.refresh(&registry);
+        let ctx = egui::Context::default();
+        let mut spawn = None;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.,620.))),
+            events,
+            ..Default::default()
+        }, |ui| {
+            if let Some(req) = panel.show(ui) { spawn = Some(req); }
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let location = |output: &egui::FullOutput, text| output.shapes.iter()
+            .find_map(|s| text_position(&s.shape, text))
+            .unwrap_or_else(|| panic!("missing visible label: {text}"));
+        let click = |p, pressed| vec![Event::PointerMoved(p), Event::PointerButton {
+            pos:p, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE,
+        }];
+        let _ = frame(vec![]);
+        let output = frame(vec![]);
+        let first = location(&output, "first/Shared.gltf");
+        let second = location(&output, "second/Shared.gltf");
+        assert_ne!(first.y, second.y);
+        let _ = frame(click(second, true));
+        let _ = frame(click(second, false));
+        let spawn_button = location(&frame(vec![]), "Spawn selected");
+        let _ = frame(click(spawn_button, true));
+        let _ = frame(click(spawn_button, false));
+        drop(frame);
+        let chosen = panel.model.selected().unwrap();
+        assert_eq!(chosen.path, "second/Shared.gltf");
+        assert_eq!(chosen.guid, original.iter().find(|(p,_)|p=="second/Shared.gltf").unwrap().1);
+        assert_eq!(spawn.unwrap().path, root.join("second/Shared.gltf"));
+        assert_eq!(registry.iter().map(|(p,g)| (p.to_owned(), g)).collect::<Vec<_>>(),original);
     }
 }
