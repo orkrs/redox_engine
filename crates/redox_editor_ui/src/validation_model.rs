@@ -106,11 +106,18 @@ impl ValidationPanelModel {
     ) -> Result<ValidationPanelAction, redox_editor_core::UndoError> {
         use redox_editor_scene::validate::ValidationActionResult;
         // A report is an observation, not permission to repeat an old fix.
-        if action == IssueUserAction::Fix
-            && matches!(issue.fix, Some(redox_editor_scene::validate::ValidationFix::AddDefaultCamera))
-            && world.query::<&redox_render::Camera>().iter(world).next().is_some()
-        {
-            return Ok(ValidationPanelAction::None);
+        if action == IssueUserAction::Fix {
+            use redox_editor_scene::validate::ValidationFix;
+            let stale = match issue.fix.as_ref() {
+                Some(ValidationFix::AddDefaultCamera) => {
+                    world.query::<&redox_render::Camera>().iter(world).next().is_some()
+                }
+                Some(ValidationFix::Unparent { entity }) => !guid_is_in_parent_cycle(world, *entity),
+                None => false,
+            };
+            if stale {
+                return Ok(ValidationPanelAction::None);
+            }
         }
         match apply_issue_action(issue, action, world, registry, undo)? {
             ValidationActionResult::Select(guid) => Ok(ValidationPanelAction::Select(guid)),
@@ -119,6 +126,23 @@ impl ValidationPanelModel {
             ValidationActionResult::Noop => Ok(ValidationPanelAction::None),
         }
     }
+}
+
+/// A branch leading into somebody else's cycle is not a member of that cycle.
+fn guid_is_in_parent_cycle(world: &World, guid: redox_scene::EntityGuid) -> bool {
+    use redox_ecs::Parent;
+    use redox_editor_core::GuidResolver;
+    let Some(start) = GuidResolver::resolve(world, guid) else { return false };
+    let mut node = start;
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(node) {
+        let Some(parent) = world.get_component::<Parent>(node) else { return false };
+        if !world.is_alive(parent.0) {
+            return false;
+        }
+        node = parent.0;
+    }
+    node == start
 }
 
 #[cfg(test)]

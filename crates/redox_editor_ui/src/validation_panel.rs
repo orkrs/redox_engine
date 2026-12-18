@@ -170,4 +170,64 @@ mod tests {
         assert!(history.redo(&mut world, &registry));
         assert_eq!(world.query::<&Camera>().iter(&world).count(), 1);
     }
+
+    #[test]
+    fn stale_cycle_fix_does_not_detach_an_already_repaired_branch() {
+        use redox_ecs::Parent;
+        use redox_editor_scene::validate::ValidationRule;
+        use redox_scene::EntityGuid;
+
+        let mut world = redox_ecs::World::new();
+        let mut registry = redox_reflect::TypeRegistry::new();
+        register_scene_components(&mut registry);
+        let mut selection = Selection::default();
+        let mut history = redox_editor_core::UndoStack::default();
+        let a = world.spawn();
+        let b = world.spawn();
+        let root = world.spawn();
+        for (actor, guid) in [(a, 11), (b, 12), (root, 13)] {
+            world.add_component(actor, EntityGuid(guid));
+        }
+        // Model a malformed imported hierarchy without asking the regular
+        // reparent route to create a deliberately invalid cycle.
+        world.add_component(a, Parent(b));
+        world.add_component(b, Parent(a));
+        let level = Level::new_scene("Cycle", &registry, &world);
+        let mut model = ValidationPanelModel::default();
+        model.validate_open_level(&world, &registry, &level, None, None, None);
+        model.report.issues.retain(|issue| issue.rule == ValidationRule::HierarchyCycle);
+        assert_eq!(model.report.issues.len(), 1);
+        let anchor = GuidResolver::resolve(&world, model.report.issues[0].entity.unwrap()).unwrap();
+        world.remove_component::<Parent>(a);
+        world.remove_component::<Parent>(b);
+        redox_ecs::set_parent(&mut world, anchor, root);
+        assert_eq!(world.get_component::<Parent>(anchor).unwrap().0, root);
+
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut refresh = false;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 540.))),
+                events, ..Default::default()
+            }, |ui| {
+                (_, refresh) = ValidationPanel::show(ui, &mut model, &mut selection, &mut world, &registry, &mut history);
+            });
+            out.textures_delta.clear();
+            (out, refresh)
+        };
+        let _ = frame(vec![]);
+        let pos = frame(vec![]).0.shapes.iter().find_map(|s| button(&s.shape)).unwrap();
+        let mut refresh = false;
+        for pressed in [true, false] {
+            (_, refresh) = frame(vec![Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        drop(frame);
+        assert_eq!(world.get_component::<Parent>(anchor).map(|p| p.0), Some(root),
+            "an obsolete cycle Fix must leave the repaired parent in place");
+        assert_eq!(history.len(), 0);
+        assert!(refresh);
+        model.validate_open_level(&world, &registry, &level, None, None, None);
+        assert!(!model.report.issues.iter().any(|issue| issue.rule == ValidationRule::HierarchyCycle));
+    }
 }
