@@ -311,46 +311,49 @@ impl EntityPicker {
     }
 }
 
-/// Pick closest unit cube `[-0.5, 0.5]³` (matches [`crate::viewport::ViewportCubePass`] mesh) along a world ray.
+/// Pick closest unit cube `[-0.5, 0.5]³` along a world ray.
 pub fn pick_unit_cubes(entities: &[(u32, Transform)], origin: Vec3, dir: Vec3) -> Option<u32> {
-    if dir.length_squared() < 1e-12 {
-        return None;
-    }
-    let mut best_t = f32::MAX;
-    let mut best_id = None;
-    for &(id, ref t) in entities {
-        let model = t.matrix();
-        let Some(inv) = invert_affine(model) else {
-            continue;
-        };
-        let local_o = inv.transform_point3(origin);
-        let local_d = inv.transform_vector3(dir);
-        if let Some(hit_t) = ray_aabb_t(local_o, local_d, Vec3::splat(-0.5), Vec3::splat(0.5))
-            && hit_t >= 0.0
-            && hit_t < best_t
-        {
-            best_t = hit_t;
-            best_id = Some(id);
-        }
-    }
-    best_id
+    pick_affine_unit_cubes(entities.iter().map(|(id, t)| (*id, t.matrix())), origin, dir)
 }
 
-/// Pick the next ray-hit unit cube behind the selected one, wrapping to
-/// the closest. Equal depths are resolved by entity ID, not draw order.
-pub fn cycle_unit_cubes(
-    entities: &[(u32, Transform)], origin: Vec3, dir: Vec3, selected: Option<u32>,
+/// Find the nearest unit proxy using each object's actual affine model, including shear.
+pub fn pick_affine_unit_cubes(
+    entities: impl IntoIterator<Item = (u32, Mat4)>, origin: Vec3, dir: Vec3,
 ) -> Option<u32> {
     if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-12 {
         return None;
     }
-    let mut hits: Vec<_> = entities.iter().filter_map(|(id, pose)| {
-        let inverse = invert_affine(pose.matrix())?;
-        let local_origin = inverse.transform_point3(origin);
-        let local_direction = inverse.transform_vector3(dir);
-        let distance = ray_aabb_t(local_origin, local_direction, Vec3::splat(-0.5), Vec3::splat(0.5))?;
-        (distance.is_finite() && distance >= 0.0).then_some((distance, *id))
-    }).collect();
+    entities.into_iter()
+        .filter_map(|(id, model)| proxy_hit(model, origin, dir).map(|t| (t, id)))
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, id)| id)
+}
+
+fn proxy_hit(model: Mat4, origin: Vec3, dir: Vec3) -> Option<f32> {
+    let inverse = invert_affine(model)?;
+    let local_origin = inverse.transform_point3(origin);
+    let local_direction = inverse.transform_vector3(dir);
+    let distance = ray_aabb_t(local_origin, local_direction, Vec3::splat(-0.5), Vec3::splat(0.5))?;
+    (distance.is_finite() && distance >= 0.0).then_some(distance)
+}
+
+/// Pick the next ray-hit unit cube behind the selected one, wrapping to the closest.
+pub fn cycle_unit_cubes(
+    entities: &[(u32, Transform)], origin: Vec3, dir: Vec3, selected: Option<u32>,
+) -> Option<u32> {
+    cycle_affine_unit_cubes(entities.iter().map(|(id, t)| (*id, t.matrix())), origin, dir, selected)
+}
+
+/// Cycle through affine unit proxies. Equal depths use entity ID, not draw order.
+pub fn cycle_affine_unit_cubes(
+    entities: impl IntoIterator<Item = (u32, Mat4)>, origin: Vec3, dir: Vec3, selected: Option<u32>,
+) -> Option<u32> {
+    if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-12 {
+        return None;
+    }
+    let mut hits: Vec<_> = entities.into_iter()
+        .filter_map(|(id, model)| proxy_hit(model, origin, dir).map(|t| (t, id)))
+        .collect();
     hits.sort_unstable_by(|(a, a_id),(b, b_id)| a.total_cmp(b).then(a_id.cmp(b_id)));
     let next = selected.and_then(|id| hits.iter().position(|(_, hit)| *hit == id))
         .map_or(0, |i| (i + 1) % hits.len());

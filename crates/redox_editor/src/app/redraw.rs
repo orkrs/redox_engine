@@ -12,7 +12,7 @@ use redox_editor_scene::WorldSession;
 use redox_editor_ui::{AssetKind, EditorMeshProxy, OutlinerAction, egui_to_viewport_coords};
 use redox_editor_viewport::{
     ViewportLayout, ViewportLinesPass, ViewportShading, build_editor_overlay_lines,
-    build_gizmo_lines, ghost_cube_lines, ghost_move_line, pick_in_quad_pane, pick_unit_cubes,
+    build_gizmo_lines, ghost_cube_lines, ghost_move_line, pick_in_quad_pane, pick_affine_unit_cubes, cycle_affine_unit_cubes,
     place_on_surface, scatter_poses,
 };
 use redox_math::{Mat4, Transform, Vec3};
@@ -216,7 +216,7 @@ impl EditorApp {
         let after_render = Instant::now();
         let full_output = self.build_ui();
         let after_ui = Instant::now();
-        self.pick_on_click(&entities);
+        self.pick_on_click(&draws);
         let history_target = self.ui_ctx.pending_history_jump.lock().take();
         if let Some(position) = history_target {
             apply_editor_history(&self.core, self.assets.as_mut(), HistoryAction::Goto(position));
@@ -867,7 +867,7 @@ impl EditorApp {
         }
     }
 
-    fn pick_on_click(&mut self, entities: &[(u32, Transform)]) {
+    fn pick_on_click(&mut self, draws: &[redox_editor_viewport::ViewportDrawItem]) {
         let is_click = self.egui_ctx.input(|i| i.pointer.primary_clicked());
         let hover_pos = self.egui_ctx.input(|i| i.pointer.hover_pos());
         let modifiers = self.egui_ctx.input(|i| i.modifiers);
@@ -960,7 +960,7 @@ impl EditorApp {
                         }
                     }
                 } else if let Some(id) = viewport_click_hit(
-                    entities, origin, dir, modifiers,
+                    viewport_pick_models(draws), origin, dir, modifiers,
                     selected,
                 ) {
                     if let Some(entity) = resolve_entity(&self.core.world.lock(), id) {
@@ -1333,14 +1333,18 @@ mod playing_catalog_tests {
     }
 }
 
+fn viewport_pick_models(draws: &[redox_editor_viewport::ViewportDrawItem]) -> impl Iterator<Item = (u32, Mat4)> + '_ {
+    draws.iter().map(|draw| (draw.entity_id, draw.editor_world.unwrap_or_else(|| draw.transform.matrix())))
+}
+
 fn viewport_click_hit(
-    entities: &[(u32, Transform)], origin: Vec3, direction: Vec3,
+    entities: impl IntoIterator<Item = (u32, Mat4)>, origin: Vec3, direction: Vec3,
     modifiers: egui::Modifiers, selected: Option<u32>,
 ) -> Option<u32> {
     if modifiers.ctrl && !modifiers.shift && !modifiers.alt {
-        redox_editor_viewport::cycle_unit_cubes(entities, origin, direction, selected)
+        cycle_affine_unit_cubes(entities, origin, direction, selected)
     } else {
-        pick_unit_cubes(entities, origin, direction)
+        pick_affine_unit_cubes(entities, origin, direction)
     }
 }
 
@@ -1382,13 +1386,13 @@ fn alt_free_control_click_cycles_saved_overlapping_cube_actors() {
     let control=egui::Modifiers{ctrl:true,..Default::default()};
     let normal=egui::Modifiers::NONE;
     let hit=|objects:&[(u32,Transform)],mods,prev|viewport_click_hit(
-        objects,Vec3::new(0.,0.,5.),Vec3::NEG_Z,mods,prev);
+        objects.iter().map(|(id,t)|(*id,t.matrix())),Vec3::new(0.,0.,5.),Vec3::NEG_Z,mods,prev);
     assert_eq!(hit(&entities,normal,Some(far)),Some(near));
     assert_eq!(hit(&entities,control,Some(decoy)),Some(near));
     assert_eq!(hit(&entities,control,Some(u32::MAX)),Some(near));
     assert_eq!(hit(&entities,control,Some(near)),Some(far));
     assert_eq!(hit(&entities,control,Some(far)),Some(near));
-    assert_eq!(viewport_click_hit(&entities,Vec3::new(8.,0.,5.),Vec3::NEG_Z,control,Some(near)),None);
+    assert_eq!(viewport_click_hit(entities.iter().map(|(id,t)|(*id,t.matrix())),Vec3::new(8.,0.,5.),Vec3::NEG_Z,control,Some(near)),None);
     entities[0].1.translation.z=2.;
     entities.reverse();
     assert_eq!(hit(&entities,control,None),Some(near.min(far)));
@@ -1396,4 +1400,31 @@ fn alt_free_control_click_cycles_saved_overlapping_cube_actors() {
     assert_eq!(core.undo.lock().len(),0);
     assert_eq!(std::fs::read(&file).unwrap(),saved);
     eprintln!("DEPTH_CYCLE saved actors GUID 201 → 202 → 201; normal nearest, decoy/stale restart, empty miss, stable ties");
+}
+
+#[test]
+fn nested_world_proxy_can_be_picked_at_the_rendered_position() {
+    use redox_math::Quat;
+    let mut world=redox_ecs::World::new();
+    let parent=world.spawn();
+    let child=world.spawn();
+    world.add_component(parent,Transform{
+        translation:Vec3::new(8.,3.,1.),rotation:Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        scale:Vec3::new(2.,1.,3.),
+    });
+    world.add_component(child,Transform{
+        translation:Vec3::new(2.,1.,-1.), rotation:Quat::from_rotation_z(0.3), ..Default::default()
+    });
+    redox_ecs::hierarchy::set_parent(&mut world,child,parent);
+    let draws=collect_editor_viewport_draws(&world);
+    let normal=egui::Modifiers::NONE;
+    let ctrl=egui::Modifiers{ctrl:true,..Default::default()};
+    let rendered=Vec3::new(5.,4.,8.);
+    let local=Vec3::new(2.,1.,8.);
+    let old=||draws.iter().map(|draw|(draw.entity_id,draw.transform.matrix()));
+    assert_eq!(viewport_click_hit(old(),rendered,Vec3::NEG_Z,normal,None),None);
+    assert_eq!(viewport_click_hit(old(),local,Vec3::NEG_Z,normal,None),Some(child.id()));
+    assert_eq!(viewport_click_hit(viewport_pick_models(&draws),rendered,Vec3::NEG_Z,normal,None),Some(child.id()));
+    assert_eq!(viewport_click_hit(viewport_pick_models(&draws),rendered,Vec3::NEG_Z,ctrl,None),Some(child.id()));
+    assert_eq!(viewport_click_hit(viewport_pick_models(&draws),local,Vec3::NEG_Z,normal,None),None);
 }
