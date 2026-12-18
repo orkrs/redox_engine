@@ -245,3 +245,76 @@ fn report_open_scene_uses_exact_path_and_preserves_a_dirty_draft() {
     assert_eq!(files.level().unwrap().path(), Some(root.join(relative).as_path()));
     assert!(files.is_dirty(&ui.core), "failed load cannot replace the draft");
 }
+
+#[test]
+fn file_menu_reload_scene_distinguishes_draft_from_disk_revision() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, epaint::Shape};
+    fn find_reload(shape: &Shape) -> Option<Pos2> {
+        match shape {
+            Shape::Text(label) if label.galley.job.text == "Reload Scene" => {
+                Some(label.pos + label.galley.rect.center().to_vec2())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(find_reload),
+            _ => None,
+        }
+    }
+
+    let (scratch, ui, mut files, _project) = fixture();
+    let path = scratch.0.join("reloaded.scene.ron");
+    let write = |name| redox_editor_scene::SceneDocument::new(name)
+        .save_as(&path, &ui.core.registry.lock(), &mut World::new()).unwrap();
+    write("Disk v1");
+    files.load_level(&path, &ui.core).unwrap();
+    write("Disk v2");
+
+    let egui = egui::Context::default();
+    let render = |files: &mut FileMenu, events| {
+        let mut frame = egui.run_ui(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 540.))),
+            events, ..Default::default()
+        }, |ui| files.show_items(ui));
+        frame.textures_delta.clear();
+        frame
+    };
+    let reload = |files: &mut FileMenu| {
+        let _ = render(files, vec![]);
+        let frame = render(files, vec![]);
+        let pos = frame.shapes.iter().find_map(|s| find_reload(&s.shape))
+            .expect("Reload Scene must be available from the File menu");
+        for pressed in [true, false] {
+            let _ = render(files, vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+        files.handle_requests(&ui.core, &ui.pie.lock());
+    };
+    reload(&mut files);
+    assert_eq!(files.level().unwrap().title(), "Disk v2");
+    assert!(!files.is_dirty(&ui.core));
+
+    let new_actor = ui.core.world.lock().spawn();
+    ui.core.world.lock().add_component(new_actor, redox_scene::Name("Draft edit".into()));
+    write("Disk v3");
+    reload(&mut files);
+    assert!(files.prompt.is_some());
+    files.answer_prompt(PromptAnswer::Cancel, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().title(), "Disk v2");
+    assert!(files.is_dirty(&ui.core));
+
+    reload(&mut files);
+    fs::write(&path, "broken RON").unwrap();
+    files.answer_prompt(PromptAnswer::DontSave, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().title(), "Disk v2");
+    assert_eq!(ui.core.world.lock().get_component::<redox_scene::Name>(new_actor).unwrap().0, "Draft edit");
+    assert!(files.is_dirty(&ui.core));
+
+    write("Disk v3");
+    let externally_written = fs::read(&path).unwrap();
+    reload(&mut files);
+    files.answer_prompt(PromptAnswer::DontSave, &ui.core, &ui.pie.lock());
+    assert_eq!(files.level().unwrap().title(), "Disk v3");
+    assert!(!files.is_dirty(&ui.core));
+    assert_eq!(ui.core.world.lock().all_entities().count(), 0);
+    assert_eq!(fs::read(path).unwrap(), externally_written);
+}

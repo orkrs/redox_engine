@@ -46,6 +46,7 @@ const EDITOR_TITLE: &str = "RedOx Studio — Editor";
 enum PendingAction {
     NewLevel,
     OpenLevel,
+    ReloadLevel(PathBuf),
     OpenIndexedLevel { root: PathBuf, relative: PathBuf },
     CloseLevel,
     OpenProject,
@@ -120,6 +121,7 @@ pub struct FileMenu {
     shown_title: String,
     /// When true, Save is disabled (PIE running).
     pie_blocks_save: bool,
+    reload_requested: bool,
     /// Parent window for native file dialogs (F5-02); set by the host app.
     parent_window: Option<std::sync::Arc<winit::window::Window>>,
 }
@@ -149,6 +151,7 @@ impl FileMenu {
             quit_requested: false,
             shown_title: String::new(),
             pie_blocks_save: false,
+            reload_requested: false,
             parent_window: None,
         }
     }
@@ -266,6 +269,11 @@ impl FileMenu {
         if ui.button("Open Level...").clicked() {
             self.queue.push(FileRequest::OpenLevel);
         }
+        let can_reload = !self.pie_blocks_save
+            && self.level.as_ref().is_some_and(|level| !level.is_world() && level.path().is_some());
+        if ui.add_enabled(can_reload, egui::Button::new("Reload Scene")).clicked() {
+            self.reload_requested = true;
+        }
         if ui
             .add_enabled(availability.save, egui::Button::new("Save   Ctrl+S"))
             .clicked()
@@ -310,8 +318,19 @@ impl FileMenu {
     /// Runs the requests queued since the last call.
     pub fn handle_requests(&mut self, ctx: &EditorContext, pie: &PieSession) {
         let requests = self.queue.take_all();
+        let reload_requested = std::mem::take(&mut self.reload_requested);
         if pie.blocks_persistent_save() {
-            if !requests.is_empty() { ctx.log.warn("stop Play before changing or saving the editor document"); }
+            if reload_requested || !requests.is_empty() { ctx.log.warn("stop Play before changing or saving the editor document"); }
+            return;
+        }
+        if reload_requested {
+            if self.dialog.is_some() || self.prompt.is_some() {
+                ctx.log.warn("finish the current file prompt or dialog before reloading");
+            } else if let Some(path) = self.level.as_ref().filter(|level| !level.is_world())
+                .and_then(Level::path).map(Path::to_owned)
+            {
+                self.gated(PendingAction::ReloadLevel(path), ctx);
+            }
             return;
         }
         for request in requests {
@@ -423,6 +442,17 @@ impl FileMenu {
         match action {
             PendingAction::NewLevel => self.new_level(ctx),
             PendingAction::OpenLevel => self.open_path_dialog(PathPurpose::OpenLevel),
+            PendingAction::ReloadLevel(path) => {
+                if self.level.as_ref().and_then(Level::path) == Some(path.as_path()) {
+                    match self.load_level(&path, ctx) {
+                        Ok(report) => self.report = report,
+                        Err(error) => {
+                            ctx.log.error(format!("Cannot reload scene {}: {error}", path.display()));
+                            self.report = vec![format!("Reload failed: {error}")];
+                        }
+                    }
+                }
+            }
             PendingAction::OpenIndexedLevel { root, relative } => {
                 match indexed_level_path(&root, &relative).and_then(|path| self.load_level(&path, ctx)) {
                     Ok(report) => self.report = report,
@@ -709,8 +739,10 @@ impl FileMenu {
                     "Save changes to the level before {}?",
                     action_label(action)
                 ));
-                if let PendingAction::OpenIndexedLevel { relative, .. } = action {
-                    ui.label(relative.display().to_string());
+                match action {
+                    PendingAction::OpenIndexedLevel { relative, .. } => { ui.label(relative.display().to_string()); }
+                    PendingAction::ReloadLevel(path) => { ui.label(path.display().to_string()); }
+                    _ => {}
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
@@ -836,6 +868,7 @@ fn action_label(action: &PendingAction) -> &'static str {
     match action {
         PendingAction::NewLevel => "creating a new level",
         PendingAction::OpenLevel | PendingAction::OpenIndexedLevel { .. } => "opening another level",
+        PendingAction::ReloadLevel(_) => "reloading this scene from disk",
         PendingAction::CloseLevel => "closing the level",
         PendingAction::OpenProject => "opening another project",
         PendingAction::NewProject => "creating a new project",
